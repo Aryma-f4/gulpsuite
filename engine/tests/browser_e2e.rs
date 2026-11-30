@@ -132,7 +132,7 @@ async fn bundled_chromium_http_https_and_upstream_validation() {
             proxy_port,
             ca_spki: proxy.browser_ca_pin().unwrap(),
             profile_dir: root.join(scheme),
-            target: format!("{scheme}://127.0.0.1:{port}/browser-proof"),
+            target: format!("{scheme}://127.0.0.1:{port}/browser-proof"), dom_invader: false, dom_invader_canary: String::new(),
         };
         let install = install.clone();
         let dom = tokio::task::spawn_blocking(move || browser_dom(&install, config))
@@ -185,7 +185,7 @@ async fn bundled_chromium_http_https_and_upstream_validation() {
         proxy_port: bad_port,
         ca_spki: untrusted.browser_ca_pin().unwrap(),
         profile_dir: root.join("untrusted-origin"),
-        target: format!("https://127.0.0.1:{secure}/browser-proof"),
+        target: format!("https://127.0.0.1:{secure}/browser-proof"), dom_invader: false, dom_invader_canary: String::new(),
     };
     let dom = tokio::task::spawn_blocking(move || browser_dom(&install, config))
         .await

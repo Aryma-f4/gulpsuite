@@ -901,6 +901,29 @@ impl IntruderPanel {
                     }
                 }
             }
+            // Grep payloads: a response that echoes a payload back is flagged — the signal behind
+            // reflected-input findings. The base request has no payloads to look for.
+            if self.grep_payloads_enabled && !result.payloads.iter().all(|p| p == "(base request)") {
+                let hay = if self.grep_payloads_case_sensitive { search_target.to_string() } else { search_target.to_lowercase() };
+                for payload in &result.payloads {
+                    let needle = if self.grep_payloads_pre_urlencoded {
+                        crate::logic::url_decode(payload)
+                    } else {
+                        payload.clone()
+                    };
+                    if needle.is_empty() { continue; }
+                    let needle = if self.grep_payloads_case_sensitive { needle } else { needle.to_lowercase() };
+                    if hay.contains(&needle) {
+                        result.matched = true;
+                        let tag = format!("[Payload: {}]", payload.chars().take(24).collect::<String>());
+                        if !result.comment.contains(&tag) {
+                            if !result.comment.is_empty() { result.comment.push(' '); }
+                            result.comment.push_str(&tag);
+                        }
+                        break;
+                    }
+                }
+            }
         }
         if self.auto_pause_enabled && !result.response.is_empty() {
             let check_text = if self.auto_pause_case_sensitive {
@@ -911,14 +934,18 @@ impl IntruderPanel {
             let hit = self
                 .auto_pause_expressions
                 .lines()
-                .filter(|l| !l.trim().is_empty())
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
                 .any(|expr| {
-                    let needle = if self.auto_pause_case_sensitive {
-                        expr.trim().to_string()
+                    if self.auto_pause_regex {
+                        regex::RegexBuilder::new(expr)
+                            .case_insensitive(!self.auto_pause_case_sensitive)
+                            .build()
+                            .is_ok_and(|re| re.is_match(&result.response))
                     } else {
-                        expr.trim().to_lowercase()
-                    };
-                    check_text.contains(&needle)
+                        let needle = if self.auto_pause_case_sensitive { expr.to_string() } else { expr.to_lowercase() };
+                        check_text.contains(&needle)
+                    }
                 });
             let should_pause = if self.auto_pause_when_appears {
                 hit
@@ -1924,10 +1951,18 @@ fn draw_results_area(app: &mut App, ui: &mut Ui) {
         app.panels.intruder.selected = rows.first().map(|r| r.index);
     }
 
+    let visible_ids: Vec<_> = rows.iter().take(500).map(|row| row.index).collect();
+    let history_focus = ui.id().with("intruder-results-keyboard");
+    let keyboard_row = super::keyboard_history_step(
+        ui, history_focus, &visible_ids, &mut app.panels.intruder.selected,
+    );
     // 8 Gulpsuite Professional columns (`Request`, `Payload`, `Status`, `Length`, `Time (ms)`, `Error`, `Timeout`, `Result`)
     let results_h = app.panels.intruder.results_height;
-    egui::ScrollArea::both()
-        .id_salt("intruder-results")
+    let mut results_scroll = egui::ScrollArea::both().id_salt("intruder-results");
+    if let Some(row) = keyboard_row {
+        results_scroll = results_scroll.vertical_scroll_offset(row as f32 * 27.0);
+    }
+    results_scroll
         .max_height(results_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -2014,6 +2049,7 @@ fn draw_results_area(app: &mut App, ui: &mut Ui) {
                             for cell in [&c0, &c1, &c2, &c3, &c4, &c5, &c6, &c7] {
                                 if cell.clicked() || cell.secondary_clicked() {
                                     app.panels.intruder.selected = Some(row.index);
+                                ui.memory_mut(|m| m.request_focus(history_focus));
                                 }
                                 super::attach_message_context_menu(
                                     app,
@@ -2837,7 +2873,7 @@ fn draw_resource_pool_side_panel(app: &mut App, ui: &mut Ui) {
     ui.radio_value(
         &mut panel.resource_pool_mode,
         0,
-        "Use existing resource pool: Default resource pool",
+        "Use existing resource pool: Default resource pool (concurrency and delay below are live)",
     );
     ui.radio_value(
         &mut panel.resource_pool_mode,
@@ -2902,10 +2938,9 @@ fn draw_settings_side_panel(app: &mut App, ui: &mut Ui) {
 
     // 1. Save attack
     ui.label(RichText::new("Save attack").strong());
-    ui.checkbox(
-        &mut panel.save_attack_to_project,
-        "Save attack to project file",
-    );
+    panel.save_attack_to_project = false;
+    ui.add_enabled(false, egui::Checkbox::new(&mut panel.save_attack_to_project, "Save attack to project file"))
+        .on_disabled_hover_text("Not supported yet — Gulpsuite has no project file; results stay in this tab");
     ui.separator();
 
     // 2. Request headers
@@ -2944,8 +2979,12 @@ fn draw_settings_side_panel(app: &mut App, ui: &mut Ui) {
         &mut panel.make_baseline_request,
         "Make unmodified baseline request",
     );
-    ui.checkbox(&mut panel.dos_mode, "Use denial-of-service mode");
-    ui.checkbox(&mut panel.store_full_payloads, "Store full payloads");
+    panel.dos_mode = false;
+    ui.add_enabled(false, egui::Checkbox::new(&mut panel.dos_mode, "Use denial-of-service mode"))
+        .on_disabled_hover_text("Not available — this mode fires requests without reading responses to overwhelm a server");
+    panel.store_full_payloads = true;
+    ui.add_enabled(false, egui::Checkbox::new(&mut panel.store_full_payloads, "Store full payloads"))
+        .on_disabled_hover_text("Always on: each result keeps its full payloads");
     ui.separator();
 
     // 5. Auto-pause attack
@@ -3048,34 +3087,31 @@ fn draw_settings_side_panel(app: &mut App, ui: &mut Ui) {
 
     // 9. Redirections
     ui.label(RichText::new("Redirections").strong());
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Follow redirections:");
-        for (idx, lbl) in ["Never", "On-site only", "In-scope only", "Always"]
-            .iter()
-            .enumerate()
-        {
-            ui.selectable_value(&mut panel.follow_redirections, idx, *lbl);
-        }
-    });
-    ui.checkbox(
-        &mut panel.process_cookies_in_redirections,
-        "Process cookies in redirections",
-    );
+    panel.follow_redirections = 0;
+    ui.label("A 3xx response is shown as its own result; the attack does not follow it.");
+    ui.add_enabled_ui(false, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Follow redirections:");
+            for (idx, lbl) in ["Never", "On-site only", "In-scope only", "Always"].iter().enumerate() {
+                ui.selectable_value(&mut panel.follow_redirections, idx, *lbl);
+            }
+        });
+        ui.checkbox(&mut panel.process_cookies_in_redirections, "Process cookies in redirections");
+    })
+    .response
+    .on_disabled_hover_text("Not supported yet");
     ui.separator();
 
-    // 10. HTTP/1 connection reuse & HTTP version
-    ui.label(RichText::new("HTTP/1 connection reuse & HTTP version").strong());
-    ui.checkbox(&mut panel.http1_connection_reuse, "HTTP/1 connection reuse");
-    ui.checkbox(
-        &mut panel.override_http2,
-        "Override the project-level HTTP/2 setting",
-    );
-    if panel.override_http2 {
-        ui.checkbox(
-            &mut panel.default_to_http2,
-            "Default to HTTP/2 if the server supports it",
-        );
-    }
+    // 10. HTTP version
+    ui.label(RichText::new("HTTP version").strong());
+    ui.label("Requests are sent over HTTP/1.1, one connection each.");
+    panel.override_http2 = false;
+    ui.add_enabled_ui(false, |ui| {
+        ui.checkbox(&mut panel.http1_connection_reuse, "HTTP/1 connection reuse");
+        ui.checkbox(&mut panel.override_http2, "Override the project-level HTTP/2 setting");
+    })
+    .response
+    .on_disabled_hover_text("Not supported yet");
 }
 
 fn payload_generation(app: &mut App, ui: &mut Ui) {
@@ -3449,12 +3485,27 @@ pub(crate) fn start(app: &mut App) {
             },
             length: panel.match_length,
         };
+        // The base request carries the Host update the payload requests get, so it is a like-for-like
+        // comparison row.
+        let baseline = panel.make_baseline_request.then(|| {
+            let base = intruder::baseline_request(&panel.template);
+            if panel.update_host { intruder::update_host_header(&base, &target.authority()) } else { base }
+        });
+        let throttle_codes = if panel.auto_throttle { codes(&panel.auto_throttle_codes)? } else { Vec::new() };
         let options = AttackOptions {
             concurrency: panel.threads,
             timeout_ms: panel.timeout_ms,
             delay_ms: panel.request_delay_ms,
             update_host: panel.update_host,
             rules,
+            retries: panel.retries_on_failure,
+            retry_pause_ms: panel.pause_before_retry_ms,
+            connection_close: panel.set_connection_close,
+            store_responses: panel.store_requests_responses,
+            baseline,
+            throttle_codes,
+            // A fixed, gentle pause is enough to ease off a server that is rate-limiting.
+            throttle_pause_ms: 1_000,
         };
         Ok((target, requests, options))
     };
@@ -3567,5 +3618,49 @@ mod tests {
         assert_eq!(panel.matches, 1);
         assert!(panel.results[0].comment.contains("[Grep: sql syntax]"));
         assert!(panel.results[0].comment.contains("[Extract: DB Error]"));
+    }
+}
+
+#[cfg(test)]
+mod grep_payloads_tests {
+    use super::*;
+
+    #[test]
+    fn grep_payloads_flags_a_reflected_payload_but_not_the_baseline() {
+        let mut panel = IntruderPanel::default();
+        panel.grep_match_enabled = false;
+        panel.grep_payloads_enabled = true;
+        panel.grep_payloads_case_sensitive = false;
+
+        panel.record_exchange(Result {
+            index: 0,
+            payloads: vec!["<ScRiPt>".into()],
+            status: 200,
+            length: 40,
+            response: "HTTP/1.1 200 OK\r\n\r\nhello <script> world".into(),
+            ..Default::default()
+        });
+        assert!(panel.results[0].matched, "a reflected payload is a match");
+        assert!(panel.results[0].comment.contains("[Payload: <ScRiPt>]"));
+        assert_eq!(panel.matches, 1);
+
+        // A response that does not echo the payload is not flagged.
+        panel.record_exchange(Result {
+            index: 1,
+            payloads: vec!["<script>".into()],
+            status: 200,
+            response: "HTTP/1.1 200 OK\r\n\r\nnothing here".into(),
+            ..Default::default()
+        });
+        assert!(!panel.results[1].matched);
+
+        // The baseline row has no payload to look for and is never flagged by this rule.
+        panel.record_exchange(Result {
+            index: 2,
+            payloads: vec!["(base request)".into()],
+            response: "HTTP/1.1 200 OK\r\n\r\n(base request)".into(),
+            ..Default::default()
+        });
+        assert!(!panel.results[2].matched);
     }
 }

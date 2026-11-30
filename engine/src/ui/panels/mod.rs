@@ -1005,7 +1005,7 @@ pub fn attach_message_context_menu(
             }
         });
         if !url.is_empty() && ui.button("Request in browser").clicked() {
-            app.open_browser();
+            app.open_browser_at(Some(url.to_owned()));
             ui.close();
         }
         ui.separator();
@@ -1373,6 +1373,44 @@ pub fn draw_inspector_and_notes_sidebar(
     dock_left: &mut bool,
     collapsed: &mut bool,
 ) {
+    draw_inspector_sidebar(
+        ui, theme, id, raw_request, raw_response, notes, active_tab, dock_left, collapsed, false,
+    );
+}
+
+/// The same side panel for a message that is a record rather than a draft (an audit item's base
+/// request): every section can still be opened, drilled into and decoded, but nothing edits it.
+pub fn draw_inspector_and_notes_sidebar_read_only(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: &str,
+    raw_request: &str,
+    raw_response: &str,
+    notes: &mut String,
+    active_tab: &mut usize,
+    dock_left: &mut bool,
+    collapsed: &mut bool,
+) {
+    let mut request = raw_request.to_owned();
+    draw_inspector_sidebar(
+        ui, theme, id, &mut request, raw_response, notes, active_tab, dock_left, collapsed, true,
+    );
+    debug_assert_eq!(request, raw_request, "read-only Inspector must not rewrite the request");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inspector_sidebar(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: &str,
+    raw_request: &mut String,
+    raw_response: &str,
+    notes: &mut String,
+    active_tab: &mut usize,
+    dock_left: &mut bool,
+    collapsed: &mut bool,
+    locked: bool,
+) {
     use eframe::egui::{Color32, RichText, Sense, Stroke, StrokeKind, Vec2};
     let orange = Color32::from_rgb(0xFF, 0x66, 0x33);
     let border_col = theme.color("ui.border.default");
@@ -1671,7 +1709,7 @@ pub fn draw_inspector_and_notes_sidebar(
                         );
                         ui.add_space(4.0);
 
-                        let read_only = drill.cat == InspectorCategory::RespHeader;
+                        let read_only = locked || drill.cat == InspectorCategory::RespHeader;
                         ui.label(RichText::new("Name").size(11.0).strong());
                         ui.add_enabled(
                             !read_only,
@@ -1964,6 +2002,9 @@ pub fn draw_inspector_and_notes_sidebar(
                         true,
                         drill.expand_all,
                         |ui| {
+                            if locked {
+                                ui.disable();
+                            }
                             let mut edit_method = method.clone();
                             let mut edit_path = path.clone();
                             let mut edit_proto = proto.clone();
@@ -2081,6 +2122,9 @@ pub fn draw_inspector_and_notes_sidebar(
                                 true,
                                 drill.expand_all,
                                 |ui| {
+                                    if locked {
+                                        ui.disable();
+                                    }
                                     ui.label(RichText::new("Operation Name").size(11.0).strong());
                                     if ui
                                         .add(
@@ -2170,7 +2214,7 @@ pub fn draw_inspector_and_notes_sidebar(
                                 theme,
                                 (id, "tbl-query"),
                                 &query_params,
-                                true,
+                                !locked,
                                 &mut |idx| {
                                     if let Some((n, v)) = query_params.get(idx) {
                                         drill.open = true;
@@ -2183,7 +2227,7 @@ pub fn draw_inspector_and_notes_sidebar(
                                 },
                                 &mut |idx| delete_query = Some(idx),
                             );
-                            if ui.small_button("+ Add query parameter").clicked() {
+                            if !locked && ui.small_button("+ Add query parameter").clicked() {
                                 add_query = true;
                             }
                         },
@@ -2247,7 +2291,7 @@ pub fn draw_inspector_and_notes_sidebar(
                                 theme,
                                 (id, "tbl-body"),
                                 &body_params,
-                                true,
+                                !locked,
                                 &mut |idx| {
                                     if let Some((n, v)) = body_params.get(idx) {
                                         drill.open = true;
@@ -2260,7 +2304,7 @@ pub fn draw_inspector_and_notes_sidebar(
                                 },
                                 &mut |idx| delete_body = Some(idx),
                             );
-                            if ui.small_button("+ Add body parameter").clicked() {
+                            if !locked && ui.small_button("+ Add body parameter").clicked() {
                                 add_body = true;
                             }
                         },
@@ -2316,7 +2360,7 @@ pub fn draw_inspector_and_notes_sidebar(
                                 theme,
                                 (id, "tbl-cookies"),
                                 &req_cookies,
-                                true,
+                                !locked,
                                 &mut |idx| {
                                     if let Some((n, v)) = req_cookies.get(idx) {
                                         drill.open = true;
@@ -2329,7 +2373,7 @@ pub fn draw_inspector_and_notes_sidebar(
                                 },
                                 &mut |idx| delete_cookie = Some(idx),
                             );
-                            if ui.small_button("+ Add cookie").clicked() {
+                            if !locked && ui.small_button("+ Add cookie").clicked() {
                                 add_cookie = true;
                             }
                         },
@@ -2395,7 +2439,7 @@ pub fn draw_inspector_and_notes_sidebar(
                                 theme,
                                 (id, "tbl-req-hdrs"),
                                 &req_headers,
-                                true,
+                                !locked,
                                 &mut |idx| {
                                     if let Some((n, v)) = req_headers.get(idx) {
                                         drill.open = true;
@@ -2408,7 +2452,7 @@ pub fn draw_inspector_and_notes_sidebar(
                                 },
                                 &mut |idx| delete_hdr = Some(idx),
                             );
-                            if ui.small_button("+ Add request header").clicked() {
+                            if !locked && ui.small_button("+ Add request header").clicked() {
                                 add_hdr = true;
                             }
                         },
@@ -3513,4 +3557,40 @@ pub fn gulp_numbered_message_editor_wrapped_non_printable(
     let mut response = outer.inner;
     response.rect = outer.response.rect;
     (response, changed)
+}
+
+/// Move a table selection through its displayed (filtered and sorted) row IDs.
+pub(super) fn keyboard_history_step<T: Copy + PartialEq>(
+    ui: &mut eframe::egui::Ui,
+    focus_id: eframe::egui::Id,
+    ids: &[T],
+    selected: &mut Option<T>,
+) -> Option<usize> {
+    use eframe::egui::Key;
+    ui.interact(
+        eframe::egui::Rect::NOTHING,
+        focus_id,
+        eframe::egui::Sense::focusable_noninteractive(),
+    );
+    if ids.is_empty() || !ui.memory(|m| m.has_focus(focus_id)) {
+        return None;
+    }
+    let direction = ui.input_mut(|i| {
+        for (key, step) in [
+            (Key::ArrowDown, 1), (Key::ArrowUp, -1),
+            (Key::PageDown, 10), (Key::PageUp, -10),
+            (Key::Home, isize::MIN), (Key::End, isize::MAX),
+        ] {
+            if i.consume_key(eframe::egui::Modifiers::NONE, key) {
+                return step;
+            }
+        }
+        0
+    });
+    if direction == 0 { return None; }
+    let current = selected.and_then(|id| ids.iter().position(|x| *x == id)).unwrap_or(0);
+    let next = if direction == isize::MIN { 0 } else if direction == isize::MAX { ids.len() - 1 }
+        else { current.saturating_add_signed(direction).min(ids.len() - 1) };
+    *selected = Some(ids[next]);
+    Some(next)
 }

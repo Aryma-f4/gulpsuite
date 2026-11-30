@@ -165,6 +165,13 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                 .or(Some(0));
             app.panels.organizer.selected = selected;
             let needle = app.panels.organizer.search.trim().to_lowercase();
+            let visible_ids: Vec<usize> = app.organizer.iter().enumerate()
+                .filter(|(_, item)| needle.is_empty() || format!("{} {} {} {}", item.name, item.host, item.summary(), item.notes).to_lowercase().contains(&needle))
+                .map(|(index, _)| index).collect();
+            let history_focus = ui.id().with("organizer-table-keyboard");
+            let keyboard_row = super::keyboard_history_step(
+                ui, history_focus, &visible_ids, &mut app.panels.organizer.selected,
+            );
 
             // 1. Top Bordered Master Table (`# | Name | Host | Request | Response bytes | Notes | Actions`)
             eframe::egui::Frame::new()
@@ -173,8 +180,12 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                 .inner_margin(eframe::egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    eframe::egui::ScrollArea::vertical()
-                        .id_salt("organizer-master-table-scroll")
+                    let mut history_scroll = eframe::egui::ScrollArea::vertical()
+                        .id_salt("organizer-master-table-scroll");
+                    if let Some(row) = keyboard_row {
+                        history_scroll = history_scroll.vertical_scroll_offset(row as f32 * 27.0);
+                    }
+                    history_scroll
                         .max_height(180.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -249,6 +260,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                                             || c5.clicked()
                                         {
                                             app.panels.organizer.selected = Some(index);
+                                            ui.memory_mut(|m| m.request_focus(history_focus));
                                         }
                                         let (item_req, item_resp) = (
                                             app.organizer[index].request.clone(),

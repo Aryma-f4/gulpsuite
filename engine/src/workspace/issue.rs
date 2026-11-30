@@ -100,6 +100,13 @@ impl IssueStore {
         id
     }
 
+    /// Removes every issue `matches` selects and returns how many went.
+    pub fn remove_where(&mut self, mut matches: impl FnMut(&IssueRecord) -> bool) -> usize {
+        let before = self.records.len();
+        self.records.retain(|issue| !matches(issue));
+        before - self.records.len()
+    }
+
     pub fn len(&self) -> usize {
         self.records.len()
     }
@@ -117,6 +124,17 @@ impl IssueStore {
 mod tests {
     use super::*;
     use crate::workspace::TaskId;
+
+    #[test]
+    fn remove_where_drops_only_the_selected_issues() {
+        let mut store = IssueStore::default();
+        for url in ["https://a.test/x", "https://a.test/y", "https://b.test/x"] {
+            store.upsert(IssueRecord::new(TaskId(1), "Finding", IssueSeverity::Low, "Certain", url, None, url, 1));
+        }
+        assert_eq!(store.remove_where(|issue| issue.url.starts_with("https://a.test/")), 2);
+        assert_eq!(store.iter().map(|issue| issue.url.as_str()).collect::<Vec<_>>(), ["https://b.test/x"]);
+        assert_eq!(store.remove_where(|_| false), 0);
+    }
 
     fn issue(task_id: TaskId, evidence: &str) -> IssueRecord {
         IssueRecord::new(

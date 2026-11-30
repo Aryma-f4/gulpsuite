@@ -109,6 +109,153 @@ pub struct HeldInfo {
     pub raw: String,
 }
 
+/// How the listener treats the traffic it forwards: the Proxy settings that are not rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyOptions {
+    /// Send every request to this host instead of the one it names.
+    pub redirect_host: Option<String>,
+    /// Send every request to this port instead of the one it names.
+    pub redirect_port: Option<u16>,
+    /// Speak TLS to the origin even when the client did not.
+    pub force_tls: bool,
+    pub http10_to_server: bool,
+    /// Let a client connection, and the origin connection behind it, carry more than one request.
+    pub keep_alive: bool,
+    /// Tell the client `Connection: close` on every response.
+    pub close_response: bool,
+    /// Tell the origin `Connection: close` when keep-alive is off.
+    pub close_request: bool,
+    pub strip_proxy_headers: bool,
+    /// Drop encodings the proxy cannot decode for display (`br`, `zstd`) from `Accept-Encoding`.
+    pub strip_unsupported_encodings: bool,
+    pub strip_ws_extensions: bool,
+    /// Serve the built-in portal at `http://gulp/`.
+    pub web_interface: bool,
+}
+
+impl Default for ProxyOptions {
+    fn default() -> Self {
+        Self {
+            redirect_host: None,
+            redirect_port: None,
+            force_tls: false,
+            http10_to_server: false,
+            keep_alive: true,
+            close_response: false,
+            close_request: true,
+            strip_proxy_headers: true,
+            strip_unsupported_encodings: true,
+            strip_ws_extensions: true,
+            web_interface: true,
+        }
+    }
+}
+
+/// Where a request for `host:port` is really sent once redirection and forced TLS are applied.
+pub fn upstream_endpoint(options: &ProxyOptions, host: &str, port: u16, secure: bool) -> (String, u16, bool) {
+    let up_secure = secure || options.force_tls;
+    let up_host = options
+        .redirect_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|redirect| !redirect.is_empty())
+        .unwrap_or(host)
+        .to_owned();
+    // A plain request upgraded to TLS moves from the plain default port to the TLS one.
+    let up_port = options.redirect_port.unwrap_or(if up_secure && !secure && port == 80 { 443 } else { port });
+    (up_host, up_port, up_secure)
+}
+
+/// A message head with any `Connection` header replaced by `Connection: close`.
+fn with_connection_close(head: &str) -> String {
+    let eol = if head.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<&str> = head
+        .trim_end_matches(['\r', '\n'])
+        .split(eol)
+        .enumerate()
+        .filter(|(index, line)| *index == 0 || !line.split_once(':').is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("connection")))
+        .map(|(_, line)| line)
+        .collect();
+    lines.push("Connection: close");
+    let mut out = lines.join(eol);
+    out.push_str(eol);
+    out.push_str(eol);
+    out
+}
+
+/// The part of a proxied message a match-and-replace rule rewrites.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RulePart {
+    RequestHeader,
+    RequestBody,
+    ResponseHeader,
+}
+
+/// One enabled row of the Proxy's match-and-replace table, compiled once.
+#[derive(Clone, Debug)]
+pub struct TrafficRule {
+    pub part: RulePart,
+    /// `None` is an empty match: for a header rule that means "add this header".
+    matcher: Option<regex::Regex>,
+    replace: String,
+}
+
+impl TrafficRule {
+    /// `is_regex` false matches `find` literally. A regex `replace` may use `$1`-style groups.
+    pub fn new(part: RulePart, find: &str, replace: &str, is_regex: bool) -> Result<Self, String> {
+        let matcher = if find.is_empty() {
+            None
+        } else {
+            let pattern = if is_regex { find.to_owned() } else { regex::escape(find) };
+            Some(regex::RegexBuilder::new(&pattern).multi_line(true).build().map_err(|error| error.to_string())?)
+        };
+        // A literal replacement must not have its `$` read as a group reference.
+        let replace = if is_regex { replace.to_owned() } else { replace.replace('$', "$$") };
+        Ok(Self { part, matcher, replace })
+    }
+}
+
+/// Applies the header rules for `part` to a message head, one header line at a time: a line a rule
+/// empties is removed, and a rule with an empty match appends its replacement as a new header.
+pub fn apply_header_rules(head: &str, rules: &[TrafficRule], part: RulePart) -> String {
+    if !rules.iter().any(|rule| rule.part == part) {
+        return head.to_owned();
+    }
+    let eol = if head.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = head.trim_end_matches(['\r', '\n']).split(eol).map(str::to_owned).collect();
+    for rule in rules.iter().filter(|rule| rule.part == part) {
+        match &rule.matcher {
+            Some(matcher) => {
+                // The start line is not a header, so a header rule leaves it alone.
+                for line in lines.iter_mut().skip(1) {
+                    if matcher.is_match(line) {
+                        *line = matcher.replace_all(line, rule.replace.as_str()).into_owned();
+                    }
+                }
+                let mut index = 0;
+                lines.retain(|line| { index += 1; index == 1 || !line.is_empty() });
+            }
+            None if !rule.replace.is_empty() => lines.push(rule.replace.clone()),
+            None => {}
+        }
+    }
+    let mut out = lines.join(eol);
+    out.push_str(eol);
+    out.push_str(eol);
+    out
+}
+
+/// Applies the body rules for `part` to a text body.
+pub fn apply_body_rules(body: &str, rules: &[TrafficRule], part: RulePart) -> String {
+    let mut out = body.to_owned();
+    for rule in rules.iter().filter(|rule| rule.part == part) {
+        if let Some(matcher) = &rule.matcher {
+            out = matcher.replace_all(&out, rule.replace.as_str()).into_owned();
+        }
+    }
+    out
+}
+
 /// Match rules for an Intruder run.
 #[derive(Default, Clone)]
 pub struct MatchRules {
@@ -159,6 +306,11 @@ struct Inner {
     cookies: crate::cookies::CookieJar,
     /// The match-and-replace script, applied to requests on their way out.
     rules: std::sync::RwLock<Option<Vec<crate::bambda::Statement>>>,
+    options: std::sync::RwLock<Arc<ProxyOptions>>,
+    /// The address the listener binds; read when it starts.
+    bind: std::sync::RwLock<std::net::IpAddr>,
+    /// The enabled rows of the match-and-replace table, shared with every connection.
+    traffic_rules: std::sync::RwLock<Arc<Vec<TrafficRule>>>,
     /// The authority that signs the certificates the proxy hands to clients that ask for https.
     authority: Option<Arc<crate::tls::Authority>>,
     /// Authorities the proxy trusts on top of the system roots, for origins that serve a
@@ -331,6 +483,9 @@ impl Proxy {
                     events,
                     cookies: crate::cookies::CookieJar::new(),
                     rules: std::sync::RwLock::new(None),
+                    traffic_rules: std::sync::RwLock::new(Arc::new(Vec::new())),
+                    options: std::sync::RwLock::new(Arc::new(ProxyOptions::default())),
+                    bind: std::sync::RwLock::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
                     authority,
                     extra_roots: std::sync::Mutex::new(Vec::new()),
                     passthrough_hosts: std::sync::RwLock::new(Vec::new()),
@@ -487,10 +642,11 @@ impl Proxy {
             if reuse { return Ok(existing); }
             return Err(io::Error::other("already listening"));
         }
-        let listener = match TcpListener::bind(("127.0.0.1", port)).await {
+        let address = self.bind_address();
+        let listener = match TcpListener::bind((address, port)).await {
             Ok(listener) => listener,
             Err(error) => {
-                self.emit(Event::Error(format!("Cannot listen on port {port}: {error}")));
+                self.emit(Event::Error(format!("Cannot listen on {address} port {port}: {error}")));
                 return Err(error);
             }
         };
@@ -533,6 +689,42 @@ impl Proxy {
         let script = crate::bambda::parse(source).map_err(|e| e.to_string())?;
         *self.inner.rules.write().unwrap_or_else(|e| e.into_inner()) = Some(script);
         Ok(())
+    }
+
+    /// Replaces the forwarding options. Cheap to call every frame: nothing is written unless
+    /// something changed.
+    pub fn set_options(&self, options: ProxyOptions) {
+        if **self.inner.options.read().unwrap_or_else(|e| e.into_inner()) == options {
+            return;
+        }
+        *self.inner.options.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(options);
+    }
+
+    pub fn options(&self) -> Arc<ProxyOptions> {
+        self.inner.options.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Sets the address the listener binds the next time it starts.
+    pub fn set_bind_address(&self, address: std::net::IpAddr) {
+        *self.inner.bind.write().unwrap_or_else(|e| e.into_inner()) = address;
+    }
+
+    pub fn bind_address(&self) -> std::net::IpAddr {
+        *self.inner.bind.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Replaces the match-and-replace table rules applied to live traffic.
+    pub fn set_traffic_rules(&self, rules: Vec<TrafficRule>) {
+        *self.inner.traffic_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
+    }
+
+    /// How many match-and-replace table rules are live.
+    pub fn traffic_rule_count(&self) -> usize {
+        self.traffic_rules().len()
+    }
+
+    fn traffic_rules(&self) -> Arc<Vec<TrafficRule>> {
+        self.inner.traffic_rules.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Removes the match-and-replace script.
@@ -582,6 +774,9 @@ impl Proxy {
         let handle = self.inner.task.lock().await.take();
         if let Some(h) = handle {
             h.abort();
+            // Wait for the accept loop to really end, so its socket is closed and the port (or a
+            // new bind address) can be taken again straight away.
+            let _ = h.await;
         }
         // The capture listeners belong to the same session, so stopping the proxy stops them.
         if let Some(h) = self.inner.dns_task.lock().await.take() {
@@ -770,11 +965,24 @@ impl Proxy {
         secure: bool,
         timeout_ms: u64,
     ) -> Result<(u16, String), String> {
+        self.one_shot_secure_sni(host, port, raw, secure, timeout_ms, None).await
+    }
+
+    /// Like `one_shot_secure`, but with an optional TLS SNI override for Repeater.
+    pub async fn one_shot_secure_sni(
+        &self,
+        host: &str,
+        port: u16,
+        raw: &str,
+        secure: bool,
+        timeout_ms: u64,
+        sni: Option<String>,
+    ) -> Result<(u16, String), String> {
         // The rules apply to every request this build sends, not only the ones that pass through
         // the listener, so Repeater, the scanner and Discover see the same rewriting.
         let raw = self.apply_rules(raw);
         let roots = self.inner.extra_roots.lock().map(|roots| roots.clone()).unwrap_or_default();
-        let call = one_shot(host, port, &raw, secure, &roots);
+        let call = one_shot(host, port, &raw, secure, &roots, sni.as_deref());
         match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), call).await {
             Ok(Ok((status, response))) => {
                 let first_line = raw.lines().next().unwrap_or("");
@@ -921,8 +1129,28 @@ impl Proxy {
         }
         let (read, write) = stream.into_split();
         let reader = BufReader::new(Box::new(read) as ReadBox);
-        self.forward_request(reader, Box::new(write) as Out, head, &method, &target, false)
+        self.serve_connection(reader, Box::new(write) as Out, head, method, target, false)
             .await;
+    }
+
+    /// Serves requests on one client connection for as long as both ends keep it alive, carrying
+    /// the origin connection from one request to the next.
+    async fn serve_connection(self, reader: Io, client: Out, head: String, method: String, target: String, secure: bool) {
+        let mut kept = self.clone().forward_request(reader, client, head, &method, &target, secure, None).await;
+        while let Some(KeptAlive { mut reader, mut client, upstream }) = kept {
+            let head = match tokio::time::timeout(KEEP_ALIVE_IDLE, read_head(&mut reader)).await {
+                Ok(Ok(head)) if head.ends_with("\r\n\r\n") || head.ends_with("\n\n") => head,
+                // The client closed, went quiet or sent half a head: the connection is over.
+                _ => { let _ = client.shutdown().await; return; }
+            };
+            let mut parts = head.lines().next().unwrap_or("").split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let target = parts.next().unwrap_or("").to_string();
+            if method.is_empty() || method.eq_ignore_ascii_case("CONNECT") {
+                return;
+            }
+            kept = self.clone().forward_request(reader, client, head, &method, &target, secure, Some(upstream)).await;
+        }
     }
 
     async fn forward_request(
@@ -933,13 +1161,15 @@ impl Proxy {
         method: &str,
         target: &str,
         secure: bool,
-    ) {
+        kept: Option<UpstreamConn>,
+    ) -> Option<KeptAlive> {
         // While intercepting, the body is read in as well, so the whole message can be edited
         // before it goes out. A body too large to hold is streamed on untouched.
         let mut head = head;
+        let options = self.options();
         let capture_target = crate::http_target::request_url(&head, secure).unwrap_or_else(|_| target.to_owned());
-        if self.serve_portal(&mut client, &capture_target).await {
-            return;
+        if options.web_interface && self.serve_portal(&mut client, &capture_target).await {
+            return None;
         }
         let mut held_body: Option<Vec<u8>> = None;
         if self.inner.intercept.load(Ordering::SeqCst) {
@@ -1001,10 +1231,35 @@ impl Proxy {
                 _ => {
                     self.inner.held.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
                     self.emit(Event::Dropped { id });
-                    return;
+                    return None;
                 }
             }
         }
+
+        let traffic_rules = self.traffic_rules();
+        // A body rule needs the whole body in hand, so a sized upload is read in for it the same
+        // way interception does. A chunked or oversized one is streamed on untouched.
+        if held_body.is_none()
+            && traffic_rules.iter().any(|rule| rule.part == RulePart::RequestBody)
+            && !header_has_token(&head, "transfer-encoding", "chunked")
+        {
+            if let Some(length) = content_length(&head).filter(|length| *length > 0 && *length <= MAX_HELD_BODY) {
+                let mut buffer = vec![0u8; length];
+                if reader.read_exact(&mut buffer).await.is_err() {
+                    return None;
+                }
+                held_body = Some(buffer);
+            }
+        }
+        // Only a text body is rewritten: running a text rule over binary would corrupt it.
+        if let Some(text) = held_body.as_deref().and_then(|body| std::str::from_utf8(body).ok()) {
+            let rewritten = apply_body_rules(text, &traffic_rules, RulePart::RequestBody);
+            if rewritten != text {
+                head = fix_content_length(&head, Some(&rewritten));
+                held_body = Some(rewritten.into_bytes());
+            }
+        }
+        head = apply_header_rules(&head, &traffic_rules, RulePart::RequestHeader);
 
         let method = head.split_whitespace().next().unwrap_or(method).to_owned();
         let target_address = match crate::http_target::request_url(&head, secure) {
@@ -1012,19 +1267,33 @@ impl Proxy {
             Err(error) => {
                 let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await;
                 self.emit(Event::Error(error));
-                return;
+                return None;
             }
         };
         let service = match crate::http_target::HttpTarget::parse(&target_address) {
             Ok(service) => service,
-            Err(error) => { self.emit(Event::Error(error)); return; }
+            Err(error) => { self.emit(Event::Error(error)); return None; }
         };
         let target = target_address.as_str();
         let method = method.as_str();
         let (host, port, secure) = (service.host, service.port, service.secure);
+        // Where the request really goes: the Proxy's redirect and forced-TLS settings can point it
+        // elsewhere, while history, cookies and scope keep naming the host the client asked for.
+        let (up_host, up_port, up_secure) = upstream_endpoint(&options, &host, port, secure);
         let roots = self.inner.extra_roots.lock().map(|r| r.clone()).unwrap_or_default();
-        let mut upstream = match connect_upstream(&host, port, secure, &roots).await {
-            Ok(s) => s,
+        // Only a request without a body rides a kept origin connection: if the origin has since
+        // dropped it, the request is simply sent again, which a half-consumed upload could not be.
+        let bodyless = held_body.is_none()
+            && !content_length(&head).is_some_and(|length| length > 0)
+            && !header_has_token(&head, "transfer-encoding", "chunked");
+        let hold_responses = self.inner.intercept.load(Ordering::SeqCst) && self.inner.intercept_response.load(Ordering::SeqCst);
+        let key = (up_host.clone(), up_port, up_secure);
+        let kept = kept.filter(|conn| conn.key == key && bodyless && !hold_responses && !crate::ws::is_upgrade(&head));
+        let mut reused = kept.is_some();
+        let (mut up_reader, mut up_write) = match kept {
+            Some(conn) => (conn.reader, conn.writer),
+            None => match dial_upstream(&up_host, up_port, up_secure, &roots).await {
+            Ok(pair) => pair,
             Err(_) => {
                 let _ = client
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
@@ -1038,43 +1307,54 @@ impl Proxy {
                     response: "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".into(),
                     secure,
                 });
-                return;
+                return None;
             }
+            },
         };
         // Session handling: replay cookies this jar already holds for the target, and learn new ones
         // from the response. A request that already carries a Cookie header is left alone, so an
         // explicit cookie always wins over the jar.
         // Match-and-replace runs first, so a rule can rewrite a header the cookie jar would add.
-        let head = sanitize_upstream_request_headers(&self.apply_cookies(self.apply_rules(&head), &host, port));
-        if upstream.write_all(head.as_bytes()).await.is_err() {
+        // Read before the Proxy-* headers are stripped: a browser asks a plain proxy for a
+        // persistent connection with `Proxy-Connection`.
+        let asked_keep_alive = header_has_token(&head, "connection", "keep-alive") || header_has_token(&head, "proxy-connection", "keep-alive");
+        let head = sanitize_upstream_request_headers(&self.apply_cookies(self.apply_rules(&head), &host, port), &options);
+        let mut sent = up_write.write_all(head.as_bytes()).await.is_ok();
+        if !sent && reused {
+            // The kept connection was already dead: dial again and send on the new one.
+            reused = false;
+            if let Ok(pair) = dial_upstream(&up_host, up_port, up_secure, &roots).await {
+                (up_reader, up_write) = pair;
+                sent = up_write.write_all(head.as_bytes()).await.is_ok();
+            }
+        }
+        if !sent {
             self.emit(Event::Error(format!("write upstream: {target}")));
-            return;
+            return None;
         }
         if let Some(body) = held_body.as_ref() {
             // The body was read in while intercepting, so it is sent from here and the client's
             // stream holds nothing more to copy.
-            if upstream.write_all(body).await.is_err() {
+            if up_write.write_all(body).await.is_err() {
                 self.emit(Event::Error(format!("write upstream body: {target}")));
-                return;
+                return None;
             }
         }
 
-        let (up_read, up_write) = tokio::io::split(upstream);
         // A WebSocket upgrade is relay-only after the handshake, so the blind forwarder must not
         // start: it would consume the client half this handler needs to decode frames.
         // A WebSocket upgrade is relay-only after the handshake, so this path keeps both halves
         // here and returns before the ordinary forwarder below can take the client's read half.
         if crate::ws::is_upgrade(&head) {
-            let mut up_reader = BufReader::new(Box::new(up_read) as ReadBox);
             let (status, status_line) = take_status_line(&mut up_reader).await;
             if client.write_all(&status_line).await.is_err() {
-                return;
+                return None;
             }
             if status != 101 {
                 self.emit(Event::Error(format!(
                     "upgrade to websocket refused with {status}"
                 )));
-                return;
+                return None;
             }
             // The 101 still carries headers, so the head has to be drained before frames start.
             let mut rest = String::new();
@@ -1104,32 +1384,35 @@ impl Proxy {
                 response,
                 secure,
             });
-            self.relay_websocket(id, reader, client, up_reader, Box::new(up_write) as Out).await;
+            self.relay_websocket(id, reader, client, up_reader, up_write).await;
             self.emit(Event::WsClosed { id });
-            return;
+            return None;
         }
 
         // Never wait for client EOF: a keep-alive client does not send one. When the body was
         // read in while intercepting it has already been sent, so there is nothing left to copy.
         let mut req_body_task = None;
+        // The halves an upload would consume stay here when there is none, so the connection can
+        // carry another request afterwards.
+        let mut idle = None;
         if held_body.is_none() && (content_length(&head).is_some_and(|length| length > 0) || header_has_token(&head, "transfer-encoding", "chunked")) {
-            let mut out: Out = Box::new(up_write);
+            let mut out = up_write;
             let body_head = head.clone();
             req_body_task = Some(tokio::spawn(async move {
                 copy_framed_body(&mut reader, &mut out, &body_head, "POST", 200).await
             }));
+        } else {
+            idle = Some((reader, up_write));
         }
 
-        let mut up_reader = BufReader::new(Box::new(up_read) as ReadBox);
-
-        if self.inner.intercept.load(Ordering::SeqCst) && self.inner.intercept_response.load(Ordering::SeqCst) {
+        if hold_responses {
             // The whole response head is read in, because the length of the body is only known
             // once the headers have been seen.
             let (head_status, head_text, head_bytes) = loop {
                 let (status, head, bytes) = read_response_head(&mut up_reader).await;
-                if status == 0 { self.emit(Event::Error("Invalid response headers".into())); return; }
+                if status == 0 { self.emit(Event::Error("Invalid response headers".into())); return None; }
                 if (100..200).contains(&status) && status != 101 {
-                    if client.write_all(&bytes).await.is_err() { return; }
+                    if client.write_all(&bytes).await.is_err() { return None; }
                     continue;
                 }
                 break (status, head, bytes);
@@ -1178,7 +1461,7 @@ impl Proxy {
                             };
                             let edited = self.apply_response_mod_rules(&edited);
                             if client.write_all(edited.as_bytes()).await.is_err() {
-                                return;
+                                return None;
                             }
                             let _ = client.flush().await;
                             // The response is over, so the connection is closed cleanly. Over TLS
@@ -1193,23 +1476,29 @@ impl Proxy {
                                 response: edited,
                                 secure,
                             });
-                            return;
+                            return None;
                         }
                         _ => {
                             self.inner.held.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
                             self.emit(Event::Dropped { id });
-                            return;
+                            return None;
                         }
                     }
                 }
             }
             // Not held: what was read goes to the client, and the rest is streamed as it is.
+            // The body is framed by the head the origin sent, whatever a rule does to the copy
+            // the client sees.
+            let framing_head = head_text.clone();
+            let (head_text, head_bytes) = rewrite_response_head(head_text, head_bytes, &traffic_rules, options.close_response);
             if client.write_all(&head_bytes).await.is_err() {
-                return;
+                return None;
             }
-            let (bytes, captured) = match copy_framed_body(&mut up_reader, &mut client, &head_text, method, head_status).await {
+            let (bytes, captured) = match copy_framed_body(&mut up_reader, &mut client, &framing_head, method, head_status).await {
                 Ok(body) => body,
-                Err(error) => { self.emit(Event::Error(format!("Incomplete response: {error}"))); return; }
+                // A client that hung up mid-body is not an incomplete response.
+                Err(error) if sink_closed(&error) => return None,
+                Err(error) => { self.emit(Event::Error(format!("Incomplete response: {error}"))); return None; }
             };
             let _ = client.flush().await;
             let _ = client.shutdown().await;
@@ -1227,27 +1516,58 @@ impl Proxy {
                 response,
                 secure,
             });
-            return;
+            return None;
         }
 
         let (status, response_head, head_bytes) = loop {
-            let (status, head, bytes) = read_response_head(&mut up_reader).await;
-            if status == 0 { self.emit(Event::Error("Invalid response headers".into())); return; }
+            let (status, response_head, bytes) = read_response_head(&mut up_reader).await;
+            if status == 0 && reused {
+                // The origin closed the kept connection while it sat idle. Nothing of this request
+                // reached it, so it is sent once more on a fresh connection.
+                reused = false;
+                if let (Ok((fresh_reader, mut fresh_write)), Some((_, writer))) =
+                    (dial_upstream(&up_host, up_port, up_secure, &roots).await, idle.as_mut())
+                {
+                    if fresh_write.write_all(head.as_bytes()).await.is_ok() {
+                        up_reader = fresh_reader;
+                        *writer = fresh_write;
+                        continue;
+                    }
+                }
+            }
+            let head = response_head;
+            if status == 0 { self.emit(Event::Error("Invalid response headers".into())); return None; }
             if (100..200).contains(&status) && status != 101 {
-                if client.write_all(&bytes).await.is_err() { return; }
+                if client.write_all(&bytes).await.is_err() { return None; }
                 continue;
             }
             break (status, head, bytes);
         };
+        let framing_head = response_head.clone();
+        let (response_head, head_bytes) = rewrite_response_head(response_head, head_bytes, &traffic_rules, options.close_response);
         if client.write_all(&head_bytes).await.is_err() {
-            return;
+            return None;
         }
-        let (body, captured) = match copy_framed_body(&mut up_reader, &mut client, &response_head, method, status).await {
+        let (body, captured) = match copy_framed_body(&mut up_reader, &mut client, &framing_head, method, status).await {
             Ok(body) => body,
-            Err(error) => { self.emit(Event::Error(format!("Incomplete response: {error}"))); return; }
+            // A client that hung up mid-body is not an incomplete response.
+                Err(error) if sink_closed(&error) => return None,
+                Err(error) => { self.emit(Event::Error(format!("Incomplete response: {error}"))); return None; }
         };
         let _ = client.flush().await;
-        let _ = client.shutdown().await;
+        // The connection carries another request only when the client asked for that, the message
+        // boundaries are known on both sides, and neither end announced a close.
+        let asked = asked_keep_alive && options.keep_alive && !options.close_response;
+        let framed = !response_has_body(method, status)
+            || content_length(&framing_head).is_some()
+            || header_has_token(&framing_head, "transfer-encoding", "chunked");
+        let keep = asked && bodyless && framed && status != 101
+            && framing_head.starts_with("HTTP/1.1")
+            && !header_has_token(&framing_head, "connection", "close")
+            && !header_has_token(&response_head, "connection", "close");
+        if !keep {
+            let _ = client.shutdown().await;
+        }
 
         let response = self.apply_response_mod_rules(&decode_http_response_for_display(&response_head, &captured, false));
         for cookie in crate::cookies::parse_set_cookie_headers(&response) {
@@ -1263,6 +1583,14 @@ impl Proxy {
             response,
             secure,
         });
+        match idle {
+            Some((reader, writer)) if keep => Some(KeptAlive {
+                reader,
+                client,
+                upstream: UpstreamConn { key, reader: up_reader, writer },
+            }),
+            _ => None,
+        }
     }
 
 
@@ -1414,7 +1742,7 @@ impl Proxy {
         let mut parts = head.lines().next().unwrap_or("").split_whitespace();
         let method = parts.next().unwrap_or("").to_string();
         let target = parts.next().unwrap_or("").to_string();
-        self.forward_request(reader, client, head, &method, &target, true)
+        self.serve_connection(reader, client, head, method, target, true)
             .await;
     }
 
@@ -1768,12 +2096,65 @@ async fn read_response_head(reader: &mut Io) -> (u16, String, Vec<u8>) {
 }
 
 
+/// The response head the client is sent once the response-header rules have run over it.
+fn rewrite_response_head(head: String, bytes: Vec<u8>, rules: &[TrafficRule], close: bool) -> (String, Vec<u8>) {
+    let has_rules = rules.iter().any(|rule| rule.part == RulePart::ResponseHeader);
+    if !has_rules && !close {
+        return (head, bytes);
+    }
+    let mut rewritten = if has_rules { apply_header_rules(&head, rules, RulePart::ResponseHeader) } else { head };
+    if close {
+        rewritten = with_connection_close(&rewritten);
+    }
+    let bytes = rewritten.clone().into_bytes();
+    (rewritten, bytes)
+}
+
+/// How long a kept-alive client connection may sit idle before the proxy closes it.
+const KEEP_ALIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// An origin connection left open after a complete exchange, with the origin it leads to.
+struct UpstreamConn {
+    key: (String, u16, bool),
+    reader: Io,
+    writer: Out,
+}
+
+/// What a finished exchange hands back when the client connection can carry another request.
+struct KeptAlive {
+    reader: Io,
+    client: Out,
+    upstream: UpstreamConn,
+}
+
+/// Dials an origin and splits the connection into the halves the forwarder works with.
+async fn dial_upstream(
+    host: &str,
+    port: u16,
+    secure: bool,
+    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> io::Result<(Io, Out)> {
+    let stream = connect_upstream(host, port, secure, extra_roots, None).await?;
+    let (read, write) = tokio::io::split(stream);
+    Ok((BufReader::new(Box::new(read) as ReadBox), Box::new(write) as Out))
+}
+
+/// The TLS server name a connection presents: the SNI override when it has non-blank content,
+/// otherwise the host being dialled.
+fn effective_sni<'a>(host: &'a str, sni: Option<&'a str>) -> &'a str {
+    match sni.map(str::trim) {
+        Some(name) if !name.is_empty() => name,
+        _ => host,
+    }
+}
+
 /// Dials an origin, over TLS when the request is secure.
 async fn connect_upstream(
     host: &str,
     port: u16,
     secure: bool,
     extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+    sni: Option<&str>,
 ) -> io::Result<StreamBox> {
     let tcp = TcpStream::connect((host, port)).await?;
     if !secure {
@@ -1781,8 +2162,11 @@ async fn connect_upstream(
     }
     let config = crate::tls::client_config_arc(extra_roots).map_err(io::Error::other)?;
     let connector = tokio_rustls::TlsConnector::from(config);
-    let name = rustls::pki_types::ServerName::try_from(host.to_string())
-        .map_err(|_| io::Error::other(format!("bad server name: {host}")))?;
+    // The connection still goes to `host:port`; `sni` only changes the server name sent in the
+    // TLS handshake, so Repeater can ask a server which certificate it serves for another name.
+    let server_name = effective_sni(host, sni);
+    let name = rustls::pki_types::ServerName::try_from(server_name.to_string())
+        .map_err(|_| io::Error::other(format!("bad server name: {server_name}")))?;
     let tls = connector.connect(name, tcp).await?;
     Ok(Box::new(tls))
 }
@@ -1886,13 +2270,35 @@ fn capture_part(kept: &mut Vec<u8>, bytes: &[u8]) {
     kept.extend_from_slice(&bytes[..bytes.len().min(room)]);
 }
 
+/// Wraps an error from the side a body is being copied *to*, so callers can tell "the reader went
+/// away" (a browser that navigated off mid-download) from "the source sent a broken body".
+#[derive(Debug)]
+struct SinkClosed(io::Error);
+
+impl std::fmt::Display for SinkClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for SinkClosed {}
+
+async fn write_sink(to: &mut Out, bytes: &[u8]) -> io::Result<()> {
+    to.write_all(bytes).await.map_err(|error| io::Error::new(error.kind(), SinkClosed(error)))
+}
+
+/// True when a body copy stopped because its destination closed, not because the body was bad.
+fn sink_closed(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<SinkClosed>())
+}
+
 async fn copy_exact_body(from: &mut Io, to: &mut Out, mut length: u64, kept: &mut Vec<u8>) -> io::Result<u64> {
     let total = length;
     let mut buffer = [0u8; 16384];
     while length > 0 {
         let count = length.min(buffer.len() as u64) as usize;
         from.read_exact(&mut buffer[..count]).await?;
-        to.write_all(&buffer[..count]).await?;
+        write_sink(to, &buffer[..count]).await?;
         capture_part(kept, &buffer[..count]);
         length -= count as u64;
     }
@@ -1908,7 +2314,7 @@ async fn copy_framed_body(from: &mut Io, to: &mut Out, head: &str, method: &str,
             let line = read_bounded_line(from, 8192).await?;
             if line.is_empty() { return Err(io::Error::other("invalid chunk header")); }
             let size = u64::from_str_radix(String::from_utf8_lossy(&line).split(';').next().unwrap_or("").trim(), 16).map_err(|_| io::Error::other("invalid chunk size"))?;
-            to.write_all(&line).await?; capture_part(&mut kept, &line); total += line.len() as u64;
+            write_sink(to, &line).await?; capture_part(&mut kept, &line); total += line.len() as u64;
             if size == 0 {
                 let mut trailer_size = 0;
                 loop {
@@ -1917,14 +2323,14 @@ async fn copy_framed_body(from: &mut Io, to: &mut Out, head: &str, method: &str,
                     trailer_size += line.len();
                     if trailer_size > 65536 { return Err(io::Error::other("chunk trailers too large")); }
                     let done = line == b"\r\n" || line == b"\n";
-                    to.write_all(&line).await?; capture_part(&mut kept, &line); total += line.len() as u64;
+                    write_sink(to, &line).await?; capture_part(&mut kept, &line); total += line.len() as u64;
                     if done { return Ok((total, kept)); }
                 }
             }
             total += copy_exact_body(from, to, size, &mut kept).await?;
             let mut ending = [0; 2]; from.read_exact(&mut ending).await?;
             if ending != *b"\r\n" { return Err(io::Error::other("invalid chunk terminator")); }
-            to.write_all(&ending).await?; capture_part(&mut kept, &ending); total += 2;
+            write_sink(to, &ending).await?; capture_part(&mut kept, &ending); total += 2;
         }
     } else if let Some(length) = content_length(head) {
         let total = copy_exact_body(from, to, length as u64, &mut kept).await?;
@@ -1934,8 +2340,8 @@ async fn copy_framed_body(from: &mut Io, to: &mut Out, head: &str, method: &str,
     }
 }
 
-async fn one_shot(host: &str, port: u16, raw: &str, secure: bool, roots: &[rustls::pki_types::CertificateDer<'static>]) -> io::Result<(u16, String)> {
-    let mut stream = connect_upstream(host, port, secure, roots).await?;
+async fn one_shot(host: &str, port: u16, raw: &str, secure: bool, roots: &[rustls::pki_types::CertificateDer<'static>], sni: Option<&str>) -> io::Result<(u16, String)> {
+    let mut stream = connect_upstream(host, port, secure, roots, sni).await?;
     stream.write_all(normalise_newlines(raw).as_bytes()).await?;
     stream.flush().await?;
     let (read, _write) = tokio::io::split(stream);
@@ -2009,17 +2415,38 @@ async fn one_shot(host: &str, port: u16, raw: &str, secure: bool, roots: &[rustl
 ///    responses can always be decompressed for inspection in Proxy/Repeater/Intruder/Scanner.
 /// 2. WebSocket upgrade requests omit `Sec-WebSocket-Extensions` (`permessage-deflate`) so frames
 ///    arrive as readable RFC 6455 UTF-8/binary messages.
-fn sanitize_upstream_request_headers(raw_head: &str) -> String {
+fn sanitize_upstream_request_headers(raw_head: &str, options: &ProxyOptions) -> String {
     let is_ws = crate::ws::is_upgrade(raw_head);
+    // A WebSocket handshake depends on its `Connection: Upgrade` and its HTTP/1.1 line.
+    let close = !is_ws && !options.keep_alive && options.close_request;
+    let downgrade = !is_ws && options.http10_to_server;
+    let adjusted;
+    let raw_head = if close {
+        adjusted = with_connection_close(raw_head);
+        adjusted.as_str()
+    } else {
+        raw_head
+    };
     let mut out = String::with_capacity(raw_head.len());
     for (idx, line) in raw_head.split_inclusive('\n').enumerate() {
+        if idx == 0 && downgrade {
+            if let Some(at) = line.rfind(" HTTP/1.1") {
+                out.push_str(&line[..at]);
+                out.push_str(" HTTP/1.0");
+                out.push_str(&line[at + " HTTP/1.1".len()..]);
+                continue;
+            }
+        }
         if idx > 0 {
             if let Some((name, val)) = line.split_once(':') {
                 let name_trim = name.trim();
-                if is_ws && name_trim.eq_ignore_ascii_case("sec-websocket-extensions") {
+                if options.strip_proxy_headers && name_trim.to_ascii_lowercase().starts_with("proxy-") {
                     continue;
                 }
-                if name_trim.eq_ignore_ascii_case("accept-encoding") {
+                if is_ws && options.strip_ws_extensions && name_trim.eq_ignore_ascii_case("sec-websocket-extensions") {
+                    continue;
+                }
+                if options.strip_unsupported_encodings && name_trim.eq_ignore_ascii_case("accept-encoding") {
                     let lower = val.to_ascii_lowercase();
                     if lower.contains("br") || lower.contains("zstd") {
                         out.push_str("Accept-Encoding: gzip, deflate\r\n");
@@ -2254,6 +2681,147 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_sni_override_replaces_the_handshake_name_but_blanks_fall_back_to_the_host() {
+        assert_eq!(effective_sni("real.test", None), "real.test");
+        assert_eq!(effective_sni("real.test", Some("")), "real.test");
+        assert_eq!(effective_sni("real.test", Some("   ")), "real.test");
+        assert_eq!(effective_sni("real.test", Some(" spoof.test ")), "spoof.test");
+    }
+
+    #[test]
+    fn redirect_and_forced_tls_choose_the_origin_actually_dialled() {
+        let plain = ProxyOptions::default();
+        assert_eq!(upstream_endpoint(&plain, "a.test", 80, false), ("a.test".into(), 80, false));
+        assert_eq!(upstream_endpoint(&plain, "a.test", 8443, true), ("a.test".into(), 8443, true));
+
+        let forced = ProxyOptions { force_tls: true, ..Default::default() };
+        assert_eq!(upstream_endpoint(&forced, "a.test", 80, false), ("a.test".into(), 443, true), "default port follows the scheme");
+        assert_eq!(upstream_endpoint(&forced, "a.test", 8080, false), ("a.test".into(), 8080, true), "an explicit port is kept");
+
+        let redirected = ProxyOptions { redirect_host: Some(" 10.0.0.5 ".into()), redirect_port: Some(9000), ..Default::default() };
+        assert_eq!(upstream_endpoint(&redirected, "a.test", 443, true), ("10.0.0.5".into(), 9000, true));
+        let host_only = ProxyOptions { redirect_host: Some("b.test".into()), ..Default::default() };
+        assert_eq!(upstream_endpoint(&host_only, "a.test", 8080, false), ("b.test".into(), 8080, false));
+        let blank = ProxyOptions { redirect_host: Some("  ".into()), ..Default::default() };
+        assert_eq!(upstream_endpoint(&blank, "a.test", 80, false).0, "a.test", "a blank redirect is no redirect");
+    }
+
+    #[test]
+    fn upstream_head_options_strip_downgrade_and_close_as_asked() {
+        let head = "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\nAccept-Encoding: gzip, br\r\n\r\n";
+        let defaults = ProxyOptions::default();
+        assert_eq!(
+            sanitize_upstream_request_headers(head, &defaults),
+            "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\nConnection: keep-alive\r\nAccept-Encoding: gzip, deflate\r\n\r\n"
+        );
+        let untouched = ProxyOptions { strip_proxy_headers: false, strip_unsupported_encodings: false, ..Default::default() };
+        assert_eq!(sanitize_upstream_request_headers(head, &untouched), head);
+
+        let closing = ProxyOptions { keep_alive: false, http10_to_server: true, ..Default::default() };
+        assert_eq!(
+            sanitize_upstream_request_headers(head, &closing),
+            "GET http://a.test/ HTTP/1.0\r\nHost: a.test\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n"
+        );
+        // With keep-alive off but "close on requests" off too, the client's own header stands.
+        let neither = ProxyOptions { keep_alive: false, close_request: false, ..Default::default() };
+        assert!(sanitize_upstream_request_headers(head, &neither).contains("Connection: keep-alive"));
+    }
+
+    #[test]
+    fn a_websocket_handshake_keeps_its_upgrade_headers_whatever_the_options() {
+        let head = "GET /chat HTTP/1.1\r\nHost: a.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: x\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n";
+        let harsh = ProxyOptions { keep_alive: false, http10_to_server: true, ..Default::default() };
+        let sent = sanitize_upstream_request_headers(head, &harsh);
+        assert!(sent.starts_with("GET /chat HTTP/1.1\r\n") && sent.contains("Connection: Upgrade"), "{sent}");
+        assert!(!sent.contains("Sec-WebSocket-Extensions"));
+        let keep_extensions = ProxyOptions { strip_ws_extensions: false, ..Default::default() };
+        assert!(sanitize_upstream_request_headers(head, &keep_extensions).contains("Sec-WebSocket-Extensions"));
+    }
+
+    #[test]
+    fn close_response_replaces_the_connection_header_the_client_sees() {
+        let head = "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\n".to_string();
+        let (unchanged, _) = rewrite_response_head(head.clone(), head.clone().into_bytes(), &[], false);
+        assert_eq!(unchanged, head);
+        let (closed, bytes) = rewrite_response_head(head.clone(), head.into_bytes(), &[], true);
+        assert_eq!(closed, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n");
+        assert_eq!(bytes, closed.as_bytes());
+    }
+
+    fn rule(part: RulePart, find: &str, replace: &str, regex: bool) -> TrafficRule {
+        TrafficRule::new(part, find, replace, regex).expect("rule compiles")
+    }
+
+    #[test]
+    fn header_rules_replace_remove_and_add_whole_header_lines() {
+        let head = "GET /a?x=1 HTTP/1.1\r\nHost: h.test\r\nUser-Agent: curl/8\r\nReferer: http://from.test/\r\n\r\n";
+        let rules = [
+            rule(RulePart::RequestHeader, "^User-Agent:.*$", "User-Agent: Emulated", true),
+            rule(RulePart::RequestHeader, "^Referer:.*$", "", true),
+            rule(RulePart::RequestHeader, "", "X-Added: yes", false),
+            // A rule for another part of the message must not touch this one.
+            rule(RulePart::ResponseHeader, "^Host:.*$", "", true),
+        ];
+        assert_eq!(
+            apply_header_rules(head, &rules, RulePart::RequestHeader),
+            "GET /a?x=1 HTTP/1.1\r\nHost: h.test\r\nUser-Agent: Emulated\r\nX-Added: yes\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn header_rules_leave_the_start_line_and_unmatched_heads_alone() {
+        let head = "GET /Host:x HTTP/1.1\r\nHost: h.test\r\n\r\n";
+        let rules = [rule(RulePart::RequestHeader, "Host:", "Gone:", false)];
+        assert_eq!(apply_header_rules(head, &rules, RulePart::RequestHeader), "GET /Host:x HTTP/1.1\r\nGone: h.test\r\n\r\n");
+        assert_eq!(apply_header_rules(head, &[], RulePart::RequestHeader), head);
+    }
+
+    #[test]
+    fn literal_rules_treat_pattern_and_dollar_signs_as_text() {
+        let rules = [rule(RulePart::RequestBody, "a.c", "$1", false), rule(RulePart::RequestBody, "(\\d{2})", "<$1>", true)];
+        assert_eq!(apply_body_rules("abc a.c 42", &rules, RulePart::RequestBody), "abc $1 <42>");
+        assert!(TrafficRule::new(RulePart::RequestBody, "(", "", true).is_err(), "a broken regex is reported, not ignored");
+    }
+
+    fn body_source(bytes: &'static [u8]) -> Io {
+        BufReader::new(Box::new(bytes) as ReadBox)
+    }
+
+    /// A destination whose reader has already gone, like a browser that closed the tab.
+    fn closed_sink() -> Out {
+        let (write, read) = tokio::io::duplex(8);
+        drop(read);
+        Box::new(write)
+    }
+
+    #[tokio::test]
+    async fn a_client_that_hangs_up_mid_body_is_not_an_incomplete_response() {
+        let fixed = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+        let error = copy_framed_body(&mut body_source(b"hello"), &mut closed_sink(), fixed, "GET", 200)
+            .await
+            .expect_err("writing to a closed client fails");
+        assert!(sink_closed(&error), "fixed-length body: {error}");
+
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let error = copy_framed_body(&mut body_source(b"5\r\nhello\r\n0\r\n\r\n"), &mut closed_sink(), chunked, "GET", 200)
+            .await
+            .expect_err("writing to a closed client fails");
+        assert!(sink_closed(&error), "chunked body: {error}");
+    }
+
+    #[tokio::test]
+    async fn a_body_the_origin_cut_short_is_still_reported() {
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n";
+        let (write, _read) = tokio::io::duplex(1024);
+        let mut open: Out = Box::new(write);
+        let error = copy_framed_body(&mut body_source(b"short"), &mut open, head, "GET", 200)
+            .await
+            .expect_err("the origin sent 5 of 50 bytes");
+        assert!(!sink_closed(&error), "a truncated origin body must stay an error: {error}");
+    }
+
+
+    #[test]
     fn authority_defaults_to_https() {
         assert_eq!(split_authority("example.com"), ("example.com".into(), 443));
         assert_eq!(split_authority("example.com:8443"), ("example.com".into(), 8443));
@@ -2325,7 +2893,7 @@ mod tests {
                 .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
                 .await;
         });
-        let (status, body) = one_shot("127.0.0.1", port, "GET / HTTP/1.1\nHost: x\n\n", false, &[])
+        let (status, body) = one_shot("127.0.0.1", port, "GET / HTTP/1.1\nHost: x\n\n", false, &[], None)
             .await
             .unwrap();
         assert_eq!(status, 204);

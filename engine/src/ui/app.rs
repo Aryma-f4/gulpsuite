@@ -969,13 +969,23 @@ impl App {
         // The settings of the window are the ones the proxy runs with.
         self.proxy.set_tls_interception(self.tls_intercepting);
         self.proxy.set_intercept_response(self.intercepting_responses);
+        // The listener binds where the Proxy settings say; an address that cannot be used stops
+        // the start rather than silently falling back to another interface.
+        let address = match self.panels.proxy_panel.bind_address() {
+            Ok(address) => address,
+            Err(why) => {
+                self.status = format!("Listener not started: {why}");
+                return;
+            }
+        };
+        self.proxy.set_bind_address(address);
         let proxy = self.proxy.clone();
         let runtime = self.runtime.handle().clone();
         std::thread::spawn(move || {
             // The outcome arrives back as an event; no printing, so the UI is the only source of truth.
             let _ = runtime.block_on(proxy.start(port));
         });
-        self.status = format!("Starting listener on 127.0.0.1:{port}");
+        self.status = format!("Starting listener on {address}:{port}");
     }
 
     /// Starts the DNS capture listener and records the port it bound.
@@ -1016,6 +1026,32 @@ impl App {
             runtime.block_on(proxy.stop_smtp());
         });
         self.status = "SMTP capture stopped".into();
+    }
+
+    /// Stops the listener and starts it again, so changed listener settings (port, bind address)
+    /// take effect. Starts it when it was not running.
+    pub fn restart_proxy(&mut self, port: u16) {
+        let address = match self.panels.proxy_panel.bind_address() {
+            Ok(address) => address,
+            Err(why) => {
+                self.status = format!("Listener not restarted: {why}");
+                return;
+            }
+        };
+        self.proxy.set_intercept(self.intercepting);
+        self.proxy.set_tls_interception(self.tls_intercepting);
+        self.proxy.set_intercept_response(self.intercepting_responses);
+        self.proxy.set_bind_address(address);
+        let proxy = self.proxy.clone();
+        let runtime = self.runtime.handle().clone();
+        std::thread::spawn(move || {
+            runtime.block_on(async {
+                proxy.release_all();
+                proxy.stop().await;
+                let _ = proxy.start(port).await;
+            });
+        });
+        self.status = format!("Restarting listener on {address}:{port}");
     }
 
     pub fn stop_proxy(&mut self) {
@@ -1101,7 +1137,12 @@ impl App {
 
     /// Drains proxy events into the UI state. Called once per frame.
     fn pump(&mut self) {
+        let rejected = crate::ui::panels::proxy::sync_traffic_rules(&mut self.panels.proxy_panel, &self.proxy);
+        if !rejected.is_empty() {
+            self.status = format!("Match and replace rule not applied — {}", rejected.join("; "));
+        }
         let p = &self.panels.proxy_panel;
+        self.proxy.set_options(p.proxy_options());
         let passthrough: Vec<String> = p
             .tls_passthrough_hosts
             .lines()
@@ -1144,10 +1185,17 @@ impl App {
                     {
                         self.listening = Some(session.config.proxy_port);
                         self.panels.proxy_panel.port = session.config.proxy_port;
-                        self.status = format!(
-                            "Integrated Chromium connected to 127.0.0.1:{}",
-                            session.config.proxy_port
-                        );
+                        self.status = if session.uses_installed_browser() {
+                            format!(
+                                "Installed browser connected to Gulpsuite proxy on 127.0.0.1:{} (bundled browser unavailable)",
+                                session.config.proxy_port
+                            )
+                        } else {
+                            format!(
+                                "Integrated Chromium connected to 127.0.0.1:{}",
+                                session.config.proxy_port
+                            )
+                        };
                         self.browser_session = Some(session);
                     }
                     Ok(_) => {
@@ -1410,7 +1458,37 @@ impl App {
     }
 
     /// Sends one request off-thread; the result lands in `responses` for `take_response`.
-    pub fn send_request(&mut self, host: String, port: u16, mut raw: String, secure: bool) -> u64 {
+    pub fn send_request(&mut self, host: String, port: u16, raw: String, secure: bool) -> u64 {
+        self.send_request_sni(host, port, raw, secure, None)
+    }
+
+/// True when the request head already carries a header named `name` (case-insensitive).
+fn request_has_header(raw: &str, name: &str) -> bool {
+    crate::analysis::split_message(raw)
+        .0
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .any(|(header, _)| header.trim().eq_ignore_ascii_case(name))
+}
+
+/// The path (and query) a request targets, for a cookie-jar lookup. An absolute-form target has
+/// its scheme and authority stripped; anything unparseable falls back to "/".
+fn request_target_path(raw: &str) -> String {
+    let target = crate::analysis::split_message(raw)
+        .0
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/");
+    if let Some(rest) = target.strip_prefix("http://").or_else(|| target.strip_prefix("https://")) {
+        return rest.find('/').map_or_else(|| "/".to_string(), |at| rest[at..].to_string());
+    }
+    if target.starts_with('/') { target.to_string() } else { format!("/{target}") }
+}
+
+    /// Sends a one-off request, optionally overriding the TLS SNI (used by Repeater).
+    pub fn send_request_sni(&mut self, host: String, port: u16, mut raw: String, secure: bool, sni: Option<String>) -> u64 {
         let id = self.next_request;
         self.next_request += 1;
 
@@ -1422,7 +1500,20 @@ impl App {
             .map(|(_, ip)| ip.clone())
             .unwrap_or_else(|| host.clone());
 
-        // 2. Apply active Session Handling Rules (`Settings -> Sessions`)
+        // 2. Apply active Session Handling Rules (`Settings -> Sessions`). The "Cookie jar" action
+        // adds the cookies the proxy learned for this host, so Repeater, Scanner and Intruder reuse
+        // a captured session; other rules add a literal "Name: value" header.
+        let use_cookie_jar = self
+            .session_rules
+            .iter()
+            .any(|(enabled, _, action, _)| *enabled && action.eq_ignore_ascii_case("Cookie jar"));
+        if use_cookie_jar && !Self::request_has_header(&raw, "cookie") {
+            let path = Self::request_target_path(&raw);
+            if let Some(cookies) = self.proxy.cookies().header(host.trim(), &path, secure) {
+                let (head, body) = crate::analysis::split_message(&raw);
+                raw = format!("{head}\r\nCookie: {cookies}\r\n\r\n{body}");
+            }
+        }
         for (enabled, _rule_name, _action, hdr) in &self.session_rules {
             if *enabled && hdr.contains(':') {
                 let (head, body) = crate::analysis::split_message(&raw);
@@ -1441,7 +1532,7 @@ impl App {
         let proxy = self.proxy.clone();
         let tx = self._requests_tx.clone();
         let task = self.runtime.spawn(async move {
-            let result = proxy.one_shot_secure(&dial_host, port, &raw, secure, 15_000).await;
+            let result = proxy.one_shot_secure_sni(&dial_host, port, &raw, secure, 15_000, sni).await;
             let _ = tx.send((id, result));
         });
         self.request_tasks.insert(id, task);
@@ -4315,7 +4406,7 @@ impl App {
                                 super::panels::muted(
                                     ui,
                                     &theme,
-                                    "Runs in an isolated per-session profile pre-configured with --proxy-server, --ignore-certificate-errors-spki-list, and the preloaded Gulpsuite DOM Invader extension.",
+                                    "Runs in an isolated per-session profile with a local proxy and the Gulpsuite DOM Invader extension. By default, Chromium shows a warning for its session-CA pin. If you explicitly trust the current CA in your OS certificate store, Proxy settings can launch without that flag.",
                                 );
                                 if let Ok(pin) = self.proxy.browser_ca_pin() {
                                     ui.horizontal(|ui| {
@@ -4356,19 +4447,14 @@ impl App {
                                 ui.separator();
                                 ui.label(eframe::egui::RichText::new("Automatic project backup & Task scheduler").strong());
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.gulp_checkbox(
-                                        &mut self.auto_backup_enabled,
-                                        "Automatically back up project every (minutes):",
-                                    );
-                                    ui.add(
-                                        eframe::egui::DragValue::new(
-                                            &mut self.auto_backup_interval_mins,
-                                        )
-                                        .range(5..=240),
-                                    );
-                                    if ui.button("Schedule tasks…").clicked() {
-                                        self.show_schedule_task_modal = true;
-                                    }
+                                    ui.add_enabled_ui(false, |ui| {
+                                        ui.gulp_checkbox(&mut self.auto_backup_enabled, "Automatically back up project every (minutes):");
+                                        ui.add(eframe::egui::DragValue::new(&mut self.auto_backup_interval_mins).range(5..=240));
+                                    })
+                                    .response
+                                    .on_disabled_hover_text("Not supported yet — Gulpsuite keeps no project file to back up");
+                                    ui.add_enabled(false, eframe::egui::Button::new("Schedule tasks…"))
+                                        .on_disabled_hover_text("Not supported yet — tasks are started and paused by hand");
                                 });
                             }
                             10 => {
@@ -4517,22 +4603,14 @@ impl App {
                                 ui.separator();
                                 ui.label(eframe::egui::RichText::new("Upstream proxy & Custom DNS overrides").strong());
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label("Upstream proxy host:");
-                                    ui.add(
-                                        eframe::egui::TextEdit::singleline(
-                                            &mut self.upstream_proxy_host,
-                                        )
-                                        .hint_text("127.0.0.1")
-                                        .desired_width(120.0),
-                                    );
-                                    ui.label("Port:");
-                                    ui.add(
-                                        eframe::egui::TextEdit::singleline(
-                                            &mut self.upstream_proxy_port,
-                                        )
-                                        .hint_text("9050")
-                                        .desired_width(64.0),
-                                    );
+                                    ui.add_enabled_ui(false, |ui| {
+                                        ui.label("Upstream proxy host:");
+                                        ui.add(eframe::egui::TextEdit::singleline(&mut self.upstream_proxy_host).hint_text("127.0.0.1").desired_width(120.0));
+                                        ui.label("Port:");
+                                        ui.add(eframe::egui::TextEdit::singleline(&mut self.upstream_proxy_port).hint_text("9050").desired_width(64.0));
+                                    })
+                                    .response
+                                    .on_disabled_hover_text("Not supported yet — Gulpsuite dials origins directly; it cannot chain through another proxy");
                                     ui.separator();
                                     ui.label("DNS override host:");
                                     ui.add(
@@ -4576,6 +4654,8 @@ impl App {
                                         }
                                         if ui.button("Regenerate CA certificate").clicked() {
                                             let _ = self.proxy.regenerate_authority();
+                                            self.panels.proxy_panel.browser_ca_trusted_in_os = false;
+                                            self.close_browser_session();
                                             self.status = "Regenerated CA certificate and private key".into();
                                         }
                                     });
@@ -4854,13 +4934,33 @@ impl App {
         self.workspace.events.push(0, crate::workspace::EventLevel::Error, "Browser", &error, None);
     }
 
-    /// Both the shell icon and Proxy action launch only the bundled Chromium.
+    /// Close the owned browser before changing its certificate trust mode.
+    pub(crate) fn close_browser_session(&mut self) {
+        self.browser_session = None;
+        self.browser_updates = None;
+    }
+
+    /// Both the shell icon and Proxy action launch the integrated browser.
     pub fn open_browser(&mut self) {
+        self.open_browser_at(None);
+    }
+
+    /// The page a browser window starts on: the requested URL when it is a web URL, else the
+    /// newest captured page, else the proxy's own portal.
+    pub fn browser_start_url(requested: Option<&str>, log: &VecDeque<Transaction>) -> String {
+        let web = |candidate: &str| {
+            url::Url::parse(candidate).ok().filter(|url| matches!(url.scheme(), "http" | "https")).map(|url| url.to_string())
+        };
+        requested
+            .and_then(web)
+            .or_else(|| log.iter().rev().find_map(|tx| web(&tx.target)))
+            .unwrap_or_else(|| "http://gulp/".into())
+    }
+
+    /// Opens the integrated browser at `url`, or at the newest captured page when none is given.
+    pub fn open_browser_at(&mut self, url: Option<String>) {
         if self.browser_updates.is_some() { return; }
-        let target = self.log.iter().rev().find_map(|tx| {
-            url::Url::parse(&tx.target).ok().filter(|url| matches!(url.scheme(), "http" | "https"))
-                .map(|url| url.to_string())
-        }).unwrap_or_else(|| "http://gulp/".into());
+        let target = Self::browser_start_url(url.as_deref(), &self.log);
         if let Some(session) = &mut self.browser_session {
             if self.listening == Some(session.config.proxy_port) && session.is_running() {
                 match session.open_window(target) {
@@ -4874,7 +4974,7 @@ impl App {
         let setup = (|| {
             let app = std::env::current_exe().map_err(|e| e.to_string())?;
             Ok::<_, String>((crate::browser::BrowserInstall::from_app_executable(&app)?,
-                self.proxy.browser_ca_pin()?, crate::browser::new_profile_dir()?))
+                if self.panels.proxy_panel.browser_ca_trusted_in_os { String::new() } else { self.proxy.browser_ca_pin()? }, crate::browser::new_profile_dir()?))
         })();
         let (install, ca_spki, profile_dir) = match setup { Ok(setup) => setup, Err(error) => { self.browser_error(error); return; } };
         self.proxy.set_intercept(self.intercepting);
@@ -4883,6 +4983,8 @@ impl App {
         let proxy = self.proxy.clone();
         let requested_port = self.listening.unwrap_or(self.panels.proxy_panel.port);
         let runtime = self.runtime.handle().clone();
+        let dom_invader = self.dom_invader_enabled;
+        let dom_invader_canary = self.dom_invader_canary.clone();
         let (tx, rx) = channel();
         self.browser_updates = Some(rx);
         self.status = "Starting integrated Chromium…".into();
@@ -4895,7 +4997,7 @@ impl App {
                         .map_err(|e| format!("Cannot start browser proxy: {e}"))?,
                     Err(e) => return Err(format!("Cannot start browser proxy: {e}")),
                 };
-                let session = install.launch(crate::browser::LaunchConfig { proxy_port, ca_spki, profile_dir, target })?;
+                let session = install.launch(crate::browser::LaunchConfig { proxy_port, ca_spki, profile_dir, target, dom_invader, dom_invader_canary })?;
                 if runtime.block_on(proxy.bound_port()) != Some(proxy_port) {
                     return Err("Proxy stopped during browser startup".into());
                 }

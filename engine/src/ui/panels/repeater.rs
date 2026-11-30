@@ -1163,26 +1163,21 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                     let tab = app.panels.repeater.active_mut();
                     ui.label(RichText::new("Connections").strong());
                     if ui
-                        .checkbox(&mut tab.http1_reuse, "HTTP/1 connection reuse")
+.add_enabled(false, egui::Checkbox::new(&mut false, "HTTP/1 connection reuse"))
+                        .on_disabled_hover_text("Not supported yet — each send opens its own HTTP/1.1 connection")
                         .changed()
                     {
                         tab.custom_tab_settings = true;
                     }
                     if ui
-                        .checkbox(&mut tab.http2_reuse, "HTTP/2 connection reuse")
+.add_enabled(false, egui::Checkbox::new(&mut false, "HTTP/2 connection reuse"))
+                        .on_disabled_hover_text("Not supported yet — requests are sent over HTTP/1.1")
                         .changed()
                     {
                         tab.custom_tab_settings = true;
                     }
-                    if ui
-                        .checkbox(
-                            &mut tab.allow_http2_alpn_override,
-                            "Allow HTTP/2 ALPN override",
-                        )
-                        .changed()
-                    {
-                        tab.custom_tab_settings = true;
-                    }
+                    ui.add_enabled(false, egui::Checkbox::new(&mut false, "Allow HTTP/2 ALPN override"))
+                        .on_disabled_hover_text("Not supported yet — requests are sent over HTTP/1.1");
                     ui.separator();
                     ui.label(RichText::new("Message modification").strong());
                     if ui
@@ -1192,7 +1187,8 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                         tab.custom_tab_settings = true;
                     }
                     if ui
-                        .checkbox(&mut tab.unpack_compressed, "Unpack compressed responses")
+.add_enabled(false, egui::Checkbox::new(&mut true, "Unpack compressed responses"))
+                        .on_disabled_hover_text("Always on: gzip and deflate responses are shown decoded")
                         .changed()
                     {
                         tab.custom_tab_settings = true;
@@ -1206,33 +1202,21 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
                     {
                         tab.custom_tab_settings = true;
                     }
-                    if ui
-                        .checkbox(
-                            &mut tab.strip_conn_over_http2,
-                            "Strip Connection header over HTTP/2",
-                        )
-                        .changed()
-                    {
-                        tab.custom_tab_settings = true;
-                    }
+                    ui.add_enabled(false, egui::Checkbox::new(&mut false, "Strip Connection header over HTTP/2"))
+                        .on_disabled_hover_text("Not supported yet — requests are sent over HTTP/1.1");
                     ui.separator();
                     ui.label(RichText::new("Redirects").strong());
-                    for (m_idx, lbl) in ["Never", "On-site only", "In-scope only", "Always"]
-                        .iter()
-                        .enumerate()
-                    {
-                        if ui
-                            .radio_value(&mut tab.follow_redirects_mode, m_idx, *lbl)
-                            .changed()
-                        {
-                            tab.custom_tab_settings = true;
+                    tab.follow_redirects_mode = 0;
+                    ui.add_enabled_ui(false, |ui| {
+                        for (m_idx, lbl) in ["Never", "On-site only", "In-scope only", "Always"].iter().enumerate() {
+                            ui.radio_value(&mut tab.follow_redirects_mode, m_idx, *lbl);
                         }
-                    }
+                    })
+                    .response
+                    .on_disabled_hover_text("Not supported yet — a 3xx response is shown as-is; Repeater does not follow it");
                     if ui
-                        .checkbox(
-                            &mut tab.process_cookies_in_redirects,
-                            "Process cookies in redirects",
-                        )
+                        .add_enabled(false, egui::Checkbox::new(&mut false, "Process cookies in redirects"))
+                        .on_disabled_hover_text("Not supported yet")
                         .changed()
                     {
                         tab.custom_tab_settings = true;
@@ -3183,7 +3167,11 @@ pub(crate) fn send(app: &mut App) {
     tab.status = None;
     tab.response.clear();
     tab.in_flight = Some((host, raw.clone(), std::time::Instant::now()));
-    let id = app.send_request(target.host, target.port, raw, target.secure);
+    // An SNI override only matters on a TLS target; the connection still goes to the same host.
+    let active = app.panels.repeater.active();
+    let sni = (target.secure && active.override_sni_enabled && !active.override_sni.trim().is_empty())
+        .then(|| active.override_sni.trim().to_string());
+    let id = app.send_request_sni(target.host, target.port, raw, target.secure, sni);
     let tab = app.panels.repeater.active_mut();
     tab.pending = Some(id);
     tab.sending = true;

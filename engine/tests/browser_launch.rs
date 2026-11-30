@@ -31,7 +31,7 @@ fn config() -> LaunchConfig {
         proxy_port: 18765,
         ca_spki: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
         profile_dir: std::env::temp_dir().join("private/profile with spaces"),
-        target: "https://example.test/a?q=1".into(),
+        target: "https://example.test/a?q=1".into(), dom_invader: false, dom_invader_canary: String::new(),
     }
 }
 
@@ -161,4 +161,14 @@ fn standalone_gulpsuite_binary_discovers_staged_chromium_when_present() {
         let install = BrowserInstall::from_app_executable(&root.join("gulpsuite")).expect("staged browser");
         assert!(install.executable.is_file());
     }
+}
+
+#[test]
+fn os_trusted_ca_mode_omits_chromium_warning_flag() {
+    let mut input = config();
+    input.ca_spki.clear(); // Operator explicitly trusted this session's CA in the OS store.
+    let args = input.arguments().expect("trusted-CA launch configuration");
+    let args: Vec<_> = args.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+    assert!(args.contains(&"--proxy-server=http://127.0.0.1:18765".into()));
+    assert!(!args.iter().any(|s| s.starts_with("--ignore-certificate-errors")));
 }

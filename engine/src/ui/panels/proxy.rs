@@ -189,10 +189,13 @@ pub struct ProxyPanel {
     pub cert_custom_file: String,
     pub cert_custom_password: String,
     pub show_ca_wizard_modal: bool,
+    pub browser_ca_trusted_in_os: bool,
     pub ca_wizard_mode: usize,
     pub ca_wizard_file_path: String,
     pub ca_wizard_key_path: String,
     pub ca_wizard_password: String,
+    /// Fingerprint of the rule table last sent to the proxy, so it is only recompiled on change.
+    pub match_rules_sent: u64,
 }
 
 impl Default for ProxyPanel {
@@ -290,14 +293,15 @@ impl Default for ProxyPanel {
             filter_hide_no_response: false,
             filter_show_extensions_enabled: false,
             filter_listener_port: String::new(),
+            // Everything is shown until a class is unticked, so wiring the filter hides nothing.
             mime_html: true,
             mime_script: true,
             mime_xml: true,
-            mime_css: false,
+            mime_css: true,
             mime_other_text: true,
-            mime_images: false,
+            mime_images: true,
             mime_flash: true,
-            mime_other_binary: false,
+            mime_other_binary: true,
             show_listener_modal: false,
             http_match_rules: sample_http_rules(),
             websocket_match_rules: Vec::new(),
@@ -318,11 +322,130 @@ impl Default for ProxyPanel {
             cert_custom_file: String::new(),
             cert_custom_password: String::new(),
             show_ca_wizard_modal: false,
+            browser_ca_trusted_in_os: false,
             ca_wizard_mode: 0,
             ca_wizard_file_path: "cacert.der".into(),
             ca_wizard_key_path: "cakey.pkcs8.der".into(),
             ca_wizard_password: String::new(),
+            match_rules_sent: 0,
         }
+    }
+}
+
+/// Why a setting is shown greyed out: the proxy does not implement it, so it must not look live.
+const NOT_SUPPORTED: &str = "Not supported yet — this setting has no effect";
+
+/// Draws controls for a setting the proxy does not implement: visible, disabled and explained.
+fn unsupported(ui: &mut Ui, why: &str, add: impl FnOnce(&mut Ui)) {
+    ui.add_enabled_ui(false, add).response.on_disabled_hover_text(why);
+}
+
+/// The Proxy history filter's MIME classes, in the order of its checkboxes: HTML, Script, XML,
+/// CSS, Other text, Images, Flash, Other binary. `None` is a response that names no type, which
+/// no checkbox hides.
+pub fn mime_class(content_type: &str) -> Option<usize> {
+    let kind = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if kind.is_empty() {
+        return None;
+    }
+    Some(if kind.contains("html") {
+        0
+    } else if kind.contains("javascript") || kind.contains("ecmascript") {
+        1
+    } else if kind.starts_with("image/") {
+        5
+    } else if kind.contains("xml") {
+        2
+    } else if kind.contains("css") {
+        3
+    } else if kind.contains("shockwave-flash") {
+        6
+    } else if kind.starts_with("text/") || kind.contains("json") {
+        4
+    } else {
+        7
+    })
+}
+
+impl ProxyPanel {
+    /// The address the listener settings ask for, or why it cannot be used.
+    pub fn bind_address(&self) -> Result<std::net::IpAddr, String> {
+        use std::net::{IpAddr, Ipv4Addr};
+        match self.bind_address_mode {
+            1 => Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            2 => self
+                .bind_specific_address
+                .trim()
+                .parse()
+                .map_err(|_| format!("\"{}\" is not an IP address to bind the listener to", self.bind_specific_address.trim())),
+            _ => Ok(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        }
+    }
+
+    /// The forwarding options these settings describe.
+    pub fn proxy_options(&self) -> crate::proxy::ProxyOptions {
+        let redirect_host = Some(self.redirect_host.trim().to_owned()).filter(|host| !host.is_empty());
+        crate::proxy::ProxyOptions {
+            redirect_port: redirect_host.as_ref().and_then(|_| self.redirect_port.trim().parse().ok()),
+            redirect_host,
+            force_tls: self.force_tls,
+            http10_to_server: self.misc_http10_server,
+            keep_alive: self.misc_keep_alive,
+            close_response: self.misc_resp_conn_close,
+            close_request: self.misc_req_conn_close,
+            strip_proxy_headers: self.misc_strip_proxy_headers,
+            strip_unsupported_encodings: self.misc_strip_unsupported_encoding,
+            strip_ws_extensions: self.misc_strip_ws_extensions,
+            web_interface: !self.misc_disable_portal,
+        }
+    }
+}
+
+/// Sends the enabled HTTP match-and-replace rows to the proxy whenever the table changes.
+/// Returns the rules that could not be compiled, for the status bar.
+pub fn sync_traffic_rules(panel: &mut ProxyPanel, proxy: &crate::proxy::Proxy) -> Vec<String> {
+    use crate::proxy::{RulePart, TrafficRule};
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for rule in &panel.http_match_rules {
+        (rule.enabled, &rule.item, &rule.match_text, &rule.replace_text, rule.regex).hash(&mut hasher);
+    }
+    // Never zero, so the first frame always sends even an empty table.
+    let fingerprint = hasher.finish() | 1;
+    if fingerprint == panel.match_rules_sent {
+        return Vec::new();
+    }
+    panel.match_rules_sent = fingerprint;
+    let mut rules = Vec::new();
+    let mut rejected = Vec::new();
+    for rule in panel.http_match_rules.iter().filter(|rule| rule.enabled) {
+        let part = match rule.item.as_str() {
+            "Request header" => RulePart::RequestHeader,
+            "Request body" => RulePart::RequestBody,
+            "Response header" => RulePart::ResponseHeader,
+            _ => continue,
+        };
+        match TrafficRule::new(part, &rule.match_text, &rule.replace_text, rule.regex) {
+            Ok(rule) => rules.push(rule),
+            Err(why) => rejected.push(format!("{}: {why}", rule.match_text)),
+        }
+    }
+    proxy.set_traffic_rules(rules);
+    rejected
+}
+
+fn toggle_bambda_rules(app: &mut App) {
+    if app.panels.match_replace_enabled {
+        match app.proxy.set_rules(&app.panels.extender.script) {
+            Ok(()) => app.status = "Match and replace rules are live".into(),
+            Err(why) => {
+                app.panels.match_replace_enabled = false;
+                app.status = format!("Rules rejected: {why}");
+            }
+        }
+    } else {
+        app.proxy.clear_rules();
+        app.status = "Match and replace rules are off".into();
     }
 }
 
@@ -336,7 +459,8 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// Proxy rule-table UI. Only the Advanced Bambda controls affect live traffic.
+/// Proxy rule-table UI. Enabled HTTP header and request-body rows are applied to live traffic by
+/// `sync_traffic_rules`; the Advanced Bambda controls add a script on top.
 fn match_and_replace(app: &mut App, ui: &mut Ui) {
     eframe::egui::ScrollArea::vertical()
         .id_salt("match-replace-scroll")
@@ -369,7 +493,7 @@ fn match_and_replace(app: &mut App, ui: &mut Ui) {
                 &mut panel.match_rule_draft,
             );
             ui.add_space(20.0);
-            ui.label("Table entries are drafts and do not modify traffic.");
+            ui.label("Enabled HTTP rules for request headers, request bodies and response headers are applied to live traffic. Response body and WebSocket rules are not applied yet.");
             ui.collapsing("Advanced Bambda rules", |ui| advanced_bambda_rules(app, ui));
         });
     match_replace_dialog(app, ui);
@@ -704,18 +828,7 @@ fn advanced_bambda_rules(app: &mut App, ui: &mut Ui) {
             .checkbox(&mut app.panels.match_replace_enabled, "Enable rules")
             .changed()
         {
-            if app.panels.match_replace_enabled {
-                match app.proxy.set_rules(&app.panels.extender.script) {
-                    Ok(()) => app.status = "Match and replace rules are live".into(),
-                    Err(why) => {
-                        app.panels.match_replace_enabled = false;
-                        app.status = format!("Rules rejected: {why}");
-                    }
-                }
-            } else {
-                app.proxy.clear_rules();
-                app.status = "Match and replace rules are off".into();
-            }
+            toggle_bambda_rules(app);
         }
         if ui.button("Apply now").clicked() {
             match app.proxy.set_rules(&app.panels.extender.script) {
@@ -789,6 +902,7 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                     ui.set_width(78.0);
                     if ui
                         .add_sized([74.0, 24.0], eframe::egui::Button::new("Add"))
+                        .on_hover_text("Gulpsuite runs one listener: this opens its settings")
                         .clicked()
                     {
                         app.panels.proxy_panel.show_listener_modal = true;
@@ -801,7 +915,11 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                         app.panels.proxy_panel.show_listener_modal = true;
                     }
                     if ui
-                        .add_sized([74.0, 24.0], eframe::egui::Button::new("Remove"))
+                        .add_sized(
+                            [74.0, 24.0],
+                            eframe::egui::Button::new("Remove").wrap_mode(eframe::egui::TextWrapMode::Extend),
+                        )
+                        .on_hover_text("Gulpsuite runs one listener: this stops it")
                         .clicked()
                     {
                         app.stop_proxy();
@@ -856,11 +974,8 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                                 {
                                     app.panels.proxy_panel.show_listener_modal = true;
                                 }
-                                ui.label(if app.panels.proxy_panel.support_invisible_proxy {
-                                    "✓"
-                                } else {
-                                    ""
-                                });
+                                // Requests that name their host only in the Host header are always forwarded.
+                                ui.label("✓");
                                 let redir = if app.panels.proxy_panel.redirect_host.trim().is_empty()
                                 {
                                     String::new()
@@ -942,7 +1057,7 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                 ui.separator();
                 ui.label(
                     app.listening
-                        .map(|port| format!("Running on 127.0.0.1:{port}"))
+                        .map(|port| format!("Running on {}:{port}", app.proxy.bind_address()))
                         .unwrap_or_else(|| "Stopped".into()),
                 );
                 if ui.add(eframe::egui::Button::new(eframe::egui::RichText::new("Open browser").color(eframe::egui::Color32::WHITE)).fill(crate::ui::theme::PRIMARY_ACTION_FILL)).clicked() {
@@ -1086,10 +1201,9 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                                     &mut app.panels.proxy_panel.force_tls,
                                     "Force use of TLS",
                                 );
-                                ui.checkbox(
-                                    &mut app.panels.proxy_panel.support_invisible_proxy,
-                                    "Support invisible proxying (enable only if needed)",
-                                );
+                                unsupported(ui, "Always on: a request that names its host only in the Host header is forwarded", |ui| {
+                                    ui.checkbox(&mut true, "Support invisible proxying (always on)");
+                                });
                             }
                             2 => {
                                 ui.horizontal(|ui| {
@@ -1120,7 +1234,7 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                                         .desired_width(160.0),
                                     );
                                 });
-                                ui.horizontal(|ui| {
+                                unsupported(ui, NOT_SUPPORTED, |ui| { ui.horizontal(|ui| {
                                     ui.radio_value(
                                         &mut app.panels.proxy_panel.cert_mode,
                                         3,
@@ -1141,7 +1255,11 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                                         .password(true)
                                         .desired_width(90.0),
                                     );
-                                });
+                                }); });
+                                if app.panels.proxy_panel.cert_mode == 3 {
+                                    // Never implemented, so an old selection falls back to the default.
+                                    app.panels.proxy_panel.cert_mode = 0;
+                                }
                                 app.proxy.set_cert_mode(
                                     app.panels.proxy_panel.cert_mode,
                                     app.panels.proxy_panel.cert_specific_host.clone(),
@@ -1153,6 +1271,9 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                                     ui.label("These settings control the TLS protocols used on client connections.");
                                 });
                                 ui.add_space(8.0);
+                                ui.label("The listener always offers TLS 1.2 and TLS 1.3; older versions are not available.");
+                                app.panels.proxy_panel.tls_use_custom_protocols = false;
+                                unsupported(ui, NOT_SUPPORTED, |ui| {
                                 ui.radio_value(
                                     &mut app.panels.proxy_panel.tls_use_custom_protocols,
                                     false,
@@ -1179,6 +1300,7 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                                         "TLSv1.3",
                                     );
                                 });
+                                });
                             }
                             _ => {
                                 ui.horizontal(|ui| {
@@ -1186,17 +1308,18 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                                     ui.label("These settings control how the listener handles HTTP/2 connections.");
                                 });
                                 ui.add_space(8.0);
-                                ui.checkbox(
-                                    &mut app.panels.proxy_panel.support_http2,
-                                    "Support HTTP/2 (enable only if server supports it)",
-                                );
+                                ui.label("Connections through the proxy use HTTP/1.1 on both sides.");
+                                unsupported(ui, NOT_SUPPORTED, |ui| {
+                                    ui.checkbox(&mut false, "Support HTTP/2 (enable only if server supports it)");
+                                });
                             }
                         }
                         ui.add_space(12.0);
                         ui.separator();
                         ui.horizontal(|ui| {
                             if crate::ui::app::primary_button(ui, &theme, "OK").clicked() {
-                                app.start_proxy(app.panels.proxy_panel.port);
+                                // A running listener keeps its old port and address until restarted.
+                                app.restart_proxy(app.panels.proxy_panel.port);
                                 app.panels.proxy_panel.show_listener_modal = false;
                             }
                             if ui.button("Cancel").clicked() {
@@ -1235,10 +1358,9 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                     &mut app.panels.proxy_panel.force_tls,
                     "Force use of TLS on outgoing connections",
                 );
-                ui.checkbox(
-                    &mut app.panels.proxy_panel.support_invisible_proxy,
-                    "Support invisible proxying (enable only if needed)",
-                );
+                unsupported(ui, "Always on: a request that names its host only in the Host header is forwarded", |ui| {
+                    ui.checkbox(&mut true, "Support invisible proxying (always on)");
+                });
                 ui.separator();
                 ui.label(eframe::egui::RichText::new("Server TLS certificate:").strong());
                 ui.radio_value(
@@ -1292,6 +1414,8 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                 if ui.button("Regenerate CA certificate").clicked() {
                     match app.proxy.regenerate_authority() {
                         Ok(()) => {
+                            app.panels.proxy_panel.browser_ca_trusted_in_os = false;
+                            app.close_browser_session();
                             app.status =
                                 "Regenerated CA certificate and private key (updated PEM & DER on disk)"
                                     .into();
@@ -1315,6 +1439,17 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                 }
                 ui.monospace("http://gulp/cert");
             });
+            if ui.checkbox(
+                &mut app.panels.proxy_panel.browser_ca_trusted_in_os,
+                "I have trusted this session's CA in my OS certificate store (launch without Chromium's certificate-exception flag)",
+            ).changed() {
+                app.close_browser_session();
+            }
+            muted(
+                ui,
+                &theme,
+                "Only enable this after explicitly trusting the current Gulpsuite CA. OS trust applies beyond Gulpsuite; a new or regenerated CA must be trusted again. Turning this on restarts the integrated browser on its next launch.",
+            );
 
             if app.panels.proxy_panel.show_ca_wizard_modal {
                 let ctx = ui.ctx().clone();
@@ -1458,6 +1593,8 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                                         if let Some(der) = app.proxy.authority_der() {
                                             match std::fs::write(&path, &der) {
                                                 Ok(()) => {
+                                                    app.panels.proxy_panel.browser_ca_trusted_in_os = false;
+                                                    app.close_browser_session();
                                                     app.status = format!(
                                                         "Exported CA certificate in DER format to {path}"
                                                     );
@@ -1604,18 +1741,12 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
             ui.add_space(10.0);
             ui.separator();
             heading(ui, &theme, "WebSocket interception rules");
-            ui.checkbox(
-                &mut app.panels.proxy_panel.ws_intercept_c2s,
-                "Intercept client-to-server messages",
-            );
-            ui.checkbox(
-                &mut app.panels.proxy_panel.ws_intercept_s2c,
-                "Intercept server-to-client messages",
-            );
-            ui.checkbox(
-                &mut app.panels.proxy_panel.ws_intercept_in_scope_only,
-                "Only intercept in-scope WebSocket messages",
-            );
+            ui.label("WebSocket messages are recorded in WebSockets history but cannot be held yet.");
+            unsupported(ui, NOT_SUPPORTED, |ui| {
+                ui.checkbox(&mut false, "Intercept client-to-server messages");
+                ui.checkbox(&mut false, "Intercept server-to-client messages");
+                ui.checkbox(&mut false, "Only intercept in-scope WebSocket messages");
+            });
 
             // 4. Response modification rules
             ui.add_space(10.0);
@@ -1661,10 +1792,13 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
             ui.separator();
             heading(ui, &theme, "HTTP and WebSocket match and replace rules");
             ui.horizontal(|ui| {
-                ui.checkbox(
-                    &mut app.panels.match_replace_enabled,
-                    "Enable HTTP match and replace rules",
-                );
+                // The same switch as on the Match and replace view, so it must do the same thing.
+                if ui
+                    .checkbox(&mut app.panels.match_replace_enabled, "Enable HTTP match and replace rules")
+                    .changed()
+                {
+                    toggle_bambda_rules(app);
+                }
                 if ui.button("Open Match and replace rules").clicked() {
                     app.tool = crate::ui::app::PROXY;
                     app.view = 3;
@@ -1691,16 +1825,15 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                 &mut app.panels.proxy_panel.tls_auto_passthrough_on_error,
                 "Automatically add entries on client TLS negotiation failure",
             );
-            ui.checkbox(
-                &mut app.panels.proxy_panel.tls_passthrough_out_of_scope,
-                "Apply TLS pass through to out-of-scope items",
-            );
+            unsupported(ui, NOT_SUPPORTED, |ui| {
+                ui.checkbox(&mut false, "Apply TLS pass through to out-of-scope items");
+            });
 
             // 7. Default Proxy history message display & Proxy history logging
             ui.add_space(10.0);
             ui.separator();
             heading(ui, &theme, "Default Proxy history message display & logging");
-            ui.horizontal_wrapped(|ui| {
+            unsupported(ui, "Not supported yet — history always shows the message as it was sent", |ui| { ui.horizontal_wrapped(|ui| {
                 ui.label("Default message display:");
                 ui.radio_value(
                     &mut app.panels.proxy_panel.default_history_display,
@@ -1717,12 +1850,12 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                     2,
                     "Auto-modified",
                 );
-            });
+            }); });
 
             // 8. Default Proxy interception state
             ui.add_space(6.0);
             heading(ui, &theme, "Default Proxy interception state");
-            ui.horizontal_wrapped(|ui| {
+            unsupported(ui, "Not supported yet — interception always starts off", |ui| { ui.horizontal_wrapped(|ui| {
                 ui.radio_value(
                     &mut app.panels.proxy_panel.default_interception_state,
                     0,
@@ -1738,7 +1871,7 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                     2,
                     "Restore setting from last session",
                 );
-            });
+            }); });
 
             // 9. Miscellaneous
             ui.add_space(10.0);
@@ -1749,10 +1882,9 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                     &mut app.panels.proxy_panel.misc_http10_server,
                     "Use HTTP/1.0 in requests to server",
                 );
-                cols[0].checkbox(
-                    &mut app.panels.proxy_panel.misc_http10_client,
-                    "Use HTTP/1.0 in responses to client",
-                );
+                unsupported(&mut cols[0], NOT_SUPPORTED, |ui| {
+                    ui.checkbox(&mut false, "Use HTTP/1.0 in responses to client");
+                });
                 cols[0].checkbox(
                     &mut app.panels.proxy_panel.misc_keep_alive,
                     "Use keep-alive for HTTP/1 if the server supports it",
@@ -1761,10 +1893,15 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                     &mut app.panels.proxy_panel.misc_resp_conn_close,
                     "Set response header \"Connection: close\"",
                 );
-                cols[0].checkbox(
-                    &mut app.panels.proxy_panel.misc_req_conn_close,
-                    "Set \"Connection: close\" on incoming requests",
-                );
+                cols[0]
+                    .add_enabled(
+                        !app.panels.proxy_panel.misc_keep_alive,
+                        eframe::egui::Checkbox::new(
+                            &mut app.panels.proxy_panel.misc_req_conn_close,
+                            "Set \"Connection: close\" on incoming requests",
+                        ),
+                    )
+                    .on_disabled_hover_text("Applies when keep-alive above is off");
                 cols[0].checkbox(
                     &mut app.panels.proxy_panel.misc_strip_proxy_headers,
                     "Strip Proxy-* headers in incoming requests",
@@ -1777,22 +1914,17 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                     &mut app.panels.proxy_panel.misc_strip_ws_extensions,
                     "Strip Sec-WebSocket-Extensions headers in incoming requests",
                 );
-                cols[1].checkbox(
-                    &mut app.panels.proxy_panel.misc_unpack_compressed_req,
-                    "Unpack compressed requests",
-                );
-                cols[1].checkbox(
-                    &mut app.panels.proxy_panel.misc_unpack_compressed_resp,
-                    "Unpack compressed in responses",
-                );
+                unsupported(&mut cols[1], "Not supported yet — messages are forwarded as sent; gzip and deflate are decoded for display only", |ui| {
+                    ui.checkbox(&mut false, "Unpack compressed requests");
+                    ui.checkbox(&mut false, "Unpack compressed in responses");
+                });
                 cols[1].checkbox(
                     &mut app.panels.proxy_panel.misc_disable_portal,
                     "Disable web interface at http://gulpsuite",
                 );
-                cols[1].checkbox(
-                    &mut app.panels.proxy_panel.misc_suppress_errors,
-                    "Suppress Gulp error messages in browser",
-                );
+                unsupported(&mut cols[1], "Always on: the proxy answers a failed request with an empty 502, never an error page", |ui| {
+                    ui.checkbox(&mut true, "Suppress Gulp error messages in browser");
+                });
                 cols[1].checkbox(
                     &mut app.panels.proxy_panel.misc_dont_log_history,
                     "Don't send items to Proxy history or live tasks",
@@ -2444,7 +2576,10 @@ fn history(app: &mut App, ui: &mut Ui) {
                 // Top row: `[ Settings mode | Bambda mode ]` segmented toggle + `?` & `⚙` icons (`filter-settings-http.png`)
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut p.filter_mode_bambda, false, "Settings mode");
-                    ui.selectable_value(&mut p.filter_mode_bambda, true, "Bambda mode");
+                    p.filter_mode_bambda = false;
+                    unsupported(ui, "Not supported yet — the history filter runs from the settings below", |ui| {
+                        ui.selectable_value(&mut p.filter_mode_bambda, true, "Bambda mode");
+                    });
                     ui.with_layout(
                         eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
                         |ui| {
@@ -2583,9 +2718,9 @@ fn history(app: &mut App, ui: &mut Ui) {
                         p.status_4xx = true;
                         p.status_5xx = true;
                     }
-                    if ui.button("↔ Convert to Bambda").clicked() {
-                        p.filter_mode_bambda = true;
-                    }
+                    unsupported(ui, "Not supported yet — the history filter runs from the settings above", |ui| {
+                        let _ = ui.button("↔ Convert to Bambda");
+                    });
                     ui.with_layout(
                         eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
                         |ui| {
@@ -2617,6 +2752,20 @@ fn history(app: &mut App, ui: &mut Ui) {
     let case_sensitive = app.panels.proxy_panel.case_sensitive;
     let negative_search = app.panels.proxy_panel.negative_search;
     let hide_ext_on = app.panels.proxy_panel.hide_extensions_enabled;
+    let mime_shown = {
+        let p = &app.panels.proxy_panel;
+        [p.mime_html, p.mime_script, p.mime_xml, p.mime_css, p.mime_other_text, p.mime_images, p.mime_flash, p.mime_other_binary]
+    };
+    let hide_no_response = app.panels.proxy_panel.filter_hide_no_response;
+    let show_ext_on = app.panels.proxy_panel.filter_show_extensions_enabled;
+    // One listener serves everything, so a port filter either matches all of it or none.
+    let other_listener = app
+        .panels
+        .proxy_panel
+        .filter_listener_port
+        .trim()
+        .parse::<u16>()
+        .is_ok_and(|port| app.listening.is_some_and(|bound| bound != port));
     let hide_exts: Vec<String> = app
         .panels
         .proxy_panel
@@ -2677,6 +2826,7 @@ fn history(app: &mut App, ui: &mut Ui) {
         app.panels.target_panel.scope.hash(&mut h);
         app.panels.target_panel.scope_exclude.hash(&mut h);
         mime_filter.hash(&mut h);
+        (mime_shown, hide_no_response, show_ext_on, other_listener).hash(&mut h);
         (only_notes, only_highlighted, hide_ext_on).hash(&mut h);
         show_exts.hash(&mut h);
         hide_exts.hash(&mut h);
@@ -2757,13 +2907,27 @@ fn history(app: &mut App, ui: &mut Ui) {
                     if mime_filter != "All" && mime != mime_filter {
                         return None;
                     }
+                    if other_listener || (hide_no_response && tx.response.is_empty()) {
+                        return None;
+                    }
+                    if mime_shown.contains(&false) {
+                        let content_type = tx
+                            .response
+                            .lines()
+                            .take_while(|line| !line.is_empty())
+                            .find_map(|line| line.split_once(':').filter(|(name, _)| name.trim().eq_ignore_ascii_case("content-type")))
+                            .map_or("", |(_, value)| value);
+                        if mime_class(content_type).is_some_and(|class| !mime_shown[class]) {
+                            return None;
+                        }
+                    }
                     if only_notes && note.is_empty() {
                         return None;
                     }
                     if only_highlighted && highlight.is_none() {
                         return None;
                     }
-                    if !show_exts.is_empty() && !show_exts.iter().any(|e| e == &ext) {
+                    if show_ext_on && !show_exts.is_empty() && !show_exts.iter().any(|e| e == &ext) {
                         return None;
                     }
                     if hide_ext_on && !ext.is_empty() && hide_exts.iter().any(|e| e == &ext) {
@@ -2875,6 +3039,11 @@ fn history(app: &mut App, ui: &mut Ui) {
         arc
     };
 
+    let history_focus = ui.id().with("proxy-history-keyboard");
+    let visible_ids: Vec<_> = visible.iter().map(|row| row.index).collect();
+    let keyboard_row = super::keyboard_history_step(
+        ui, history_focus, &visible_ids, &mut app.panels.proxy_panel.selected,
+    );
     // One horizontal viewport keeps header and body aligned; only the body scrolls
     // vertically. Column widths never depend on URL/title/note length.
     let table_h = if app.panels.proxy_panel.selected.is_some() {
@@ -2988,8 +3157,12 @@ fn history(app: &mut App, ui: &mut Ui) {
             }
             ui.painter()
                 .hline(header.x_range(), header.bottom(), border);
-            egui::ScrollArea::vertical()
-                .id_salt("proxy-history-scroll")
+            let mut history_scroll = egui::ScrollArea::vertical()
+                .id_salt("proxy-history-scroll");
+            if let Some(row) = keyboard_row {
+                history_scroll = history_scroll.vertical_scroll_offset(row as f32 * 22.0);
+            }
+            history_scroll
                 .max_height(table_h)
                 .auto_shrink([false, false])
                 .show_rows(ui, 22.0, visible.len(), |ui, range| {
@@ -3045,6 +3218,10 @@ fn history(app: &mut App, ui: &mut Ui) {
                                     history_cell(ui, col, cell, value, text_color, selected);
                                 if response.clicked() || response.secondary_clicked() {
                                     app.panels.proxy_panel.selected = Some(index);
+                                    ui.memory_mut(|m| m.request_focus(history_focus));
+                                }
+                                if keyboard_row.is_some() && selected && col == 0 {
+                                    ui.memory_mut(|m| m.request_focus(history_focus));
                                 }
                                 if response.double_clicked() {
                                     app.panels.proxy_panel.detached_row = Some(index);
@@ -3378,5 +3555,70 @@ mod tests {
             all.contains("Cancel"),
             "a parked response is cancelled rather than dropped: {all}"
         );
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn mime_classes_follow_the_filter_checkboxes() {
+        for (content_type, class) in [
+            ("text/html; charset=utf-8", Some(0)),
+            ("application/javascript", Some(1)),
+            ("application/xml", Some(2)),
+            ("text/css", Some(3)),
+            ("application/json", Some(4)),
+            ("text/plain", Some(4)),
+            ("image/png", Some(5)),
+            // An SVG is an image even though its type says XML.
+            ("image/svg+xml", Some(5)),
+            ("application/x-shockwave-flash", Some(6)),
+            ("application/octet-stream", Some(7)),
+            ("font/woff2", Some(7)),
+            ("", None),
+            (" ; charset=utf-8", None),
+        ] {
+            assert_eq!(mime_class(content_type), class, "{content_type:?}");
+        }
+    }
+
+    #[test]
+    fn the_bind_setting_picks_loopback_all_interfaces_or_a_valid_address() {
+        let mut panel = ProxyPanel::default();
+        assert_eq!(panel.bind_address().unwrap().to_string(), "127.0.0.1");
+        panel.bind_address_mode = 1;
+        assert_eq!(panel.bind_address().unwrap().to_string(), "0.0.0.0");
+        panel.bind_address_mode = 2;
+        panel.bind_specific_address = " 192.168.1.20 ".into();
+        assert_eq!(panel.bind_address().unwrap().to_string(), "192.168.1.20");
+        panel.bind_specific_address = "my-laptop".into();
+        assert!(panel.bind_address().unwrap_err().contains("my-laptop"), "a host name is refused, not guessed");
+    }
+
+    #[test]
+    fn the_settings_map_onto_the_forwarding_options() {
+        let mut panel = ProxyPanel::default();
+        let defaults = panel.proxy_options();
+        assert_eq!(defaults, crate::proxy::ProxyOptions::default(), "untouched settings change nothing");
+
+        panel.redirect_host = " 10.0.0.5 ".into();
+        panel.redirect_port = "9000".into();
+        panel.force_tls = true;
+        panel.misc_keep_alive = false;
+        panel.misc_disable_portal = true;
+        panel.misc_strip_proxy_headers = false;
+        let options = panel.proxy_options();
+        assert_eq!(options.redirect_host.as_deref(), Some("10.0.0.5"));
+        assert_eq!(options.redirect_port, Some(9000));
+        assert!(options.force_tls && !options.keep_alive && !options.web_interface && !options.strip_proxy_headers);
+
+        // A port without a host redirects nothing, and a port that is not a number is ignored.
+        panel.redirect_host.clear();
+        assert_eq!(panel.proxy_options().redirect_port, None);
+        panel.redirect_host = "h.test".into();
+        panel.redirect_port = "eighty".into();
+        assert_eq!(panel.proxy_options().redirect_port, None);
     }
 }

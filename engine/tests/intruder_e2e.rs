@@ -277,7 +277,8 @@ fn native_intruder_runs_pitchfork_and_keeps_results_while_dashboard_is_visible()
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let mut seen = Vec::new();
-        for _ in 0..2 {
+        // Baseline request plus the two pitchfork payload requests.
+        for _ in 0..3 {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(3)))
@@ -322,11 +323,14 @@ fn native_intruder_runs_pitchfork_and_keeps_results_while_dashboard_is_visible()
     harness.run();
     let panel = &harness.state().panels.intruder;
     assert!(!panel.running);
-    assert_eq!(panel.results.len(), 2);
+    assert_eq!(panel.results.len(), 3, "a baseline row plus two payload rows");
     assert!(panel
         .results
         .iter()
         .all(|row| row.status == 201 && row.response.ends_with("ok")));
+    // The base request is the template with its payload positions removed.
+    let baseline = panel.results.iter().find(|row| row.comment == "Baseline").expect("baseline row");
+    assert_eq!(baseline.payloads, vec!["(base request)".to_string()]);
     assert_eq!(
         harness
             .state()
@@ -338,6 +342,7 @@ fn native_intruder_runs_pitchfork_and_keeps_results_while_dashboard_is_visible()
         gulpsuite::workspace::TaskState::Completed
     );
     let seen = server.join().unwrap();
+    assert!(seen.iter().any(|raw| raw.starts_with("GET /?u=u&p=p ")), "the baseline is the unmodified base request");
     assert!(seen
         .iter()
         .any(|raw| raw.starts_with("GET /?u=alice&p=one ")));
@@ -352,4 +357,124 @@ fn native_intruder_runs_pitchfork_and_keeps_results_while_dashboard_is_visible()
         harness.state().panels.repeater.active().host,
         format!("http://127.0.0.1:{port}")
     );
+}
+
+/// An origin that drops the first connection it accepts (a network failure) and echoes the request
+/// head of every connection after it.
+async fn flaky_echo_origin() -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut first = true;
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            if std::mem::replace(&mut first, false) {
+                drop(stream);
+                continue;
+            }
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    if stream.read_exact(&mut byte).await.is_err() { return; }
+                    request.push(byte[0]);
+                }
+                let _ = stream
+                    .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", request.len(), String::from_utf8_lossy(&request)).as_bytes())
+                    .await;
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn retries_recover_a_dropped_connection_and_baseline_and_connection_close_are_applied() {
+    let port = flaky_echo_origin().await;
+    let requests = generate_requests(
+        "GET /p?x=§v§ HTTP/1.1\r\nHost: old.test\r\nConnection: keep-alive\r\n\r\n",
+        AttackType::Sniper,
+        &sets(&[&["one"]]),
+        10,
+    )
+    .unwrap();
+    let (proxy, _) = Proxy::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let options = AttackOptions {
+        retries: 2,
+        connection_close: true,
+        store_responses: false,
+        baseline: Some("GET /p?x=base HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".into()),
+        ..Default::default()
+    };
+    run_attack(
+        proxy,
+        HttpTarget::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+        requests,
+        options,
+        AttackControl::default(),
+        tx,
+    )
+    .await;
+    let results: Vec<_> = rx
+        .try_iter()
+        .filter_map(|update| if let AttackUpdate::Result(r) = update { Some(r) } else { None })
+        .collect();
+    // Baseline plus the one payload request, both recovered after the dropped connection.
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| r.status == 200), "the dropped connection was retried: {:?}", results.iter().map(|r| r.status).collect::<Vec<_>>());
+    // store_responses off keeps the length but drops the body.
+    assert!(results.iter().all(|r| r.length > 0 && r.response.is_empty()));
+    let baseline = results.iter().find(|r| r.comment == "Baseline").expect("a baseline row");
+    assert_eq!(baseline.payloads, vec!["(base request)".to_string()]);
+    let payload = results.iter().find(|r| r.comment != "Baseline").unwrap();
+    // The echoed request the server received carries the forced close header, not keep-alive.
+    assert!(payload.request.contains("Connection: close\r\n") && !payload.request.contains("keep-alive"), "{}", payload.request);
+}
+
+#[test]
+fn an_enabled_cookie_jar_rule_adds_captured_cookies_to_one_shot_requests() {
+    use egui_kittest::Harness;
+    use gulpsuite::ui::app::App;
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else { break };
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut req = Vec::new();
+            let mut byte = [0];
+            while !req.ends_with(b"\r\n\r\n") {
+                if stream.read_exact(&mut byte).is_err() { break; }
+                req.push(byte[0]);
+            }
+            seen.push(String::from_utf8_lossy(&req).to_string());
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+        seen
+    });
+    let mut harness = Harness::builder()
+        .with_size(eframe::egui::vec2(1200.0, 780.0))
+        .build_eframe(|cc| {
+            let mut app = App::with_context(&cc.egui_ctx);
+            // Teach the jar a cookie for the host, as a captured response would.
+            app.proxy.cookies().store("127.0.0.1", "SESSION=abc123; Path=/");
+            app
+        });
+    // The default session rule ("Cookie jar", enabled) is in force: the host is bare, the port
+    // is passed separately, the way Repeater/Scanner/Intruder call it.
+    harness.state_mut().send_request("127.0.0.1".into(), port, format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"), false);
+    harness.state_mut().session_rules[0].0 = false;
+    harness.state_mut().send_request("127.0.0.1".into(), port, format!("GET /second HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"), false);
+    // Drive the app runtime until both requests have come back (or a deadline).
+    // Both requests dispatch immediately on the app runtime; step a little so the UI drains them.
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        harness.step();
+    }
+    let seen = server.join().unwrap();
+    assert!(seen.iter().any(|r| r.starts_with("GET / ") && r.contains("Cookie: SESSION=abc123")), "jar cookie added when the rule is on: {seen:?}");
+    assert!(seen.iter().any(|r| r.starts_with("GET /second ") && !r.contains("Cookie:")), "no cookie when the rule is off: {seen:?}");
 }

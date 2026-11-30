@@ -189,7 +189,7 @@ async fn bundled_chromium_login_post_body_is_in_history() {
             proxy_port: proxy.start(0).await.unwrap(),
             ca_spki: proxy.browser_ca_pin().unwrap(),
             profile_dir: profile.clone(),
-            target: format!("{scheme}://127.0.0.1:{port}/"),
+            target: format!("{scheme}://127.0.0.1:{port}/"), dom_invader: false, dom_invader_canary: String::new(),
         };
         let browser = install.clone();
         let dom = tokio::task::spawn_blocking(move || {

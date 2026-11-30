@@ -149,6 +149,12 @@ fn percent_encode(s: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Decodes `%xx` escapes in `s`, returning it unchanged when it holds none or is malformed.
+/// Used where a decoded form is a best-effort convenience, not a strict parse.
+pub fn url_decode(s: &str) -> String {
+    percent_decode(s, false).unwrap_or_else(|_| s.to_owned())
+}
+
 fn percent_decode(s: &str, plus_as_space: bool) -> Result<String, String> {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());

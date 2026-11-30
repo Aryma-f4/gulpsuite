@@ -187,6 +187,11 @@ fn http(app: &mut App, ui: &mut Ui) {
         app.panels.logger.selected = rows.first().map(|(idx, _)| *idx);
     }
 
+    let history_focus = ui.id().with("logger-history-keyboard");
+    let visible_ids: Vec<_> = rows.iter().map(|(index, _)| *index).collect();
+    let keyboard_row = super::keyboard_history_step(
+        ui, history_focus, &visible_ids, &mut app.panels.logger.selected,
+    );
     let table_h = if app.panels.logger.selected.is_some() {
         app.panels
             .logger
@@ -283,8 +288,12 @@ fn http(app: &mut App, ui: &mut Ui) {
                     .hline(hdr_rect.x_range(), hdr_rect.bottom(), Stroke::new(1.0, border_col));
 
                 let row_h = 23.0_f32;
-                egui::ScrollArea::vertical()
-                    .id_salt("logger-table-scroll")
+                let mut history_scroll = egui::ScrollArea::vertical()
+                    .id_salt("logger-table-scroll");
+                if let Some(row) = keyboard_row {
+                    history_scroll = history_scroll.vertical_scroll_offset(row as f32 * row_h);
+                }
+                history_scroll
                     .max_height((table_h - 28.0).max(88.0))
                     .auto_shrink([false, false])
                     .show_rows(ui, row_h, rows.len(), |ui, range| {
@@ -295,6 +304,10 @@ fn http(app: &mut App, ui: &mut Ui) {
                             ui.push_id(("logger-row", *index), |ui| {
                                 let (row_rect, row_resp) =
                                     ui.allocate_exact_size(Vec2::new(total_w, row_h), Sense::click());
+                                row_resp.widget_info(|| egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel, true, selected,
+                                    format!("Logger row {}", tx.target),
+                                ));
                                 let hovered = row_resp.hovered();
                                 let row_fill = if selected {
                                     if theme.dark {
@@ -362,6 +375,7 @@ fn http(app: &mut App, ui: &mut Ui) {
                                         );
                                         if cell_hover.clicked() || cell_hover.secondary_clicked() {
                                             app.panels.logger.selected = Some(*index);
+                                            ui.memory_mut(|m| m.request_focus(history_focus));
                                         }
                                         app.context_menu(&cell_hover, *index);
                                         cell_hover.on_hover_text(text_val);
@@ -370,6 +384,10 @@ fn http(app: &mut App, ui: &mut Ui) {
                                 }
                                 if row_resp.clicked() || row_resp.secondary_clicked() {
                                     app.panels.logger.selected = Some(*index);
+                                    ui.memory_mut(|m| m.request_focus(history_focus));
+                                }
+                                if keyboard_row.is_some() && selected {
+                                    ui.memory_mut(|m| m.request_focus(history_focus));
                                 }
                                 app.context_menu(&row_resp, *index);
                             });

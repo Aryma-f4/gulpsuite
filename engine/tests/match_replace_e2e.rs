@@ -147,3 +147,93 @@ fn the_rules_reach_the_listener_not_only_one_shot() {
     assert!(seen, "the proxy should have recorded the request");
     rt.block_on(proxy.stop());
 }
+
+/// An origin that echoes the whole request, body included, reading until `Content-Length` is met.
+async fn start_full_echo_origin() -> u16 {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut request = Vec::new();
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if body.len() >= length {
+                            break;
+                        }
+                    }
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    request.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.write_all(&request).await;
+            });
+        }
+    });
+    port
+}
+
+/// Sends one raw request through the proxy as a client would and returns everything that comes back.
+fn through_proxy(proxy_port: u16, request: &str) -> String {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", proxy_port)).expect("connect to proxy");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.write_all(request.as_bytes()).expect("write request");
+    let mut out = String::new();
+    let _ = stream.read_to_string(&mut out);
+    out
+}
+
+#[test]
+fn table_rules_rewrite_request_headers_request_body_and_response_headers() {
+    use gulpsuite::proxy::{RulePart, TrafficRule};
+    let rt = runtime();
+    let port = rt.block_on(start_full_echo_origin());
+    let (proxy, _events) = gulpsuite::proxy::Proxy::new();
+    proxy.set_intercept(false);
+    let proxy_port = rt.block_on(proxy.start(0)).expect("proxy starts");
+    let host = format!("127.0.0.1:{port}");
+    let request = format!(
+        "POST http://{host}/login HTTP/1.1\r\nHost: {host}\r\nUser-Agent: real-agent\r\nReferer: http://from.test/\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\n\r\nrole=user"
+    );
+
+    // Without rules the origin sees the request as sent.
+    let plain = through_proxy(proxy_port, &request);
+    assert!(plain.contains("User-Agent: real-agent") && plain.contains("role=user"), "{plain}");
+    assert!(plain.contains("Content-Type: text/plain"), "{plain}");
+
+    proxy.set_traffic_rules(vec![
+        TrafficRule::new(RulePart::RequestHeader, "^User-Agent:.*$", "User-Agent: emulated", true).unwrap(),
+        TrafficRule::new(RulePart::RequestHeader, "^Referer:.*$", "", true).unwrap(),
+        TrafficRule::new(RulePart::RequestBody, "role=user", "role=administrator", false).unwrap(),
+        TrafficRule::new(RulePart::ResponseHeader, "^Content-Type:.*$", "Content-Type: text/rewritten", true).unwrap(),
+    ]);
+    let rewritten = through_proxy(proxy_port, &request);
+    // The echo origin returns the request it received as the response body.
+    assert!(rewritten.contains("User-Agent: emulated"), "request header not replaced: {rewritten}");
+    assert!(!rewritten.contains("Referer:"), "request header not removed: {rewritten}");
+    assert!(rewritten.contains("role=administrator"), "request body not rewritten: {rewritten}");
+    assert!(rewritten.contains("Content-Length: 18\r\n"), "body length not kept in step: {rewritten}");
+    // The response head the client receives is the rewritten one, and the body still arrives whole.
+    assert!(rewritten.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/rewritten\r\n"), "{rewritten}");
+    assert!(rewritten.ends_with("role=administrator"), "response body cut short: {rewritten}");
+
+    proxy.set_traffic_rules(Vec::new());
+    let cleared = through_proxy(proxy_port, &request);
+    assert!(cleared.contains("User-Agent: real-agent") && cleared.contains("role=user"), "{cleared}");
+    rt.block_on(proxy.stop());
+}

@@ -1884,7 +1884,7 @@ fn draw_launcher_step_configuration(app: &mut App, ui: &mut Ui) {
 
         ui.add_space(6.0);
         ui.checkbox(
-            &mut app.panels.scanner.remember_choice,
+            &mut false,
             "Remember my choice for future scans",
         );
     } else {
@@ -1921,7 +1921,7 @@ fn draw_launcher_step_configuration(app: &mut App, ui: &mut Ui) {
             ui.add(egui::DragValue::new(&mut app.panels.scanner.max_pages).range(1..=5_000));
         });
         ui.checkbox(
-            &mut app.panels.scanner.use_browser_for_crawl,
+            &mut false,
             "Use Gulpsuite's browser for crawl and audit (supports URL fragments # and SPAs)",
         );
         ui.checkbox(
@@ -2339,10 +2339,9 @@ fn draw_launcher_step_app_login(app: &mut App, ui: &mut Ui) {
             theme.color("ui.icon.default"),
             LauncherIcon::RecordR,
         );
-        ui.checkbox(
-            &mut panel.use_recorded_logins,
-            "Use recorded login sequences (Navigation Recorder JSON)",
-        );
+        panel.use_recorded_logins = false;
+        ui.add_enabled(false, egui::Checkbox::new(&mut panel.use_recorded_logins, "Use recorded login sequences (Navigation Recorder JSON)"))
+            .on_disabled_hover_text("Not supported yet — use the username / password credentials above to authenticate");
     });
     if panel.use_recorded_logins {
         let mut del_rec = None;
@@ -2413,7 +2412,7 @@ fn draw_launcher_step_resource_pool(app: &mut App, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label("Pool name:");
             ui.add(
-                egui::TextEdit::singleline(&mut panel.resource_pool_name)
+                egui::TextEdit::singleline(&mut panel.resource_pool_name).interactive(false)
                     .desired_width(f32::INFINITY),
             );
         });
@@ -2918,14 +2917,13 @@ pub fn draw_scanner_modals(app: &mut App, ctx: &egui::Context) {
                         p.report_file_path = "gulpsuite-scanner-report.xml".into();
                     }
                     if p.report_format == 1 {
-                        ui.checkbox(
-                            &mut p.report_base64_xml,
-                            "Base64-encode requests and responses",
-                        );
+                        ui.add_enabled(false, egui::Checkbox::new(&mut false, "Base64-encode requests and responses"))
+                            .on_disabled_hover_text("Not supported yet — the report lists issues, not full requests");
                     }
                 });
                 ui.horizontal(|ui| {
-                    let _ = ui.button("Select file ...");
+                    ui.add_enabled(false, egui::Button::new("Select file ..."))
+                        .on_disabled_hover_text("Not available — type the file name here; the report is written to Gulpsuite's data folder");
                     ui.add(
                         egui::TextEdit::singleline(&mut p.report_file_path)
                             .desired_width(f32::INFINITY),
@@ -2946,6 +2944,7 @@ pub fn draw_scanner_modals(app: &mut App, ctx: &egui::Context) {
                         ui.end_row();
 
                         ui.label("Issue organization");
+                        ui.add_enabled_ui(false, |ui| {
                         egui::ComboBox::from_id_salt("rep-org-combo")
                             .selected_text(match p.report_organization {
                                 0 => "By type",
@@ -2958,9 +2957,11 @@ pub fn draw_scanner_modals(app: &mut App, ctx: &egui::Context) {
                                 ui.selectable_value(&mut p.report_organization, 1, "By severity");
                                 ui.selectable_value(&mut p.report_organization, 2, "By URL");
                             });
+                        }).response.on_disabled_hover_text("Not supported yet — issues are listed in one table");
                         ui.end_row();
 
                         ui.label("Table of contents levels");
+                        ui.add_enabled_ui(false, |ui| {
                         egui::ComboBox::from_id_salt("rep-toc-combo")
                             .selected_text(p.report_toc_levels.to_string())
                             .width(80.0)
@@ -2973,9 +2974,11 @@ pub fn draw_scanner_modals(app: &mut App, ctx: &egui::Context) {
                                     );
                                 }
                             });
+                        }).response.on_disabled_hover_text("Not supported yet");
                         ui.end_row();
 
                         ui.label("Summary table");
+                        ui.add_enabled_ui(false, |ui| {
                         egui::ComboBox::from_id_salt("rep-sum-tbl-combo")
                             .selected_text(match p.report_summary_table_scope {
                                 0 => "All issues",
@@ -3000,9 +3003,11 @@ pub fn draw_scanner_modals(app: &mut App, ctx: &egui::Context) {
                                     "High and medium issues",
                                 );
                             });
+                        }).response.on_disabled_hover_text("Not supported yet — the report always lists every issue");
                         ui.end_row();
 
                         ui.label("Summary bar chart");
+                        ui.add_enabled_ui(false, |ui| {
                         egui::ComboBox::from_id_salt("rep-bar-chart-combo")
                             .selected_text(match p.report_bar_chart_scope {
                                 0 => "High, medium and low issues",
@@ -3021,13 +3026,12 @@ pub fn draw_scanner_modals(app: &mut App, ctx: &egui::Context) {
                                     "All issues",
                                 );
                             });
+                        }).response.on_disabled_hover_text("Not supported yet");
                         ui.end_row();
                     });
                 ui.add_space(4.0);
-                ui.checkbox(
-                    &mut p.report_embed_images,
-                    "Embed images within HTML (requires modern browser)",
-                );
+                ui.add_enabled(false, egui::Checkbox::new(&mut false, "Embed images within HTML (requires modern browser)"))
+                    .on_disabled_hover_text("Not supported yet — the report embeds no images");
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut p.report_inc_bg, "Issue background");
                     ui.checkbox(&mut p.report_inc_rem_bg, "Remediation background");
@@ -3228,6 +3232,7 @@ pub fn generate_scan_report(app: &App) -> String {
             issues.len()
         );
         for (idx, iss) in issues.iter().enumerate() {
+            let evidence = if p.report_inc_detail { iss.evidence.as_str() } else { "" };
             html.push_str(&format!(
                 "<tr><td>{}</td><td class=\"{:?}\">{:?}</td><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>\n",
                 idx + 1,
@@ -3237,10 +3242,36 @@ pub fn generate_scan_report(app: &App) -> String {
                 iss.url,
                 iss.parameter.as_deref().unwrap_or("-"),
                 iss.confidence,
-                iss.evidence
+                evidence
             ));
         }
-        html.push_str("</table></body></html>\n");
+        html.push_str("</table>\n");
+
+        // Optional per-issue detail sections, each driven by its own checkbox in the wizard.
+        let want_sections = p.report_inc_bg || p.report_inc_rem_bg || p.report_inc_cwe;
+        if want_sections {
+            let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+            for iss in &issues {
+                if !seen.insert(iss.name.as_str()) {
+                    continue;
+                }
+                let Some(def) = crate::issue_definitions::find_by_name(&iss.name) else { continue };
+                html.push_str(&format!("<h2>{}</h2>\n", iss.name));
+                if p.report_inc_bg && !def.description.trim().is_empty() {
+                    html.push_str(&format!("<h3>Issue background</h3>\n<p>{}</p>\n", def.description));
+                }
+                if p.report_inc_rem_bg && !def.remediation.trim().is_empty() {
+                    html.push_str(&format!("<h3>Remediation background</h3>\n<p>{}</p>\n", def.remediation));
+                }
+                if p.report_inc_cwe {
+                    let cwe = def.cwe_summary();
+                    if !cwe.is_empty() {
+                        html.push_str(&format!("<h3>Vulnerability classifications</h3>\n<p>{cwe}</p>\n"));
+                    }
+                }
+            }
+        }
+        html.push_str("</body></html>\n");
         html
     }
 }
@@ -3393,7 +3424,8 @@ pub(crate) fn start(app: &mut App) {
                 } else {
                     format!("/{}", ep.url)
                 };
-                let full = format!("{base}{path}?id=1");
+                // The endpoint is scanned as discovered; no query parameter is invented for it.
+                let full = format!("{base}{path}");
                 if !target_urls.contains(&full) {
                     target_urls.push(full);
                 }
@@ -3534,6 +3566,14 @@ pub(crate) fn start(app: &mut App) {
     let concurrency = app.panels.scanner.resource_pool_concurrency.clamp(1, 32);
     let delay_ms = app.panels.scanner.resource_pool_delay_ms;
     let auto_throttle = app.panels.scanner.resource_pool_auto_throttle;
+    // The codes that mean "slow down", from the Resource pool settings; the default is 429 and 503.
+    let throttle_codes: Vec<u16> = app
+        .panels
+        .scanner
+        .resource_pool_throttle_codes
+        .split([',', ' ', '\t', '\n'])
+        .filter_map(|part| part.trim().parse().ok())
+        .collect();
     let login_creds = if app.panels.scanner.use_login_credentials {
         app.panels.scanner.login_credentials.first().cloned()
     } else {
@@ -3757,7 +3797,7 @@ pub(crate) fn start(app: &mut App) {
                     else {
                         continue;
                     };
-                    if auto_throttle && (resp_code == 429 || resp_code == 503) {
+                    if auto_throttle && throttle_codes.contains(&resp_code) {
                         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                     }
                     let parsed_base = crate::scanner::http::parse_response(&body_text);

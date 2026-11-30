@@ -2,6 +2,12 @@
 
 Gulpsuite ships with a pinned, SHA-256-verified official Chromium build so clicking **Open browser** in the Proxy tab or top toolbar launches an isolated browser pre-routed through Gulpsuite's local proxy and session CA SPKI pin.
 
+### Browser certificate warning and Windows Application Control
+
+Chromium marks `--ignore-certificate-errors-spki-list` as a security-sensitive command-line flag, so its warning banner is expected while Gulpsuite uses the session CA pin for HTTPS interception. Do not replace it with the broader `--ignore-certificate-errors` flag or merely hide the banner. To launch without this flag, explicitly trust **this session's** Gulpsuite CA in your operating system, then select **Proxy settings → CA certificate → I have trusted this session's CA in my OS certificate store**. Gulpsuite closes its existing browser session and uses the OS trust store on the next launch. Installing a CA in an OS trust store affects other applications too; do this only on a testing machine you control. The CA changes when regenerated and on a fresh Gulpsuite session, so re-trust the new CA before selecting this option again.
+
+If Windows Application Control blocks the bundled Chromium executable (for example OS error 4551), Gulpsuite now tries installed Chrome, Chromium, Brave, or Edge with its isolated profile and local proxy. It does **not** turn off Application Control or add an allow rule. If all browsers are blocked, ask the device administrator to allow the browser under the organization's policy; check Windows CodeIntegrity/Operational events 3077 and 3089 for the blocked file and signing details. Runtime behavior still needs validation on the affected Windows device.
+
 ## Quick Auto-Install (macOS, Linux, Windows)
 
 - **macOS / Linux**:

@@ -18,21 +18,41 @@ pub fn platform() -> &'static str {
     }
 }
 
+#[cfg(any(windows, test))]
+fn is_windows_app_control_block(code: i32) -> bool {
+    matches!(code, 4551 | 1260)
+}
+
+#[cfg(any(windows, test))]
+fn usable_fallback_candidates(blocked: &Path, candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut usable = Vec::new();
+    for candidate in candidates {
+        if candidate != blocked && !usable.contains(&candidate) {
+            usable.push(candidate);
+        }
+    }
+    usable
+}
+
 #[derive(Clone, Debug)]
 pub struct LaunchConfig {
     pub proxy_port: u16,
     pub ca_spki: String,
     pub profile_dir: PathBuf,
     pub target: String,
+    /// Install the DOM Invader content-script extension into the profile.
+    pub dom_invader: bool,
+    /// The marker string DOM Invader looks for; empty means pick one at random.
+    pub dom_invader_canary: String,
 }
 
 impl LaunchConfig {
     pub fn arguments(&self) -> Result<Vec<OsString>, String> {
         if self.proxy_port == 0
-            || base64::engine::general_purpose::STANDARD
+            || (!self.ca_spki.is_empty() && base64::engine::general_purpose::STANDARD
                 .decode(&self.ca_spki)
                 .map(|pin| pin.len() != 32)
-                .unwrap_or(true)
+                .unwrap_or(true))
         {
             return Err("invalid browser proxy port or session CA pin".into());
         }
@@ -53,19 +73,24 @@ impl LaunchConfig {
         }
         let mut profile: OsString = "--user-data-dir=".into();
         profile.push(&self.profile_dir);
-        Ok(vec![
+        let mut args = vec![
             profile,
             format!("--proxy-server=http://127.0.0.1:{}", self.proxy_port).into(),
             "--proxy-bypass-list=<-loopback>".into(),
             "--disable-quic".into(),
-            format!("--ignore-certificate-errors-spki-list={}", self.ca_spki).into(),
+        ];
+        if !self.ca_spki.is_empty() {
+            args.push(format!("--ignore-certificate-errors-spki-list={}", self.ca_spki).into());
+        }
+        args.extend([
             "--no-first-run".into(),
             "--no-default-browser-check".into(),
             "--disable-background-networking".into(),
             "--disable-sync".into(),
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
             self.target.clone().into(),
-        ])
+        ]);
+        Ok(args)
     }
 }
 
@@ -164,14 +189,14 @@ impl BrowserInstall {
 
     /// Discovers an installed Chromium-based browser (Chromium, Google Chrome, Brave, Microsoft Edge)
     /// when the standalone binary is run without a staged `resources/chromium` bundle.
-    pub fn find_system_chromium_browser() -> Option<PathBuf> {
+    fn system_chromium_candidates() -> Vec<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(custom) = std::env::var("GULPSUITE_BROWSER_PATH") {
             let p = PathBuf::from(custom);
             if p.is_file() {
-                return Some(p);
+                candidates.push(p);
             }
         }
-        let mut candidates: Vec<PathBuf> = Vec::new();
         if cfg!(target_os = "macos") {
             if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
                 candidates.push(home.join(
@@ -201,7 +226,6 @@ impl BrowserInstall {
                     candidates.push(base.join("Chromium/Application/chrome.exe"));
                     candidates.push(base.join("BraveSoftware/Brave-Browser/Application/brave.exe"));
                     candidates.push(base.join("Microsoft/Edge/Application/msedge.exe"));
-                    candidates.push(base.join("Programs/Gulpsuite/resources/chromium/chrome.exe"));
                 }
             }
             candidates.extend([
@@ -222,7 +246,45 @@ impl BrowserInstall {
                 PathBuf::from("/snap/bin/chromium"),
             ]);
         }
-        candidates.into_iter().find(|p| p.is_file())
+        candidates
+    }
+
+    pub fn find_system_chromium_browser() -> Option<PathBuf> {
+        Self::system_chromium_candidates()
+            .into_iter()
+            .find(|p| p.is_file())
+    }
+
+    #[cfg(windows)]
+    fn launch_after_policy_block(
+        &self,
+        config: LaunchConfig,
+        blocked_error: std::io::Error,
+    ) -> Result<BrowserSession, String> {
+        let mut failures = Vec::new();
+        for executable in usable_fallback_candidates(
+            &self.executable,
+            Self::system_chromium_candidates(),
+        ) {
+            if !executable.is_file() {
+                continue;
+            }
+            let install = Self {
+                executable: executable.clone(),
+                revision: "system-chromium".into(),
+            };
+            match install.launch(config.clone()) {
+                Ok(session) => return Ok(session),
+                Err(error) => failures.push(format!("{}: {error}", executable.display())),
+            }
+        }
+        Err(format!(
+            "Windows Application Control blocked bundled Chromium ({blocked_error}). \
+             No installed Chrome, Edge, or Brave browser could be launched with the isolated \
+             Gulpsuite profile. Ask your administrator to allow the browser under the device \
+             policy; Gulpsuite will not disable that policy. {}",
+            failures.join("; ")
+        ))
     }
 
     pub fn command(&self, config: &LaunchConfig) -> Result<Command, String> {
@@ -238,7 +300,9 @@ impl BrowserInstall {
     pub fn launch(&self, config: LaunchConfig) -> Result<BrowserSession, String> {
         config.arguments()?;
         std::fs::create_dir_all(&config.profile_dir).map_err(|e| e.to_string())?;
-        let _ = ensure_dom_invader_extension(&config.profile_dir);
+        if config.dom_invader {
+            let _ = ensure_dom_invader_extension(&config.profile_dir, &config.dom_invader_canary);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -256,9 +320,23 @@ impl BrowserInstall {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x4);
         } // CREATE_SUSPENDED, assign job before resume
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("Cannot launch bundled Chromium: {e}"))?;
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                #[cfg(windows)]
+                if self.revision != "system-chromium"
+                    && error
+                        .raw_os_error()
+                        .is_some_and(is_windows_app_control_block)
+                {
+                    return self.launch_after_policy_block(config, error);
+                }
+                return Err(format!(
+                    "Cannot launch Chromium at {}: {error}",
+                    self.executable.display()
+                ));
+            }
+        };
         #[cfg(windows)]
         let job = match windows_job::Job::attach(&child) {
             Ok(job) => job,
@@ -286,7 +364,7 @@ impl BrowserInstall {
 /// Writes the preloaded Manifest V3 DOM Invader extension (`manifest.json` + `dom_invader.js`)
 /// into the session Chromium profile directory for client-side DOM XSS source/sink,
 /// `postMessage`, DOM clobbering, and prototype pollution instrumentation.
-pub fn ensure_dom_invader_extension(profile_dir: &Path) -> Result<PathBuf, String> {
+pub fn ensure_dom_invader_extension(profile_dir: &Path, canary: &str) -> Result<PathBuf, String> {
     let ext_dir = profile_dir.join("dom-invader-extension");
     std::fs::create_dir_all(&ext_dir).map_err(|e| e.to_string())?;
     let manifest = r#"{
@@ -307,7 +385,7 @@ pub fn ensure_dom_invader_extension(profile_dir: &Path) -> Result<PathBuf, Strin
     let content_js = r#"// Gulpsuite DOM Invader — Client-Side Source/Sink, postMessage & Prototype Pollution Monitor
 (function() {
   const state = {
-    canary: "gulpsuite" + Math.random().toString(36).slice(2, 8),
+    canary: __GULP_CANARY__,
     sources: [],
     sinks: [],
     messages: [],
@@ -341,8 +419,15 @@ pub fn ensure_dom_invader_extension(profile_dir: &Path) -> Result<PathBuf, Strin
   };
 })();
 "#;
+    // A caller-supplied canary is written in as a JSON string literal; an empty one keeps the
+    // random default so the page cannot predict it.
+    let canary_literal = match canary.trim() {
+        "" => "\"gulpsuite\" + Math.random().toString(36).slice(2, 8)".to_string(),
+        value => serde_json::to_string(value).unwrap_or_else(|_| "\"gulpsuitecanary\"".to_string()),
+    };
+    let content_js = content_js.replace("__GULP_CANARY__", &canary_literal);
     std::fs::write(ext_dir.join("manifest.json"), manifest).map_err(|e| e.to_string())?;
-    std::fs::write(ext_dir.join("dom_invader.js"), content_js).map_err(|e| e.to_string())?;
+    std::fs::write(ext_dir.join("dom_invader.js"), &content_js).map_err(|e| e.to_string())?;
     Ok(ext_dir)
 }
 
@@ -355,6 +440,10 @@ pub struct BrowserSession {
 }
 
 impl BrowserSession {
+    pub fn uses_installed_browser(&self) -> bool {
+        self.install.revision == "system-chromium"
+    }
+
     pub fn is_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
@@ -479,5 +568,49 @@ mod windows_job {
                 CloseHandle(self.0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod windows_policy_recovery_tests {
+    #[test]
+    fn windows_app_control_codes_are_recoverable_without_bypassing_policy() {
+        assert!(super::is_windows_app_control_block(4551));
+        assert!(super::is_windows_app_control_block(1260));
+        assert!(!super::is_windows_app_control_block(5));
+    }
+
+    #[test]
+    fn fallback_candidates_skip_the_blocked_executable_and_duplicates() {
+        use std::path::PathBuf;
+        let blocked = PathBuf::from("C:/Gulpsuite/chrome.exe");
+        let edge = PathBuf::from("C:/Program Files/Microsoft/Edge/msedge.exe");
+        let chrome = PathBuf::from("C:/Program Files/Google/Chrome/chrome.exe");
+        let candidates = super::usable_fallback_candidates(
+            &blocked,
+            vec![blocked.clone(), edge.clone(), edge.clone(), chrome.clone()],
+        );
+        assert_eq!(candidates, vec![edge, chrome]);
+    }
+}
+
+#[cfg(test)]
+mod dom_invader_tests {
+    use super::*;
+
+    #[test]
+    fn a_configured_canary_is_written_into_the_extension_as_a_string_literal() {
+        let dir = std::env::temp_dir().join(format!("gulp-dom-invader-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ext = ensure_dom_invader_extension(&dir, "mycanary123").expect("write extension");
+        let js = std::fs::read_to_string(ext.join("dom_invader.js")).unwrap();
+        assert!(js.contains("canary: \"mycanary123\""), "the user's canary is used verbatim");
+        assert!(!js.contains("Math.random"), "no random fallback when a canary is given");
+
+        // A blank canary keeps the unpredictable random default.
+        let ext = ensure_dom_invader_extension(&dir, "   ").expect("write extension");
+        let js = std::fs::read_to_string(ext.join("dom_invader.js")).unwrap();
+        assert!(js.contains("Math.random"), "a blank canary stays random");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1602,3 +1602,333 @@ fn primary_actions_use_reference_orange() {
         }
     }
 }
+
+#[test]
+fn site_map_tree_follows_arrow_keys_after_a_click() {
+    use eframe::egui::Key;
+    let mut harness = harness(false, 1440.0);
+    for target in [
+        "https://nav.test/api/v1/login",
+        "https://nav.test/catalog/item",
+        "https://nav.test/about",
+    ] {
+        harness
+            .state_mut()
+            .log
+            .push_back(gulpsuite::ui::app::Transaction {
+                method: "GET".into(),
+                target: target.into(),
+                status: 200,
+                bytes: 0,
+                host: "nav.test".into(),
+                secure: true,
+                request: String::new().into(),
+                response: String::new().into(),
+                truncated: false,
+            });
+    }
+    harness.state_mut().log_version += 1;
+    harness.get_by_label("Target").click();
+    harness.run();
+
+    // Arrow keys do nothing until the tree has been clicked.
+    harness.key_press(Key::ArrowDown);
+    harness.run();
+    assert_eq!(harness.state().panels.target_panel.path, None);
+
+    harness.get_by_label("about").click();
+    harness.run();
+    let path = |h: &Harness<'static, App>| h.state().panels.target_panel.path.clone();
+    assert_eq!(path(&harness).as_deref(), Some("/about"));
+
+    harness.key_press(Key::ArrowDown);
+    harness.run();
+    assert_eq!(path(&harness).as_deref(), Some("/api"));
+    harness.key_press(Key::ArrowDown);
+    harness.run();
+    assert_eq!(path(&harness).as_deref(), Some("/api/v1/login"));
+
+    // Left climbs to the folder, then collapses it; Down then skips its hidden child.
+    harness.key_press(Key::ArrowLeft);
+    harness.run();
+    assert_eq!(path(&harness).as_deref(), Some("/api"));
+    harness.key_press(Key::ArrowLeft);
+    harness.run();
+    assert!(harness
+        .state()
+        .panels
+        .target_panel
+        .collapsed_nodes
+        .contains("folder:https://nav.test/api"));
+    harness.key_press(Key::ArrowDown);
+    harness.run();
+    assert_eq!(path(&harness).as_deref(), Some("/catalog"));
+
+    harness.key_press(Key::Home);
+    harness.run();
+    assert_eq!(path(&harness), None);
+    assert_eq!(
+        harness.state().panels.target_panel.host.as_deref(),
+        Some("https://nav.test")
+    );
+}
+
+#[test]
+fn pause_buttons_pause_every_running_task_or_just_their_own() {
+    let mut harness = harness(false, 1440.0);
+    let state = |h: &Harness<'static, App>, id: u64| {
+        h.state().workspace.tasks.get(TaskId(id)).unwrap().state
+    };
+    harness
+        .get_by_label("Pause task: 1. Live passive crawl from Proxy (all traffic)")
+        .click();
+    harness.run();
+    assert_eq!(state(&harness, 1), TaskState::Paused);
+    assert_eq!(state(&harness, 2), TaskState::Running);
+    // The card's button turns into Resume once the task is paused.
+    harness
+        .get_by_label("Resume task: 1. Live passive crawl from Proxy (all traffic)")
+        .click();
+    harness.run();
+    assert_eq!(state(&harness, 1), TaskState::Running);
+
+    harness.get_by_label("Pause all tasks").click();
+    harness.run();
+    assert_eq!(state(&harness, 1), TaskState::Paused);
+    assert_eq!(state(&harness, 2), TaskState::Paused);
+    assert_eq!(state(&harness, 3), TaskState::Completed);
+}
+
+#[test]
+fn task_issue_and_audit_item_panes_show_the_captured_messages() {
+    let mut h = harness(false, 1440.0);
+    let url = "https://audit.test/shop/item.php?id=7";
+    h.state_mut().log.push_back(gulpsuite::ui::app::Transaction {
+        method: "GET".into(),
+        target: url.into(),
+        status: 200,
+        bytes: 0,
+        host: "audit.test".into(),
+        secure: true,
+        request: "GET /shop/item.php?id=7 HTTP/1.1\r\nHost: audit.test\r\nCookie: sid=abc\r\n\r\n".into(),
+        response: "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npane-body-marker".into(),
+        truncated: false,
+    });
+    h.state_mut().log_version += 1;
+    h.state_mut().workspace.issues.upsert(IssueRecord::new(
+        TaskId(2), "Pane finding", IssueSeverity::Medium, "Firm", url, None, "Pane evidence", 1_796_034_084_000,
+    ));
+
+    // Issues: Burp's time and source columns, then the four detail tabs.
+    h.state_mut().view = 2;
+    h.run();
+    assert!(h.query_by_label("10:21:24 30 Nov 2026").is_some());
+    assert!(h.query_by_label("Advisory").is_none(), "no detail pane before a row is selected");
+    h.get_by_label("Pane finding").click();
+    h.run();
+    for tab in ["Advisory", "Request", "Response", "Path to issue"] {
+        assert!(h.query_by_label(tab).is_some(), "missing issue tab: {tab}");
+    }
+    assert!(h.query_by_label("Pane evidence").is_some());
+    assert!(h.query_by_label("Firm").is_some());
+    h.get_by_label("Path to issue").click();
+    h.run();
+    assert!(h.query_by_label("Pane evidence").is_none());
+    assert!(h.query_by_label(&format!("1.  {url}")).is_some());
+
+    // Audit items: selecting a row opens the base request / response / insertion points pane.
+    h.state_mut().view = 1;
+    h.run();
+    assert!(h.query_by_label("Base request").is_none());
+    h.get_by_label("/shop/item.php?id=7").click();
+    h.run();
+    for tab in ["Base request", "Base response", "Insertion points"] {
+        // "Insertion points" is also a column header, so count rather than expect one match.
+        assert!(h.get_all_by_label(tab).count() >= 1, "missing audit tab: {tab}");
+    }
+    // The Inspector is docked beside the base request and can be closed and reopened.
+    assert!(h.get_all_by_label("Inspector").count() >= 1, "Inspector missing beside base request");
+    // It is read-only there: the base request is a record, so nothing offers to add or delete.
+    assert!(h.query_by_label("Request Query Parameters  (1)").is_some());
+    assert_eq!(h.query_all_by_label("+ Add query parameter").count(), 0);
+    assert_eq!(h.query_all_by_label("+ Add cookie").count(), 0);
+    h.get_all_by_label("Insertion points").last().unwrap().click();
+    h.run();
+    assert_eq!(h.query_all_by_label("Inspector").count(), 0, "Inspector belongs to the message tabs only");
+    for cell in ["URL path filename", "item.php", "URL parameter", "Cookie", "sid"] {
+        assert!(h.query_by_label(cell).is_some(), "missing insertion point cell: {cell}");
+    }
+    if let Ok(dir) = std::env::var("GULP_TASK_PANE_SHOTS") {
+        let dir = std::path::Path::new(&dir);
+        h.render().unwrap().save(dir.join("audit-points.png")).unwrap();
+        h.get_by_label("Base request").click();
+        h.run();
+        h.render().unwrap().save(dir.join("audit-request.png")).unwrap();
+        h.state_mut().view = 2;
+        h.run();
+        h.get_by_label("Advisory").click();
+        h.run();
+        h.render().unwrap().save(dir.join("issues-advisory.png")).unwrap();
+        h.get_by_label("Response").click();
+        h.run();
+        h.render().unwrap().save(dir.join("issues-response.png")).unwrap();
+    }
+}
+
+#[test]
+fn match_and_replace_table_rows_reach_the_proxy_when_enabled() {
+    let mut h = harness(false, 1440.0);
+    assert_eq!(h.state().proxy.traffic_rule_count(), 0, "sample rows ship disabled");
+    h.state_mut().panels.proxy_panel.http_match_rules[0].enabled = true;
+    h.run();
+    assert_eq!(h.state().proxy.traffic_rule_count(), 1);
+
+    // A row that cannot be compiled is reported and left out, not silently dropped.
+    let rule = &mut h.state_mut().panels.proxy_panel.http_match_rules[1];
+    rule.enabled = true;
+    rule.match_text = "(".into();
+    h.run();
+    assert_eq!(h.state().proxy.traffic_rule_count(), 1);
+    assert!(h.state().status.contains("not applied"), "{}", h.state().status);
+
+    h.state_mut().panels.proxy_panel.http_match_rules[0].enabled = false;
+    h.run();
+    assert_eq!(h.state().proxy.traffic_rule_count(), 0);
+}
+
+#[test]
+fn request_in_browser_starts_on_the_clicked_request() {
+    let log = std::collections::VecDeque::from([gulpsuite::ui::app::Transaction {
+        method: "GET".into(),
+        target: "https://newest.test/page".into(),
+        status: 200,
+        bytes: 0,
+        host: "newest.test".into(),
+        secure: true,
+        request: String::new().into(),
+        response: String::new().into(),
+        truncated: false,
+    }]);
+    assert_eq!(App::browser_start_url(Some("https://clicked.test/item?id=7"), &log), "https://clicked.test/item?id=7");
+    assert_eq!(App::browser_start_url(None, &log), "https://newest.test/page");
+    assert_eq!(App::browser_start_url(Some("not a url"), &log), "https://newest.test/page");
+    assert_eq!(App::browser_start_url(None, &Default::default()), "http://gulp/");
+}
+
+#[test]
+fn proxy_history_filter_dialog_options_really_filter() {
+    let mut h = harness(false, 1440.0);
+    for (path, response) in [
+        ("/page.html", "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html></html>"),
+        ("/logo.png", "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n\r\nPNG"),
+        ("/redirect", "HTTP/1.1 302 Found\r\nLocation: /page.html\r\n\r\n"),
+        ("/pending", ""),
+    ] {
+        h.state_mut().log.push_back(gulpsuite::ui::app::Transaction {
+            method: "GET".into(),
+            target: format!("https://filter.test{path}"),
+            status: if response.is_empty() { 0 } else { 200 },
+            bytes: 0,
+            host: "filter.test".into(),
+            secure: true,
+            request: format!("GET {path} HTTP/1.1\r\nHost: filter.test\r\n\r\n").into(),
+            response: response.into(),
+            truncated: false,
+        });
+    }
+    h.state_mut().log_version += 1;
+    h.get_by_label("Proxy").click();
+    h.run();
+    h.state_mut().view = 1;
+    h.run();
+    let shown = |h: &Harness<'static, App>, path: &str| h.query_all_by_label(path).count() > 0;
+    for path in ["/page.html", "/logo.png", "/redirect", "/pending"] {
+        assert!(shown(&h, path), "everything is listed by default: {path}");
+    }
+
+    // Unticking a MIME class hides that class only; a response that names no type is never hidden by it.
+    h.state_mut().panels.proxy_panel.mime_images = false;
+    h.run();
+    assert!(!shown(&h, "/logo.png"));
+    assert!(shown(&h, "/page.html") && shown(&h, "/redirect") && shown(&h, "/pending"));
+    h.state_mut().panels.proxy_panel.mime_images = true;
+
+    h.state_mut().panels.proxy_panel.filter_hide_no_response = true;
+    h.run();
+    assert!(!shown(&h, "/pending"));
+    assert!(shown(&h, "/logo.png") && shown(&h, "/redirect"));
+    h.state_mut().panels.proxy_panel.filter_hide_no_response = false;
+
+    // "Show only" needs its checkbox: the text alone filters nothing.
+    h.state_mut().panels.proxy_panel.show_extensions = "png".into();
+    h.run();
+    assert!(shown(&h, "/page.html"));
+    h.state_mut().panels.proxy_panel.filter_show_extensions_enabled = true;
+    h.run();
+    assert!(shown(&h, "/logo.png") && !shown(&h, "/page.html"));
+}
+
+#[test]
+fn listener_settings_reach_the_proxy_and_a_bad_address_is_refused() {
+    let mut h = harness(false, 1440.0);
+    h.state_mut().panels.proxy_panel.redirect_host = "10.1.2.3".into();
+    h.state_mut().panels.proxy_panel.misc_keep_alive = false;
+    h.run();
+    let options = h.state().proxy.options();
+    assert_eq!(options.redirect_host.as_deref(), Some("10.1.2.3"));
+    assert!(!options.keep_alive);
+
+    h.state_mut().panels.proxy_panel.bind_address_mode = 2;
+    h.state_mut().panels.proxy_panel.bind_specific_address = "not-an-ip".into();
+    h.state_mut().start_proxy(0);
+    assert!(h.state().status.contains("not started"), "{}", h.state().status);
+    assert_eq!(h.state().proxy.bind_address().to_string(), "127.0.0.1", "the old address stays in force");
+
+    if let Ok(dir) = std::env::var("GULP_PROXY_UI_SHOTS") {
+        h.get_by_label("Proxy").click();
+        h.run();
+        h.state_mut().view = 4;
+        h.run();
+        h.render().expect("render proxy settings")
+            .save(std::path::Path::new(&dir).join("proxy-settings.png"))
+            .expect("save proxy settings");
+    }
+}
+
+#[test]
+fn scan_report_include_toggles_change_what_the_html_holds() {
+    use gulpsuite::ui::panels::scanner::generate_scan_report;
+    let mut h = harness(false, 1440.0);
+    h.state_mut().workspace.issues.upsert(IssueRecord::new(
+        TaskId(2), "SQL injection", IssueSeverity::High, "Firm",
+        "https://shop.test/item?id=1", Some("id".into()), "payload ' broke the query", 1,
+    ));
+    // Everything on: the evidence column and the per-issue sections are present.
+    {
+        let p = &mut h.state_mut().panels.scanner;
+        p.report_format = 0;
+        p.report_inc_detail = true;
+        p.report_inc_bg = true;
+        p.report_inc_rem_bg = true;
+        p.report_inc_cwe = true;
+    }
+    let full = generate_scan_report(h.state());
+    assert!(full.contains("payload ' broke the query"), "issue detail column");
+    assert!(full.contains("<h2>SQL injection</h2>"), "per-issue section");
+    assert!(full.contains("Issue background") && full.contains("Remediation background"));
+    assert!(full.contains("Vulnerability classifications") && full.contains("CWE-"));
+
+    // Turning the toggles off removes exactly those parts, nothing else.
+    {
+        let p = &mut h.state_mut().panels.scanner;
+        p.report_inc_detail = false;
+        p.report_inc_bg = false;
+        p.report_inc_rem_bg = false;
+        p.report_inc_cwe = false;
+    }
+    let bare = generate_scan_report(h.state());
+    assert!(!bare.contains("payload ' broke the query"), "detail omitted");
+    assert!(!bare.contains("<h2>SQL injection</h2>"), "sections omitted");
+    // The issue is still listed in the summary table either way.
+    assert!(bare.contains("SQL injection") && bare.contains("https://shop.test/item?id=1"));
+}

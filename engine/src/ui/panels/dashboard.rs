@@ -32,6 +32,22 @@ struct TaskViews {
     issues_newest: bool,
     issue: Option<crate::workspace::IssueId>,
     event: Option<crate::workspace::EventId>,
+    summary_issue: Option<crate::workspace::IssueId>,
+    task_log_event: Option<crate::workspace::EventId>,
+    audit_log_event: Option<crate::workspace::EventId>,
+    /// 0 Advisory, 1 Request, 2 Response, 3 Path to issue.
+    issue_tab: usize,
+    audit_search: String,
+    /// Position of the selected audit item in the unfiltered list.
+    audit_item: Option<usize>,
+    /// 0 Base request, 1 Base response, 2 Insertion points.
+    audit_tab: usize,
+    /// Inspector side panel beside the base request / response.
+    inspector_split: f32,
+    inspector_tab: usize,
+    inspector_left: bool,
+    inspector_collapsed: bool,
+    inspector_notes: String,
 }
 
 impl Default for TaskViews {
@@ -45,6 +61,18 @@ impl Default for TaskViews {
             issues_newest: true,
             issue: None,
             event: None,
+            summary_issue: None,
+            task_log_event: None,
+            audit_log_event: None,
+            issue_tab: 0,
+            audit_search: String::new(),
+            audit_item: None,
+            audit_tab: 0,
+            inspector_split: 0.66,
+            inspector_tab: 0,
+            inspector_left: false,
+            inspector_collapsed: false,
+            inspector_notes: String::new(),
         }
     }
 }
@@ -99,6 +127,8 @@ pub enum DashboardCommand {
     Select(TaskId),
     Rename(TaskId, String),
     Pause(TaskId),
+    /// Pauses every running task, as the Tasks header pause button does.
+    PauseAll,
     Resume(TaskId),
     Cancel(TaskId),
     Detach(TaskId),
@@ -172,7 +202,10 @@ fn draw_contents(app: &mut App, ui: &mut Ui) {
     ui.horizontal_top(|ui| {
         ui.add_space(12.0);
         tasks_column(app, ui, left - 12.0, &mut commands);
-        ui.separator();
+        let (divider, _) =
+            ui.allocate_exact_size(Vec2::new(1.0, ui.available_height()), Sense::hover());
+        ui.painter()
+            .rect_filled(divider, 0.0, app.theme.color("ui.border.1"));
         ui.add_space(16.0);
         if app.shell.detail_location == crate::ui::shell::DetailLocation::Detached {
             dashboard_empty(
@@ -205,24 +238,28 @@ fn tasks_column(app: &mut App, ui: &mut Ui, width: f32, commands: &mut Vec<Dashb
     let theme = app.theme.clone();
     ui.vertical(|ui| {
         ui.set_width(width);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             heading(ui, &theme, "Tasks");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                pane_icons(ui, &theme, commands);
+                pane_icons(
+                    ui,
+                    &theme,
+                    commands,
+                    Some((Glyph::Pause, DashboardCommand::PauseAll, "Pause all tasks")),
+                );
+                ui.add_space(6.0);
                 if crate::ui::app::primary_button(ui, &theme, "New live task").clicked() {
                     commands.push(DashboardCommand::NewLiveTask);
                 }
                 if crate::ui::app::primary_button(ui, &theme, "New scan").clicked() {
                     commands.push(DashboardCommand::NewScan);
                 }
-                if width > 400.0 {
-                    ui.add_space(80.0);
-                }
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         filter_row(app, ui);
-        ui.add_space(24.0);
+        ui.add_space(22.0);
 
         let ids = app.dashboard.visible_task_ids(&app.workspace);
         match app.dashboard.empty_state(&app.workspace) {
@@ -239,10 +276,19 @@ fn tasks_column(app: &mut App, ui: &mut Ui, width: f32, commands: &mut Vec<Dashb
                 "Clear the search or filters to see your tasks.",
             ),
             DashboardEmpty::Populated => {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for id in ids {
+                let focus = ui.id().with("dashboard-task-cards-keyboard");
+                let mut selection = app.workspace.tasks.selected();
+                let keyboard_row = super::keyboard_history_step(ui, focus, &ids, &mut selection);
+                if let Some(row) = keyboard_row { commands.push(DashboardCommand::Select(ids[row])); }
+                egui::ScrollArea::vertical().id_salt("dashboard-task-cards-scroll").show(ui, |ui| {
+                    for (row, id) in ids.iter().copied().enumerate() {
                         if let Some(task) = app.workspace.tasks.get(id).cloned() {
-                            task_card(app, ui, &task, commands);
+                            let prior = commands.len();
+                            let rect = task_card(app, ui, &task, commands);
+                            if commands[prior..].iter().any(|command| matches!(command, DashboardCommand::Select(_))) {
+                                ui.memory_mut(|memory| memory.request_focus(focus));
+                            }
+                            if keyboard_row == Some(row) { ui.scroll_to_rect(rect, Some(egui::Align::Center)); }
                         }
                     }
                 });
@@ -261,7 +307,10 @@ fn filter_row(app: &mut App, ui: &mut Ui) {
             theme.color("ui.icon.default"),
             Glyph::Funnel,
         );
-        ui.menu_button("Filter", |ui| {
+        let filter = ui.scope(|ui| {
+            flat_buttons(ui);
+            ui.spacing_mut().button_padding.x = 2.0;
+            ui.menu_button("Filter", |ui| {
             ui.label(egui::RichText::new("State").strong());
             for state in [
                 TaskState::Queued,
@@ -304,12 +353,40 @@ fn filter_row(app: &mut App, ui: &mut Ui) {
                 app.dashboard.states.clear();
                 app.dashboard.kinds.clear();
             }
+            })
         });
+        let _ = filter;
+        let (chevron, _) = ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
+        let c = chevron.center();
+        ui.painter().line(
+            vec![
+                egui::pos2(c.x - 4.0, c.y - 2.0),
+                egui::pos2(c.x, c.y + 2.0),
+                egui::pos2(c.x + 4.0, c.y - 2.0),
+            ],
+            egui::Stroke::new(1.3, theme.color("ui.icon.default")),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let search = ui.add(
                 egui::TextEdit::singleline(&mut app.dashboard.search)
                     .hint_text("Search")
-                    .desired_width(150.0),
+                    .margin(egui::Margin {
+                        left: 6,
+                        right: 22,
+                        top: 2,
+                        bottom: 2,
+                    })
+                    .desired_width(92.0),
+            );
+            let lens = egui::Rect::from_center_size(
+                egui::pos2(search.rect.max.x - 12.0, search.rect.center().y),
+                Vec2::splat(13.0),
+            );
+            crate::ui::icons::paint(
+                ui.painter(),
+                lens,
+                theme.color("ui.icon.default"),
+                Glyph::Search,
             );
             search.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Search tasks")
@@ -318,7 +395,7 @@ fn filter_row(app: &mut App, ui: &mut Ui) {
     });
 }
 
-fn task_card(app: &mut App, ui: &mut Ui, task: &Task, commands: &mut Vec<DashboardCommand>) {
+fn task_card(app: &mut App, ui: &mut Ui, task: &Task, commands: &mut Vec<DashboardCommand>) -> egui::Rect {
     let theme = app.theme.clone();
     let selected = app.workspace.tasks.selected() == Some(task.id);
     let accent = theme.color("palette.secondary.core");
@@ -334,8 +411,8 @@ fn task_card(app: &mut App, ui: &mut Ui, task: &Task, commands: &mut Vec<Dashboa
             theme.color("ui.background.1")
         },
         stroke: egui::Stroke::new(1.0, theme.color("ui.border.1")),
-        corner_radius: egui::CornerRadius::same(4),
-        inner_margin: egui::Margin::symmetric(12, 10),
+        corner_radius: egui::CornerRadius::same(6),
+        inner_margin: egui::Margin::symmetric(20, 16),
         outer_margin: egui::Margin::symmetric(0, 7),
         shadow: egui::Shadow {
             offset: [0, 2],
@@ -347,6 +424,7 @@ fn task_card(app: &mut App, ui: &mut Ui, task: &Task, commands: &mut Vec<Dashboa
     let mut control_clicked = false;
     let mut menu_rect = egui::Rect::NOTHING;
     let mut toggle_rect = egui::Rect::NOTHING;
+    let mut pause_rect = egui::Rect::NOTHING;
     let response = frame.show(ui, |ui| {
         ui.horizontal(|ui| {
             if app.dashboard.rename_task == Some(task.id) {
@@ -379,17 +457,54 @@ fn task_card(app: &mut App, ui: &mut Ui, task: &Task, commands: &mut Vec<Dashboa
                 commands.push(DashboardCommand::Select(task.id));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let (m_rect, m_clicked) = task_menu(app, ui, task, commands);
                 menu_rect = m_rect;
                 if m_clicked {
                     control_clicked = true;
                 }
+                // Burp's per-task pause button: a ringed pause while running, play to resume.
+                let controls = controls_for(task.state);
+                let resumable = controls.resume
+                    || (task.kind == TaskKind::Scan && task.state != TaskState::Running);
+                let (glyph, command, verb) = if controls.pause {
+                    (Glyph::Pause, Some(DashboardCommand::Pause(task.id)), "Pause")
+                } else if resumable {
+                    (Glyph::Play, Some(DashboardCommand::Resume(task.id)), "Resume")
+                } else {
+                    (Glyph::Pause, None, "Pause")
+                };
+                let (rect, pause) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                pause_rect = rect;
+                crate::ui::icons::paint(
+                    ui.painter(),
+                    rect,
+                    theme.color(if command.is_some() {
+                        "ui.icon.default"
+                    } else {
+                        "ui.icon.disabled"
+                    }),
+                    glyph,
+                );
+                let label = format!("{verb} task: {}", task.name);
+                pause.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, command.is_some(), &label)
+                });
+                if pause.clicked() {
+                    control_clicked = true;
+                    if let Some(command) = command {
+                        commands.push(command);
+                    }
+                }
+                pause.on_hover_text(verb);
             });
         });
+        ui.add_space(8.0);
         ui.add(
             egui::Label::new(
-                egui::RichText::new(&task.configuration).color(theme.color("ui.text.disabled")),
+                egui::RichText::new(&task.configuration).color(theme.color("ui.text.body")),
             )
+            .truncate()
             .selectable(false),
         );
         let show_scan_bar = task.kind == TaskKind::Scan
@@ -447,10 +562,11 @@ fn task_card(app: &mut App, ui: &mut Ui, task: &Task, commands: &mut Vec<Dashboa
             });
             ui.add_space(4.0);
         } else {
-            ui.add_space(17.0);
+            ui.add_space(5.0);
         }
         ui.horizontal(|ui| {
             ui.add(egui::Label::new(task_activity_label(task)).selectable(false));
+            ui.add_space(8.0);
             let mut active = task.state == TaskState::Running;
             let can_toggle = task_can_toggle(task) || task.kind == TaskKind::Scan;
             let toggle = ui
@@ -466,15 +582,22 @@ fn task_card(app: &mut App, ui: &mut Ui, task: &Task, commands: &mut Vec<Dashboa
                     commands.push(DashboardCommand::Pause(task.id));
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                issue_pill(ui, counts.info, theme.color("palette.mono.5"));
-                issue_pill(ui, counts.low, theme.color("ui.issue.low"));
-                issue_pill(ui, counts.medium, theme.color("ui.issue.medium"));
-                issue_pill(ui, counts.high, theme.color("ui.issue.high"));
-                ui.add(egui::Label::new("Issues:").selectable(false));
-            });
         });
-        ui.add_space(32.0);
+        // Burp puts the issue counters on their own line; a crawl raises no issues, so it has none.
+        if task.kind != TaskKind::PassiveCrawl {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    issue_pill(ui, counts.info, theme.color("palette.mono.5"));
+                    issue_pill(ui, counts.low, theme.color("ui.issue.low"));
+                    issue_pill(ui, counts.medium, theme.color("ui.issue.medium"));
+                    issue_pill(ui, counts.high, theme.color("ui.issue.high"));
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new("Issues:").selectable(false));
+                });
+            });
+        }
     });
     let card_rect = response.response.rect;
     let pointer_in_card = ui.rect_contains_pointer(card_rect);
@@ -484,7 +607,9 @@ fn task_card(app: &mut App, ui: &mut Ui, task: &Task, commands: &mut Vec<Dashboa
     let pointer_on_controls = pointer_in_card
         && ui
             .input(|i| i.pointer.interact_pos())
-            .is_some_and(|pos| menu_rect.contains(pos) || toggle_rect.contains(pos));
+            .is_some_and(|pos| {
+                menu_rect.contains(pos) || toggle_rect.contains(pos) || pause_rect.contains(pos)
+            });
     let pointer_clicked_card =
         pointer_in_card && !pointer_on_controls && ui.input(|i| i.pointer.primary_clicked());
     if !control_clicked && (response.response.clicked() || pointer_clicked_card) {
@@ -494,13 +619,19 @@ fn task_card(app: &mut App, ui: &mut Ui, task: &Task, commands: &mut Vec<Dashboa
         let rect = response.response.rect;
         ui.painter().rect_filled(
             egui::Rect::from_min_max(
-                egui::pos2(rect.max.x - 4.0, rect.min.y + 1.0),
-                egui::pos2(rect.max.x - 1.0, rect.max.y - 1.0),
+                egui::pos2(rect.max.x - 5.0, rect.min.y),
+                egui::pos2(rect.max.x, rect.max.y),
             ),
-            0.0,
+            egui::CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: 6,
+                se: 6,
+            },
             accent,
         );
     }
+    response.response.rect
 }
 
 fn task_menu(
@@ -512,7 +643,11 @@ fn task_menu(
     let controls = controls_for(task.state);
     let dot_col = app.theme.color("ui.icon.default");
     let mut interacted = false;
-    let menu = ui.menu_button("   ", |ui| {
+    let menu = ui
+        .scope(|ui| {
+            flat_buttons(ui);
+            ui.spacing_mut().button_padding = egui::vec2(2.0, 2.0);
+            ui.menu_button("  ", |ui| {
         interacted = true;
         if controls.pause && ui.button("Pause").clicked() {
             commands.push(DashboardCommand::Pause(task.id));
@@ -537,14 +672,16 @@ fn task_menu(
             commands.push(DashboardCommand::Detach(task.id));
             ui.close();
         }
-    });
+            })
+        })
+        .inner;
     if menu.response.clicked() {
         interacted = true;
     }
     let c = menu.response.rect.center();
     for dy in [-4.5_f32, 0.0, 4.5] {
         ui.painter()
-            .circle_filled(egui::pos2(c.x, c.y + dy), 1.4, dot_col);
+            .circle_filled(egui::pos2(c.x, c.y + dy), 1.3, dot_col);
     }
     menu.response.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -556,18 +693,41 @@ fn task_menu(
     (menu.response.rect, interacted)
 }
 
-fn pane_icons(ui: &mut Ui, theme: &crate::ui::theme::Theme, commands: &mut Vec<DashboardCommand>) {
-    for (glyph, command, tooltip) in [
+/// Strips the frame from buttons in this scope, for Burp's bare `Filter` and `⋮` controls.
+fn flat_buttons(ui: &mut Ui) {
+    let widgets = &mut ui.visuals_mut().widgets;
+    for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
+        state.bg_stroke = egui::Stroke::NONE;
+        state.expansion = 0.0;
+    }
+    widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    widgets.inactive.bg_fill = Color32::TRANSPARENT;
+}
+
+/// The right-aligned pane header icons, drawn right to left: Help, Settings, then the pane's
+/// pause button when it has one (`Pause all tasks` for the task list, the task's own for details).
+fn pane_icons(
+    ui: &mut Ui,
+    theme: &crate::ui::theme::Theme,
+    commands: &mut Vec<DashboardCommand>,
+    pause: Option<(Glyph, DashboardCommand, &str)>,
+) {
+    let mut icons = vec![
         (Glyph::Help, DashboardCommand::ShowHelp, "Help"),
         (Glyph::Gear, DashboardCommand::ShowSettings, "Settings"),
-    ] {
-        let (rect, response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+    ];
+    icons.extend(pause);
+    for (glyph, command, tooltip) in icons {
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
         crate::ui::icons::paint(ui.painter(), rect, theme.color("ui.icon.default"), glyph);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip)
+        });
         if response.clicked() {
             commands.push(command);
         }
         response.on_hover_text(tooltip);
-        ui.allocate_space(Vec2::new(4.0, 0.0));
+        ui.allocate_space(Vec2::new(6.0, 0.0));
     }
 }
 
@@ -586,6 +746,7 @@ fn detail_pane(app: &mut App, ui: &mut Ui, commands: &mut Vec<DashboardCommand>)
     }
     let theme = app.theme.clone();
     ui.vertical(|ui| {
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             heading(ui, &theme, &task.name);
             let (star_rect, star_resp) =
@@ -625,16 +786,36 @@ fn detail_pane(app: &mut App, ui: &mut Ui, commands: &mut Vec<DashboardCommand>)
                 {
                     commands.push(DashboardCommand::Detach(task.id));
                 }
-                pane_icons(ui, &theme, commands);
+                let controls = controls_for(task.state);
+                let pause = if controls.pause {
+                    Some((Glyph::Pause, DashboardCommand::Pause(task.id), "Pause this task"))
+                } else if controls.resume
+                    || (task.kind == TaskKind::Scan && task.state != TaskState::Running)
+                {
+                    Some((Glyph::Play, DashboardCommand::Resume(task.id), "Resume this task"))
+                } else {
+                    None
+                };
+                pane_icons(ui, &theme, commands, pause);
             });
         });
-        ui.add_space(45.0);
+        ui.add_space(39.0);
         app.tab_row(
             ui,
             crate::ui::app::TOOL_VIEWS[crate::ui::app::SUITE],
             false,
             30.0,
         );
+        // Burp rules off the tab row across the whole pane.
+        let rule = egui::Rect::from_min_size(
+            egui::pos2(
+                ui.min_rect().min.x - 16.0,
+                ui.cursor().min.y - ui.spacing().item_spacing.y - 1.0,
+            ),
+            Vec2::new(ui.available_width() + 16.0, 1.0),
+        );
+        ui.painter()
+            .rect_filled(rule, 0.0, theme.color("ui.border.1"));
         match app.view {
             0 => summary(app, ui, &task),
             1 => audit_items(app, ui, &task),
@@ -829,8 +1010,10 @@ fn summary(app: &mut App, ui: &mut Ui, task: &Task) {
                             .unwrap_or(task.progress.completed)
                             .to_string(),
                     );
+                    let counters = task_counters(task, &app.log, app.panels.scanner.running);
+                    let shown = |value: Option<u64>| value.map_or_else(|| "—".to_owned(), |n| n.to_string());
                     ui.label(egui::RichText::new("Requests:").strong());
-                    ui.label("—");
+                    ui.label(shown(counters.requests));
                     ui.end_row();
                     ui.label(egui::RichText::new("Audit items pending:").strong());
                     ui.label(
@@ -840,10 +1023,10 @@ fn summary(app: &mut App, ui: &mut Ui, task: &Task) {
                             .unwrap_or_else(|| "—".into()),
                     );
                     ui.label(egui::RichText::new("Network errors:").strong());
-                    ui.label("—");
+                    ui.label(shown(counters.network_errors));
                     ui.end_row();
                     ui.label(egui::RichText::new("Audit items in progress:").strong());
-                    ui.label("—");
+                    ui.label(shown(counters.in_progress));
                     ui.end_row();
                     ui.label(egui::RichText::new("Audit items completed:").strong());
                     ui.label(task.progress.completed.to_string());
@@ -876,16 +1059,24 @@ fn summary(app: &mut App, ui: &mut Ui, task: &Task) {
             if events.is_empty() {
                 muted(ui, &theme, "No task events yet.");
             } else {
+                let focus = ui.id().with(("dashboard-task-log-keyboard", task.id.0));
+                let ids: Vec<_> = events.iter().rev().map(|event| event.id).collect();
+                let selection = &mut app.dashboard.task_views.task_log_event;
+                let keyboard_row = super::keyboard_history_step(ui, focus, &ids, selection);
                 let scroll_h = (log_card_h - 38.0).max(90.0);
-                egui::ScrollArea::vertical()
-                    .id_salt(("dashboard-task-log-scroll", task.id.0))
-                    .max_height(scroll_h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for event in events.iter().rev() {
-                            ui.label(format!("{}  {}", event.source, event.message));
+                let mut scroll = egui::ScrollArea::vertical().id_salt(("dashboard-task-log-scroll", task.id.0));
+                if let Some(row) = keyboard_row { scroll = scroll.vertical_scroll_offset(row as f32 * 22.0); }
+                scroll.max_height(scroll_h).auto_shrink([false, false]).show(ui, |ui| {
+                    for (index, event) in events.iter().rev().enumerate() {
+                        let response = ui.selectable_label(*selection == Some(event.id),
+                            format!("{}  {}", event.source, event.message));
+                        if response.clicked() {
+                            *selection = Some(event.id);
+                            ui.memory_mut(|memory| memory.request_focus(focus));
                         }
-                    });
+                        if keyboard_row == Some(index) { ui.scroll_to_rect(response.rect, Some(egui::Align::Center)); }
+                    }
+                });
             }
         });
     });
@@ -894,6 +1085,10 @@ fn summary(app: &mut App, ui: &mut Ui, task: &Task) {
 fn issue_table(app: &mut App, ui: &mut Ui, task_id: TaskId) {
     let theme = app.theme.clone();
     let issues = task_issues(&app.workspace, task_id);
+    let focus = ui.id().with(("dashboard-summary-issues-keyboard", task_id.0));
+    let ids: Vec<_> = issues.iter().take(128).map(|issue| issue.id).collect();
+    let mut selected_issue = app.dashboard.task_views.summary_issue;
+    let keyboard_row = super::keyboard_history_step(ui, focus, &ids, &mut selected_issue);
     egui::Frame::new()
         .stroke(egui::Stroke::new(1.0_f32, theme.color("ui.border.1")))
         .show(ui, |ui| {
@@ -952,7 +1147,7 @@ fn issue_table(app: &mut App, ui: &mut Ui, task_id: TaskId) {
                         let rw_type = row_w * 0.54;
                         let rw_host = row_w * 0.28;
                         let rw_time = (row_w - rw_type - rw_host).max(52.0);
-                        for issue in issues.into_iter().take(128) {
+                        for (position, issue) in issues.iter().copied().take(128).enumerate() {
                             let sev_icon = match issue.severity {
                                 IssueSeverity::High => super::scanner::LauncherIcon::IssueHigh,
                                 IssueSeverity::Medium => super::scanner::LauncherIcon::IssueMedium,
@@ -976,14 +1171,12 @@ fn issue_table(app: &mut App, ui: &mut Ui, task_id: TaskId) {
                                     &issue.name,
                                 )
                             });
-                            if row_resp.hovered() {
-                                ui.painter().rect_filled(
-                                    row_rect,
-                                    0.0,
-                                    theme.color("ui.background.2"),
-                                );
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            if selected_issue == Some(issue.id) || row_resp.hovered() {
+                                ui.painter().rect_filled(row_rect, 0.0, theme.color(
+                                    if selected_issue == Some(issue.id) { "ui.background.6" } else { "ui.background.2" }));
+                                if row_resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                             }
+                            if keyboard_row == Some(position) { ui.scroll_to_rect(row_rect, Some(egui::Align::Center)); }
 
                             let c1 = egui::Rect::from_min_size(
                                 row_rect.min,
@@ -1044,8 +1237,10 @@ fn issue_table(app: &mut App, ui: &mut Ui, task_id: TaskId) {
                                 );
 
                             if row_resp.clicked() {
-                                jump_to_issue = Some(issue.name.clone());
+                                selected_issue = Some(issue.id);
+                                ui.memory_mut(|memory| memory.request_focus(focus));
                             }
+                            if row_resp.double_clicked() { jump_to_issue = Some(issue.name.clone()); }
                         }
                     });
                 if let Some(target_name) = jump_to_issue {
@@ -1061,133 +1256,289 @@ fn issue_table(app: &mut App, ui: &mut Ui, task_id: TaskId) {
                 }
             }
         });
+    app.dashboard.task_views.summary_issue = selected_issue;
 }
 
-fn audit_items(app: &App, ui: &mut Ui, task: &Task) {
-    heading(ui, &app.theme, "Audit items");
-    ui.horizontal_wrapped(|ui| {
-        ui.label(format!("{} item(s) processed", task.progress.completed));
-        if let Some(total) = task.progress.total {
-            ui.label(format!("· {total} total item(s)"));
+/// One row of the Audit items table.
+struct AuditRow<'a> {
+    /// Position in the unfiltered list; shown in the `#` column and used as the selection key.
+    index: usize,
+    host: String,
+    path: String,
+    url: String,
+    status: String,
+    /// Completed phase counts, drawn as numbered circles.
+    phases: [u8; 3],
+    issues: usize,
+    requests: usize,
+    tx: Option<&'a crate::ui::app::Transaction>,
+}
+
+/// The places in a request an audit can inject into: `(type, name, value)`.
+pub fn insertion_points(url: &str, request: &str) -> Vec<(&'static str, String, String)> {
+    fn pairs(kind: &'static str, text: &str, sep: char, out: &mut Vec<(&'static str, String, String)>) {
+        for pair in text.split(sep).map(str::trim).filter(|pair| !pair.is_empty()) {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            out.push((kind, name.to_string(), value.chars().take(80).collect()));
         }
-        muted(ui, &app.theme, &task.progress.status);
+    }
+    let mut out = Vec::new();
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let path_query = rest.find('/').map_or("/", |at| &rest[at..]);
+    let (path, query) = path_query.split_once('?').unwrap_or((path_query, ""));
+    if let Some(file) = path.rsplit('/').next().filter(|file| !file.is_empty()) {
+        out.push(("URL path filename", file.to_string(), String::new()));
+    }
+    pairs("URL parameter", query, '&', &mut out);
+    let (head, body) = request.split_once("\r\n\r\n").unwrap_or((request, ""));
+    let mut form = false;
+    for line in head.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else { continue };
+        if name.eq_ignore_ascii_case("cookie") {
+            pairs("Cookie", value, ';', &mut out);
+        } else if name.eq_ignore_ascii_case("content-type") {
+            form = value.to_ascii_lowercase().contains("x-www-form-urlencoded");
+        }
+    }
+    if form {
+        pairs("Body parameter", body, '&', &mut out);
+    }
+    out
+}
+
+/// Burp's sub-tab strip inside a detail pane: plain labels, accent bar under the selected one,
+/// ruled off across the pane.
+fn pane_tabs(ui: &mut Ui, theme: &crate::ui::theme::Theme, labels: &[&str], selected: &mut usize) {
+    let accent = theme.color("ui.icon.link");
+    let left = ui.max_rect().left();
+    let right = ui.max_rect().right();
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (index, label) in labels.iter().enumerate() {
+            let on = *selected == index;
+            let colour = theme.color(if on { "ui.text.hover" } else { "ui.text.body" });
+            let galley = ui.painter().layout_no_wrap((*label).to_string(), FontId::proportional(12.5), colour);
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(galley.size().x + 30.0, 32.0), Sense::click());
+            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, *label));
+            ui.painter().galley(rect.center() - galley.size() * 0.5, galley, colour);
+            if on {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 2.5), rect.max), 0.0, accent);
+            }
+            if response.clicked() {
+                *selected = index;
+            }
+        }
     });
-    ui.add_space(6.0);
-    egui::ScrollArea::both()
-        .id_salt("dashboard-audit-items-table")
-        .max_height(320.0)
+    let y = row.response.rect.bottom();
+    ui.painter().hline(left..=right, y, egui::Stroke::new(1.0, theme.color("ui.border.1")));
+}
+
+/// The bordered pane below a task table that holds the selected row's detail tabs.
+fn detail_frame(ui: &mut Ui, theme: &crate::ui::theme::Theme, add: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(theme.color("ui.background.1"))
+        .stroke(egui::Stroke::new(1.0, theme.color("ui.border.1")))
         .show(ui, |ui| {
-            egui::Grid::new("dashboard-audit-items-grid")
-                .num_columns(10)
-                .min_col_width(58.0)
-                .striped(true)
-                .show(ui, |ui| {
-                    for h in [
-                        "#",
-                        "Host",
-                        "URL",
-                        "Status",
-                        "Passive phases",
-                        "Active phases",
-                        "JS phases",
-                        "Issues",
-                        "Requests",
-                        "Insertion points",
-                    ] {
-                        ui.strong(h);
-                    }
-                    ui.end_row();
-                    if app.panels.scanner.pages.is_empty() {
-                        for (idx, tx) in app.log.iter().enumerate().take(25) {
-                            let path_q = tx.path_and_query();
-                            let ins_pts = if tx.has_params() { "4 / 4" } else { "1 / 1" };
-                            let iss_count = app
-                                .workspace
-                                .issues
-                                .iter()
-                                .filter(|i| i.url == tx.target)
-                                .count();
-                            let host_full = tx.host_url();
-                            let host_short = if host_full.chars().count() > 28 {
-                                let mut s: String = host_full.chars().take(27).collect();
-                                s.push('…');
-                                s
-                            } else {
-                                host_full.clone()
-                            };
-                            let path_short = if path_q.chars().count() > 36 {
-                                let mut s: String = path_q.chars().take(35).collect();
-                                s.push('…');
-                                s
-                            } else {
-                                path_q.clone()
-                            };
-                            ui.label((idx + 1).to_string());
-                            ui.label(host_short).on_hover_text(&host_full);
-                            ui.monospace(path_short).on_hover_text(&path_q);
-                            ui.label("Finished");
-                            ui.label("2 / 2");
-                            ui.label("5 / 5");
-                            ui.label("3 / 3");
-                            ui.label(iss_count.to_string());
-                            ui.label("1");
-                            ui.label(ins_pts);
-                            ui.end_row();
-                        }
-                    } else {
-                        for (idx, (p_url, code)) in app.panels.scanner.pages.iter().enumerate() {
-                            let host = p_url
-                                .split_once("://")
-                                .map(|(s, r)| {
-                                    format!("{}://{}", s, r.split('/').next().unwrap_or(r))
-                                })
-                                .unwrap_or_else(|| p_url.clone());
-                            let path = crate::scanner::http::path_of(p_url);
-                            let iss_count = app
-                                .panels
-                                .scanner
-                                .findings
-                                .iter()
-                                .filter(|f| &f.url == p_url)
-                                .count();
-                            let status_lbl = if app.panels.scanner.running {
-                                "In progress"
-                            } else {
-                                "Finished"
-                            };
-                            let host_short = if host.chars().count() > 28 {
-                                let mut s: String = host.chars().take(27).collect();
-                                s.push('…');
-                                s
-                            } else {
-                                host.clone()
-                            };
-                            let path_short = if path.chars().count() > 36 {
-                                let mut s: String = path.chars().take(35).collect();
-                                s.push('…');
-                                s
-                            } else {
-                                path.clone()
-                            };
-                            ui.label((idx + 1).to_string());
-                            ui.label(host_short).on_hover_text(&host);
-                            ui.monospace(path_short).on_hover_text(&path);
-                            ui.label(format!("{status_lbl} ({code})"));
-                            ui.label("2 / 2");
-                            ui.label(if app.panels.scanner.active_checks {
-                                "5 / 5"
-                            } else {
-                                "0 / 5"
-                            });
-                            ui.label("3 / 3");
-                            ui.label(iss_count.to_string());
-                            ui.label("8");
-                            ui.label(if p_url.contains('?') { "4 / 4" } else { "2 / 2" });
-                            ui.end_row();
-                        }
-                    }
-                });
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height((ui.available_height() - 6.0).max(60.0));
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui);
         });
+}
+
+/// A captured message in a detail pane, or a note when the proxy history no longer holds it.
+fn pane_message(ui: &mut Ui, theme: &crate::ui::theme::Theme, id: &str, message: Option<&str>, mode: usize, missing: &str) {
+    match message.filter(|message| !message.is_empty()) {
+        Some(message) => {
+            let height = (ui.available_height() - 6.0).max(60.0);
+            super::gulp_numbered_message_view_wrapped(ui, theme, id, height, message, mode, false, true);
+        }
+        None => {
+            egui::Frame::new().inner_margin(egui::Margin::same(14)).show(ui, |ui| muted(ui, theme, missing));
+        }
+    }
+}
+
+/// A base request or response with the shared Inspector docked beside it, as Burp shows for an
+/// audit item. The Inspector is read-only here: an audit item's base request is a record, not a draft.
+fn pane_message_with_inspector(
+    ui: &mut Ui,
+    theme: &crate::ui::theme::Theme,
+    state: &mut TaskViews,
+    id: &str,
+    tx: Option<&crate::ui::app::Transaction>,
+    response: bool,
+    missing: &str,
+) {
+    let Some(tx) = tx else {
+        pane_message(ui, theme, id, None, 0, missing);
+        return;
+    };
+    let (message, mode) = if response { (tx.response.as_str(), 0) } else { (tx.request.as_str(), 1) };
+    if state.inspector_collapsed {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(6.0);
+                if ui.small_button("Inspector").on_hover_text("Show the Inspector").clicked() {
+                    state.inspector_collapsed = false;
+                }
+            });
+        });
+        pane_message(ui, theme, id, Some(message), mode, missing);
+        return;
+    }
+    let left = state.inspector_left;
+    let inspector_side = usize::from(!left);
+    let mut ratio = if left { 1.0 - state.inspector_split } else { state.inspector_split };
+    let height = (ui.available_height() - 6.0).max(120.0);
+    super::vertical_split(ui, theme, "task-audit-inspector-split", &mut ratio, height, |side, ui| {
+        if side == inspector_side {
+            super::draw_inspector_and_notes_sidebar_read_only(
+                ui,
+                theme,
+                "task-audit-inspector",
+                &tx.request,
+                &tx.response,
+                &mut state.inspector_notes,
+                &mut state.inspector_tab,
+                &mut state.inspector_left,
+                &mut state.inspector_collapsed,
+            );
+        } else {
+            pane_message(ui, theme, id, Some(message), mode, missing);
+        }
+    });
+    state.inspector_split = (if left { 1.0 - ratio } else { ratio }).clamp(0.3, 0.85);
+}
+
+fn filter_chevron(ui: &mut Ui, theme: &crate::ui::theme::Theme) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
+    let c = rect.center();
+    ui.painter().line(
+        vec![egui::pos2(c.x - 4.0, c.y - 2.0), egui::pos2(c.x, c.y + 2.0), egui::pos2(c.x + 4.0, c.y - 2.0)],
+        egui::Stroke::new(1.3, theme.color("ui.icon.default")),
+    );
+}
+
+fn audit_items(app: &mut App, ui: &mut Ui, task: &Task) {
+    let state = &mut app.dashboard.task_views;
+    let theme = &app.theme;
+    let scanner = &app.panels.scanner;
+    let log = &app.log;
+
+    let mut issue_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for issue in app.workspace.issues.iter() {
+        *issue_counts.entry(issue.url.as_str()).or_default() += 1;
+    }
+    let mut rows: Vec<AuditRow> = Vec::new();
+    if task.kind == TaskKind::Scan && !scanner.pages.is_empty() {
+        for (index, (url, code)) in scanner.pages.iter().enumerate() {
+            let host = url
+                .split_once("://")
+                .map(|(scheme, rest)| format!("{scheme}://{}", rest.split('/').next().unwrap_or(rest)))
+                .unwrap_or_else(|| url.clone());
+            rows.push(AuditRow {
+                index,
+                host,
+                path: crate::scanner::http::path_of(url),
+                url: url.clone(),
+                status: if scanner.running { format!("In progress ({code})") } else { format!("Done ({code})") },
+                phases: [2, if scanner.active_checks { 5 } else { 0 }, 3],
+                issues: scanner.findings.iter().filter(|finding| &finding.url == url).count(),
+                // A scan does not count its requests per page, so the cell stays empty.
+                requests: 0,
+                tx: log.iter().rev().find(|tx| &tx.target == url),
+            });
+        }
+    } else {
+        // A live task audits what the proxy captured: passive phases only, one request each.
+        for (index, tx) in log.iter().enumerate().take(2000) {
+            rows.push(AuditRow {
+                index,
+                host: tx.host_url(),
+                path: tx.path_and_query(),
+                url: tx.target.clone(),
+                status: "Done".into(),
+                phases: [2, 0, 0],
+                issues: issue_counts.get(tx.target.as_str()).copied().unwrap_or(0),
+                requests: 1,
+                tx: Some(tx),
+            });
+        }
+    }
+    let search = state.audit_search.trim().to_lowercase();
+    if !search.is_empty() {
+        rows.retain(|row| row.host.to_lowercase().contains(&search) || row.path.to_lowercase().contains(&search));
+    }
+
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 14)).show(ui, |ui| {
+        ui.horizontal(|ui| task_search_tools(ui, theme, &mut state.audit_search));
+        ui.add_space(15.0);
+        let selected = rows.iter().position(|row| Some(row.index) == state.audit_item);
+        let available = ui.available_height();
+        let height = if selected.is_some() { available * 0.45 } else { available - 4.0 };
+        let circle = theme.color("palette.secondary.core");
+        let (picked, _) = task_table(ui, theme, "task-audit-items",
+            &[("#", 40.0), ("Host", 190.0), ("URL", 250.0), ("Status", 80.0), ("Passive phases", 95.0),
+                ("Active phases", 100.0), ("JavaScript phases", 115.0), ("Issues", 55.0),
+                ("Requests", 65.0), ("Insertion points", 100.0)],
+            rows.len(), height.max(100.0), selected, None,
+            |i| {
+                let row = &rows[i];
+                let points = insertion_points(&row.url, row.tx.map_or("", |tx| tx.request.as_str())).len();
+                let count = |n: usize| if n == 0 { String::new() } else { n.to_string() };
+                vec![(row.index + 1).to_string(), row.host.clone(), row.path.clone(), row.status.clone(),
+                    String::new(), String::new(), String::new(), count(row.issues),
+                    count(row.requests), points.to_string()]
+            },
+            &mut |painter, r, col, cell| {
+                if let Some(done) = col.checked_sub(4).and_then(|phase| rows[r].phases.get(phase)) {
+                    for n in 0..*done {
+                        let centre = egui::pos2(cell.left() + 12.0 + f32::from(n) * 17.0, cell.center().y);
+                        painter.circle_filled(centre, 6.5, circle);
+                        painter.text(centre, egui::Align2::CENTER_CENTER, (n + 1).to_string(),
+                            FontId::proportional(9.0), Color32::WHITE);
+                    }
+                }
+                0.0
+            },
+            Some(("No audit items to show", "Items audited by this task appear here.")));
+        if let Some(pos) = picked { state.audit_item = Some(rows[pos].index); }
+        if let Some(row) = rows.iter().find(|row| Some(row.index) == state.audit_item) {
+            ui.add_space(8.0);
+            detail_frame(ui, theme, |ui| {
+                pane_tabs(ui, theme, &["Base request", "Base response", "Insertion points"], &mut state.audit_tab);
+                match state.audit_tab {
+                    0 => pane_message_with_inspector(ui, theme, state, "task-audit-request", row.tx, false,
+                        "The base request is no longer in the proxy history."),
+                    1 => pane_message_with_inspector(ui, theme, state, "task-audit-response", row.tx, true,
+                        "The base response is no longer in the proxy history."),
+                    _ => {
+                        let points = insertion_points(&row.url, row.tx.map_or("", |tx| tx.request.as_str()));
+                        egui::Frame::new().inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                            if points.is_empty() {
+                                muted(ui, theme, "This request has no insertion points.");
+                                return;
+                            }
+                            egui::ScrollArea::vertical().id_salt("task-audit-points").auto_shrink([false, false]).show(ui, |ui| {
+                                egui::Grid::new("task-audit-points-grid").num_columns(3).spacing([28.0, 7.0]).striped(true).show(ui, |ui| {
+                                    for title in ["Type", "Name", "Base value"] { ui.strong(title); }
+                                    ui.end_row();
+                                    for (kind, name, value) in &points {
+                                        ui.label(*kind);
+                                        ui.label(name);
+                                        ui.monospace(value);
+                                        ui.end_row();
+                                    }
+                                });
+                            });
+                        });
+                    }
+                }
+            });
+        }
+    });
 }
 
 #[allow(dead_code)]
@@ -1244,7 +1595,7 @@ fn audit_cell(
             cell.left_center() + egui::vec2(5.0, -galley.size().y * 0.5), galley, fg,
         );
     }
-    response.on_hover_text(text)
+    if text.is_empty() { response } else { response.on_hover_text(text) }
 }
 
 fn task_search(ui: &mut Ui, theme: &crate::ui::theme::Theme, value: &mut String, width: f32) {
@@ -1257,9 +1608,12 @@ fn task_search(ui: &mut Ui, theme: &crate::ui::theme::Theme, value: &mut String,
 
 fn task_search_tools(ui: &mut Ui, theme: &crate::ui::theme::Theme, value: &mut String) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.menu_button("⋮", |ui| {
-            if ui.button("Clear search").clicked() { value.clear(); ui.close(); }
-        }).response.on_hover_text("Table options");
+        ui.scope(|ui| {
+            flat_buttons(ui);
+            ui.menu_button("⋮", |ui| {
+                if ui.button("Clear search").clicked() { value.clear(); ui.close(); }
+            }).response.on_hover_text("Table options");
+        });
         task_search(ui, theme, value, 124.0);
     });
 }
@@ -1274,6 +1628,8 @@ fn task_table(
     selected: Option<usize>,
     sort_first: Option<bool>,
     mut row_text: impl FnMut(usize) -> Vec<String>,
+    // Paints extra content into a body cell (row, column) and returns how far to indent its text.
+    decorate: &mut dyn FnMut(&egui::Painter, usize, usize, egui::Rect) -> f32,
     empty: Option<(&str, &str)>,
 ) -> (Option<usize>, bool) {
     let visible_width = ui.available_width();
@@ -1281,7 +1637,11 @@ fn task_table(
     let width = visible_width.max(base_width);
     let fg = theme.color("ui.text.body");
     let stroke = egui::Stroke::new(1.0, theme.color("ui.border.1"));
-    let mut clicked = None;
+    let focus = ui.id().with((id, "keyboard"));
+    let ids: Vec<usize> = (0..count).collect();
+    let mut active_selection = selected;
+    let keyboard_row = super::keyboard_history_step(ui, focus, &ids, &mut active_selection);
+    let mut clicked = keyboard_row;
     let mut flip = false;
     egui::Frame::new().fill(theme.color("ui.background.1")).stroke(stroke).show(ui, |ui| {
         egui::ScrollArea::horizontal().id_salt((id, "width")).auto_shrink([false, false])
@@ -1317,21 +1677,26 @@ fn task_table(
                         task_empty(ui, theme, title, desc);
                     });
             } else {
-                egui::ScrollArea::vertical().id_salt((id, "rows"))
-                    .max_height(body_h).auto_shrink([false, false])
+                let mut scroll = egui::ScrollArea::vertical().id_salt((id, "rows"));
+                if let Some(row) = keyboard_row { scroll = scroll.vertical_scroll_offset(row as f32 * 20.0); }
+                scroll.max_height(body_h).auto_shrink([false, false])
                     .show_rows(ui, 20.0, count, |ui, rows| {
                         ui.set_min_width(width);
                         for r in rows {
                             let (row, _) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
-                            if selected == Some(r) || r % 2 != 0 {
+                            if active_selection == Some(r) || r % 2 != 0 {
                                 ui.painter().rect_filled(row, 0.0, theme.color(
-                                    if selected == Some(r) { "ui.background.6" } else { "ui.background.2" }));
+                                    if active_selection == Some(r) { "ui.background.6" } else { "ui.background.2" }));
                             }
                             let mut x = row.left();
                             for (col, (text, (_, basis))) in row_text(r).into_iter().zip(columns).enumerate() {
                                 let size = basis * scale;
-                                if audit_cell(ui, cell_rect(row, x, size), (id, r, col), &text, fg, true).clicked() {
+                                let cell = cell_rect(row, x, size);
+                                let indent = decorate(&ui.painter_at(cell), r, col, cell);
+                                let cell = egui::Rect::from_min_max(cell.min + egui::vec2(indent, 0.0), cell.max);
+                                if audit_cell(ui, cell, (id, r, col), &text, fg, true).clicked() {
                                     clicked = Some(r);
+                                    ui.memory_mut(|memory| memory.request_focus(focus));
                                 }
                                 x += size;
                             }
@@ -1379,17 +1744,104 @@ fn task_clock(millis: u64) -> String {
     format!("{:02}:{:02}:{:02} UTC", seconds / 3600, seconds / 60 % 60, seconds % 60)
 }
 
+/// Burp's issue timestamp: `10:21:24 30 Nov 2026` (UTC).
+fn issue_clock(millis: u64) -> String {
+    let seconds = millis / 1_000;
+    let (day_seconds, days) = (seconds % 86_400, (seconds / 86_400) as i64);
+    // Civil date from days since the Unix epoch (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    format!("{:02}:{:02}:{:02} {day} {} {year}", day_seconds / 3600, day_seconds / 60 % 60,
+        day_seconds % 60, MONTHS[(month - 1) as usize])
+}
+
+fn severity_icon(severity: IssueSeverity) -> super::scanner::LauncherIcon {
+    use super::scanner::LauncherIcon;
+    match severity {
+        IssueSeverity::High => LauncherIcon::IssueHigh,
+        IssueSeverity::Medium => LauncherIcon::IssueMedium,
+        IssueSeverity::Low => LauncherIcon::IssueLow,
+        IssueSeverity::Info => LauncherIcon::IssueInfo,
+    }
+}
+
+fn issue_advisory(ui: &mut Ui, theme: &crate::ui::theme::Theme, issue: &IssueRecord) {
+    let body = theme.color("ui.text.body");
+    let header = theme.color("ui.text.header");
+    egui::ScrollArea::vertical().id_salt("task-issue-advisory").auto_shrink([false, false]).show(ui, |ui| {
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 14)).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                let (icon, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                super::scanner::paint_launcher_icon_in_rect(ui.painter(), icon, Color32::WHITE, severity_icon(issue.severity));
+                ui.add_space(4.0);
+                crate::ui::app::bold_text(ui, &issue.name, 14.0, header);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Copy").on_hover_text("Copy advisory").clicked() {
+                        ui.ctx().copy_text(format!("{}\nSeverity: {}\nConfidence: {}\nURL: {}\n\n{}",
+                            issue.name, severity_name(issue.severity), issue.confidence, issue.url, issue.evidence));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+            egui::Grid::new("task-issue-facts").num_columns(2).spacing([44.0, 3.0]).show(ui, |ui| {
+                let severity = if issue.severity == IssueSeverity::Info { "Information" } else { severity_name(issue.severity) };
+                let mut facts = vec![("Severity:", severity), ("Confidence:", issue.confidence.as_str()), ("URL:", issue.url.as_str())];
+                if let Some(parameter) = issue.parameter.as_deref() {
+                    facts.push(("Insertion point:", parameter));
+                }
+                for (name, value) in facts {
+                    ui.label(name);
+                    ui.label(value);
+                    ui.end_row();
+                }
+            });
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(10.0);
+            crate::ui::app::bold_text(ui, "Issue detail", 12.5, header);
+            ui.add_space(6.0);
+            ui.label(&issue.evidence);
+            if let Some(definition) = crate::issue_definitions::find_by_name(&issue.name) {
+                for (title, text) in [("Issue background", &definition.description), ("Issue remediation", &definition.remediation)] {
+                    if text.trim().is_empty() { continue; }
+                    ui.add_space(14.0);
+                    crate::ui::app::bold_text(ui, title, 12.5, header);
+                    ui.add_space(6.0);
+                    super::target::render_formatted_issue_text(ui, text, body, theme.color("icon.link"), 12.0);
+                }
+            }
+        });
+    });
+}
+
 fn draw_task_issues(app: &mut App, ui: &mut Ui, task: &Task) {
     let state = &mut app.dashboard.task_views;
     let theme = &app.theme;
+    let log = &app.log;
     egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 14)).show(ui, |ui| {
         ui.horizontal(|ui| {
             dashboard_icon(ui, theme, Glyph::Funnel, 15.0);
-            ui.menu_button("Filter", |ui| {
-                for (name, enabled) in ["High", "Medium", "Low", "Info"].into_iter().zip(&mut state.issue_levels) {
-                    ui.checkbox(enabled, name);
-                }
+            ui.scope(|ui| {
+                flat_buttons(ui);
+                ui.spacing_mut().button_padding.x = 2.0;
+                ui.menu_button("Filter", |ui| {
+                    for (name, enabled) in ["High", "Medium", "Low", "Info"].into_iter().zip(&mut state.issue_levels) {
+                        ui.checkbox(enabled, name);
+                    }
+                });
             });
+            filter_chevron(ui, theme);
             task_search_tools(ui, theme, &mut state.issues_search);
         });
         ui.add_space(15.0);
@@ -1404,28 +1856,50 @@ fn draw_task_issues(app: &mut App, ui: &mut Ui, task: &Task) {
         if state.issues_newest { rows.reverse(); }
         let selected = rows.iter().position(|issue| Some(issue.id) == state.issue);
         let available = ui.available_height();
-        let height = if selected.is_some() { available * 0.55 } else { available - 4.0 };
+        let height = if selected.is_some() { available * 0.45 } else { available - 4.0 };
+        let source = format!("Task {}", task.id.0);
         let (picked, flip) = task_table(ui, theme, "task-issues",
-            &[("Time", 112.0), ("Source", 68.0), ("Issue type", 220.0), ("Host", 110.0),
-                ("Path", 180.0), ("Insertion point", 120.0)],
+            &[("Time", 150.0), ("Source", 68.0), ("Issue type", 250.0), ("Host", 170.0),
+                ("Path", 200.0), ("Insertion point", 110.0)],
             rows.len(), height.max(100.0), selected, Some(state.issues_newest),
             |i| {
                 let issue = rows[i];
                 let parsed = url::Url::parse(&issue.url).ok();
-                let host = parsed.as_ref().and_then(|u| u.host_str()).unwrap_or("—");
+                let host = parsed.as_ref().map(|u| u.origin().ascii_serialization())
+                    .filter(|origin| origin != "null").unwrap_or_else(|| "—".into());
                 let path = parsed.as_ref().map_or(issue.url.as_str(), |u| u.path());
-                vec![task_clock(issue.observed_unix_ms), kind_name(task.kind).into(),
-                    issue.name.clone(), host.into(), path.into(),
-                    issue.parameter.as_deref().unwrap_or("—").into()]
+                vec![issue_clock(issue.observed_unix_ms), source.clone(),
+                    issue.name.clone(), host, path.into(),
+                    issue.parameter.clone().unwrap_or_default()]
+            },
+            &mut |painter, r, col, cell| {
+                if col != 2 { return 0.0; }
+                let icon = egui::Rect::from_center_size(egui::pos2(cell.left() + 12.0, cell.center().y), Vec2::splat(14.0));
+                super::scanner::paint_launcher_icon_in_rect(painter, icon, Color32::WHITE, severity_icon(rows[r].severity));
+                20.0
             },
             Some(("No issues to show", "Findings recorded for the selected task appear here.")));
         if flip { state.issues_newest = !state.issues_newest; }
         if let Some(pos) = picked { state.issue = Some(rows[pos].id); }
         if let Some(issue) = rows.iter().find(|issue| Some(issue.id) == state.issue) {
-            ui.add_space(5.0);
-            egui::ScrollArea::vertical().id_salt("task-issue-evidence").show(ui, |ui| {
-                heading(ui, theme, &issue.name);
-                ui.label(&issue.evidence);
+            let tx = log.iter().rev().find(|tx| tx.target == issue.url);
+            ui.add_space(8.0);
+            detail_frame(ui, theme, |ui| {
+                pane_tabs(ui, theme, &["Advisory", "Request", "Response", "Path to issue"], &mut state.issue_tab);
+                match state.issue_tab {
+                    0 => issue_advisory(ui, theme, issue),
+                    1 => pane_message(ui, theme, "task-issue-request", tx.map(|tx| tx.request.as_str()), 1,
+                        "The request for this issue is no longer in the proxy history."),
+                    2 => pane_message(ui, theme, "task-issue-response", tx.map(|tx| tx.response.as_str()), 0,
+                        "The response for this issue is no longer in the proxy history."),
+                    _ => {
+                        egui::Frame::new().inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            muted(ui, theme, "Found in traffic sent through the proxy; no crawl path was followed.");
+                            ui.label(format!("1.  {}", issue.url));
+                        });
+                    }
+                }
             });
         }
     });
@@ -1470,7 +1944,8 @@ fn event_log(app: &mut App, ui: &mut Ui, task: &Task) {
             &[("Time", 105.0), ("Level", 80.0), ("Source", 115.0), ("Message", 340.0)],
             rows.len(), height.max(100.0), selected, None,
             |i| { let event = rows[i]; vec![task_clock(event.timestamp_unix_ms),
-                level(event.level).1.into(), event.source.clone(), event.message.clone()] }, None);
+                level(event.level).1.into(), event.source.clone(), event.message.clone()] },
+            &mut |_, _, _, _| 0.0, None);
         if let Some(i) = picked { state.event = Some(rows[i].id); }
         if let Some(event) = rows.iter().find(|event| Some(event.id) == state.event) {
             ui.add_space(5.0);
@@ -1494,7 +1969,7 @@ fn logger(app: &mut App, ui: &mut Ui, task: &Task) {
     super::logger::draw_http_log(app, ui);
 }
 
-fn audit_log(app: &App, ui: &mut Ui, task: &Task) {
+fn audit_log(app: &mut App, ui: &mut Ui, task: &Task) {
     heading(ui, &app.theme, "Audit log");
     let events: Vec<_> = app
         .workspace
@@ -1513,16 +1988,24 @@ fn audit_log(app: &App, ui: &mut Ui, task: &Task) {
     if events.is_empty() {
         muted(ui, &app.theme, "No audit warnings or errors.");
     } else {
+        let focus = ui.id().with(("dashboard-audit-log-keyboard", task.id.0));
+        let ids: Vec<_> = events.iter().rev().map(|event| event.id).collect();
+        let selection = &mut app.dashboard.task_views.audit_log_event;
+        let keyboard_row = super::keyboard_history_step(ui, focus, &ids, selection);
         let avail_h = (ui.available_height() - 16.0).max(160.0);
-        egui::ScrollArea::vertical()
-            .id_salt(("dashboard-audit-log-tab-scroll", task.id.0))
-            .max_height(avail_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for event in events.into_iter().rev() {
-                    ui.label(format!("{}  {}", event.source, event.message));
+        let mut scroll = egui::ScrollArea::vertical().id_salt(("dashboard-audit-log-tab-scroll", task.id.0));
+        if let Some(row) = keyboard_row { scroll = scroll.vertical_scroll_offset(row as f32 * 22.0); }
+        scroll.max_height(avail_h).auto_shrink([false, false]).show(ui, |ui| {
+            for (index, event) in events.iter().rev().enumerate() {
+                let response = ui.selectable_label(*selection == Some(event.id),
+                    format!("{}  {}", event.source, event.message));
+                if response.clicked() {
+                    *selection = Some(event.id);
+                    ui.memory_mut(|memory| memory.request_focus(focus));
                 }
-            });
+                if keyboard_row == Some(index) { ui.scroll_to_rect(response.rect, Some(egui::Align::Center)); }
+            }
+        });
     }
 }
 
@@ -1591,6 +2074,24 @@ fn apply_command(app: &mut App, command: DashboardCommand) {
                 }
                 Err(error) => app.status = error.to_string(),
             }
+        }
+        DashboardCommand::PauseAll => {
+            let running: Vec<TaskId> = app
+                .workspace
+                .tasks
+                .iter()
+                .filter(|task| controls_for(task.state).pause)
+                .map(|task| task.id)
+                .collect();
+            let count = running.len();
+            for id in running {
+                apply_command(app, DashboardCommand::Pause(id));
+            }
+            app.status = match count {
+                0 => "No running tasks to pause".into(),
+                1 => "Paused 1 task".into(),
+                n => format!("Paused {n} tasks"),
+            };
         }
         DashboardCommand::Resume(id) => {
             let scan_scope = app
@@ -1720,11 +2221,14 @@ fn switch(ui: &mut Ui, on: &mut bool, accent: Color32) -> egui::Response {
 
 fn issue_pill(ui: &mut Ui, count: usize, colour: Color32) {
     let text = count.to_string();
-    let font = FontId::proportional(10.0);
+    let font = FontId::proportional(10.5);
     let galley = ui
         .painter()
         .layout_no_wrap(text.clone(), font.clone(), Color32::WHITE);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 14.0, 16.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new((galley.size().x + 14.0).max(26.0), 15.0),
+        Sense::hover(),
+    );
     ui.painter().rect_filled(rect, 8.0, colour);
     ui.painter().text(
         rect.center(),
@@ -1775,6 +2279,38 @@ fn issue_time(unix_ms: u64) -> String {
         seconds / 60 % 60,
         seconds % 60
     )
+}
+
+/// The Task progress figures that come from captured traffic. `None` is "not tracked".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TaskCounters {
+    pub requests: Option<u64>,
+    pub network_errors: Option<u64>,
+    pub in_progress: Option<u64>,
+}
+
+/// The empty 502 the proxy itself answers with when it cannot reach the origin.
+const UNREACHABLE_ORIGIN: &str = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
+
+pub fn task_counters(
+    task: &Task,
+    log: &std::collections::VecDeque<crate::ui::app::Transaction>,
+    scanner_running: bool,
+) -> TaskCounters {
+    match task.kind {
+        // A live task works on what the proxy captured: every transaction is one request, and an
+        // unreachable origin is its network error. Items are audited as they arrive, so none wait.
+        TaskKind::LiveAudit | TaskKind::PassiveCrawl => TaskCounters {
+            requests: Some(log.len() as u64),
+            network_errors: Some(log.iter().filter(|tx| tx.response == UNREACHABLE_ORIGIN).count() as u64),
+            in_progress: Some(0),
+        },
+        TaskKind::Scan => TaskCounters {
+            in_progress: Some(u64::from(scanner_running && task.state == TaskState::Running)),
+            ..Default::default()
+        },
+        _ => TaskCounters::default(),
+    }
 }
 
 fn task_activity_label(task: &Task) -> &'static str {
@@ -1828,6 +2364,66 @@ mod tests {
             tasks: TaskManager::seed_proxy_tasks(),
             ..Workspace::default()
         }
+    }
+
+    #[test]
+    fn task_progress_counts_requests_and_unreachable_origins_from_the_history() {
+        let workspace = seeded();
+        let mut log = std::collections::VecDeque::new();
+        for (target, response) in [
+            ("https://ok.test/", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+            ("https://down.test/", UNREACHABLE_ORIGIN),
+            // An origin's own 502 carries other headers or a body, and is not a network error.
+            ("https://ok.test/gw", "HTTP/1.1 502 Bad Gateway\r\nServer: nginx\r\nContent-Length: 3\r\n\r\nbad"),
+        ] {
+            log.push_back(crate::ui::app::Transaction {
+                method: "GET".into(),
+                target: target.into(),
+                status: 0,
+                bytes: 0,
+                host: "x".into(),
+                secure: true,
+                request: String::new().into(),
+                response: response.into(),
+                truncated: false,
+            });
+        }
+        let live = workspace.tasks.iter().find(|task| task.kind == TaskKind::LiveAudit).unwrap();
+        assert_eq!(
+            task_counters(live, &log, false),
+            TaskCounters { requests: Some(3), network_errors: Some(1), in_progress: Some(0) }
+        );
+        let mut scan = live.clone();
+        scan.kind = TaskKind::Scan;
+        scan.state = TaskState::Running;
+        assert_eq!(
+            task_counters(&scan, &log, true),
+            TaskCounters { requests: None, network_errors: None, in_progress: Some(1) },
+            "a scan's requests are not tracked, so they stay blank rather than invented"
+        );
+        assert_eq!(task_counters(&scan, &log, false).in_progress, Some(0));
+    }
+
+    #[test]
+    fn issue_clock_prints_time_then_day_month_year() {
+        assert_eq!(issue_clock(0), "00:00:00 1 Jan 1970");
+        // 2026-11-30 10:21:24 UTC, the first row of the reference capture.
+        assert_eq!(issue_clock(1_796_034_084_000), "10:21:24 30 Nov 2026");
+        assert_eq!(issue_clock(1_709_251_199_000), "23:59:59 29 Feb 2024");
+    }
+
+    #[test]
+    fn insertion_points_cover_path_query_cookies_and_form_body() {
+        let request = "POST /shop/item.php?id=7&sort= HTTP/1.1\r\nHost: h.test\r\nCookie: sid=abc; theme=dark\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\nqty=2&note=hi";
+        let points = insertion_points("https://h.test/shop/item.php?id=7&sort=", request);
+        let names: Vec<_> = points.iter().map(|(kind, name, _)| (*kind, name.as_str())).collect();
+        assert_eq!(names, [
+            ("URL path filename", "item.php"), ("URL parameter", "id"), ("URL parameter", "sort"),
+            ("Cookie", "sid"), ("Cookie", "theme"), ("Body parameter", "qty"), ("Body parameter", "note"),
+        ]);
+        assert_eq!(points[1].2, "7");
+        // A JSON body is not split into form parameters, and a bare host has no filename.
+        assert!(insertion_points("https://h.test/", "GET / HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"a\":1}").is_empty());
     }
 
     #[test]
@@ -1963,4 +2559,99 @@ mod tests {
         assert_eq!(filtered.empty_state(&workspace), DashboardEmpty::NoMatches);
         assert_eq!(state.empty_state(&workspace), DashboardEmpty::Populated);
     }
+    fn navigation_harness(view: usize) -> egui_kittest::Harness<'static, App> {
+        use egui_kittest::Harness;
+        let mut h = Harness::builder().with_size(Vec2::new(1440.0, 790.0)).build_eframe(|cc| {
+            let mut app = App::with_context(&cc.egui_ctx);
+            let task = TaskId(2);
+            app.workspace.tasks.select(task).unwrap();
+            for (index, name) in ["Keyboard first", "Keyboard middle", "Keyboard last"].iter().enumerate() {
+                app.workspace.issues.upsert(IssueRecord::new(task, *name, IssueSeverity::High,
+                    "Certain", format!("https://keyboard.test/{index}"), None, "", index as u64 + 1));
+                app.workspace.events.push(index as u64 + 1, crate::workspace::EventLevel::Error,
+                    "Keyboard", format!("event {name}"), Some(task));
+                app.log.push_back(crate::ui::app::Transaction {
+                    method: "GET".into(), target: format!("https://keyboard.test/{index}"),
+                    status: 200, bytes: 0, host: "keyboard.test".into(), secure: true,
+                    request: String::new().into(), response: String::new().into(), truncated: false,
+                });
+            }
+            app.view = view;
+            app
+        });
+        h.run();
+        h
+    }
+
+    #[test]
+    fn issue_and_event_tables_follow_arrows_after_click() {
+        use eframe::egui::Key;
+        use egui_kittest::kittest::Queryable;
+        let mut issues = navigation_harness(2);
+        issues.get_by_label("Keyboard middle").click();
+        issues.run();
+        let selected = issues.state().dashboard.task_views.issue;
+        assert!(selected.is_some());
+        issues.key_press(Key::ArrowDown);
+        issues.run();
+        assert_ne!(issues.state().dashboard.task_views.issue, selected);
+        issues.key_press(Key::ArrowUp);
+        issues.run();
+        assert_eq!(issues.state().dashboard.task_views.issue, selected);
+
+        let mut events = navigation_harness(3);
+        events.get_by_label("event Keyboard middle").click();
+        events.run();
+        let selected = events.state().dashboard.task_views.event;
+        assert!(selected.is_some());
+        events.key_press(Key::ArrowDown);
+        events.run();
+        assert_ne!(events.state().dashboard.task_views.event, selected);
+    }
+
+    #[test]
+    fn audit_items_and_summary_tables_follow_arrows() {
+        use eframe::egui::Key;
+        use egui_kittest::kittest::Queryable;
+        let mut audit = navigation_harness(1);
+        audit.get_by_label("/1").click();
+        audit.run();
+        assert_eq!(audit.state().dashboard.task_views.audit_item, Some(1));
+        audit.key_press(Key::ArrowDown);
+        audit.run();
+        assert_eq!(audit.state().dashboard.task_views.audit_item, Some(2));
+
+        let mut summary = navigation_harness(0);
+        summary.get_by_label("Keyboard middle").click();
+        summary.run();
+        let selected = summary.state().dashboard.task_views.summary_issue;
+        assert!(selected.is_some());
+        summary.key_press(Key::ArrowDown);
+        summary.run();
+        assert_ne!(summary.state().dashboard.task_views.summary_issue, selected);
+    }
+
+    #[test]
+    fn task_and_audit_logs_follow_arrows() {
+        use eframe::egui::Key;
+        use egui_kittest::kittest::Queryable;
+        let mut summary = navigation_harness(0);
+        summary.get_by_label("Keyboard  event Keyboard middle").click();
+        summary.run();
+        let selected = summary.state().dashboard.task_views.task_log_event;
+        assert!(selected.is_some());
+        summary.key_press(Key::ArrowDown);
+        summary.run();
+        assert_ne!(summary.state().dashboard.task_views.task_log_event, selected);
+
+        let mut audit = navigation_harness(5);
+        audit.get_by_label("Keyboard  event Keyboard middle").click();
+        audit.run();
+        let selected = audit.state().dashboard.task_views.audit_log_event;
+        assert!(selected.is_some());
+        audit.key_press(Key::ArrowDown);
+        audit.run();
+        assert_ne!(audit.state().dashboard.task_views.audit_log_event, selected);
+    }
+
 }

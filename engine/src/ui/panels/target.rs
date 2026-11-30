@@ -42,6 +42,35 @@ fn tree(app: &mut App) -> BTreeMap<String, SiteMapPaths> {
     built
 }
 
+/// Prefix that marks a scope rule as a regular expression over the whole URL.
+pub const SCOPE_REGEX: &str = "regex:";
+
+/// True when `url` is on `host` (`scheme://authority`), not merely on a host that starts the same.
+pub fn url_is_on_host(url: &str, host: &str) -> bool {
+    url.strip_prefix(host)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+}
+
+/// Whether one scope rule selects a URL. `lowered` is `url` in lower case, for plain rules.
+fn scope_rule_matches(rule: &str, url: &str, lowered: &str) -> bool {
+    let Some(pattern) = rule.strip_prefix(SCOPE_REGEX) else {
+        return lowered.contains(&rule.to_lowercase());
+    };
+    thread_local! {
+        // Scope is asked about every history row each frame, so a pattern is compiled once.
+        static COMPILED: std::cell::RefCell<std::collections::HashMap<String, Option<regex::Regex>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    COMPILED.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry(pattern.to_owned())
+            .or_insert_with(|| regex::RegexBuilder::new(pattern).case_insensitive(true).build().ok())
+            .as_ref()
+            .is_some_and(|regex| regex.is_match(url))
+    })
+}
+
 /// Per-panel state.
 #[derive(Clone)]
 pub struct TargetPanel {
@@ -96,6 +125,8 @@ pub struct TargetPanel {
     pub adv_file_regex: String,
     pub show_compare_sitemaps_modal: bool,
     pub sitemap_baseline: Vec<(String, String, u16, usize)>,
+    /// True while the Site map tree owns the arrow keys (last pointer press landed in it).
+    pub tree_focused: bool,
 }
 
 impl Default for TargetPanel {
@@ -148,6 +179,7 @@ impl Default for TargetPanel {
             adv_file_regex: "^/.*".into(),
             show_compare_sitemaps_modal: false,
             sitemap_baseline: Vec::new(),
+            tree_focused: false,
         }
     }
 }
@@ -160,30 +192,46 @@ impl TargetPanel {
     }
 
     /// Evaluates whether `url_or_host` is within the configured Include / Exclude scope rules.
+    /// A plain rule is a case-insensitive prefix/substring; a `regex:` rule (what the advanced
+    /// scope builder adds) is a case-insensitive regular expression over the URL.
     pub fn in_scope(&self, url_or_host: &str) -> bool {
         let candidate = url_or_host.to_lowercase();
-        let includes: Vec<_> = self
-            .scope
-            .split([',', '\n'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_lowercase)
-            .collect();
-        if !includes.is_empty() && !includes.iter().any(|rule| {
-            !self.disabled_include_rules.contains(rule) && candidate.contains(rule)
-        }) {
+        // Rules are separated the way the scope tables separate them: by comma or newline. A regex
+        // rule therefore cannot hold a comma, which the advanced builder refuses up front.
+        let rules = |text: &str| -> Vec<String> {
+            text.split([',', '\n'])
+                .map(str::trim)
+                .filter(|rule| !rule.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let hit = |rule: &str| scope_rule_matches(rule, url_or_host, &candidate);
+        let includes = rules(&self.scope);
+        if !includes.is_empty()
+            && !includes.iter().any(|rule| !self.disabled_include_rules.contains(&rule.to_lowercase()) && hit(rule))
+        {
             return false;
         }
-        let excludes: Vec<_> = self
-            .scope_exclude
-            .split([',', '\n'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_lowercase)
-            .collect();
-        !excludes.iter().any(|rule| {
-            !self.disabled_exclude_rules.contains(rule) && candidate.contains(rule)
-        })
+        !rules(&self.scope_exclude)
+            .iter()
+            .any(|rule| !self.disabled_exclude_rules.contains(&rule.to_lowercase()) && hit(rule))
+    }
+
+    /// The scope rule the advanced builder's protocol / host / port / file fields describe.
+    pub fn advanced_scope_rule(&self) -> String {
+        let bare = |pattern: &str| pattern.trim().trim_start_matches('^').trim_end_matches('$').to_owned();
+        let protocol = match self.adv_protocol.as_str() {
+            "HTTP" => "http",
+            "HTTPS" => "https",
+            _ => "https?",
+        };
+        let host = bare(&self.adv_host_regex);
+        let port = bare(&self.adv_port_regex);
+        let file = bare(&self.adv_file_regex);
+        // A URL leaves its default port out, so the port part is optional in the pattern.
+        let port = if port.is_empty() { "(:\\d+)?".to_owned() } else { format!("(:({port}))?") };
+        let host = if host.is_empty() { "[^/:]+".to_owned() } else { host };
+        format!("{SCOPE_REGEX}^{protocol}://{host}{port}{file}")
     }
 }
 
@@ -342,37 +390,28 @@ fn draw_scope_view(app: &mut App, ui: &mut Ui) {
                                         )
                                         .desired_width(110.0),
                                     );
-                                    let build_rule = |tp: &TargetPanel| -> String {
-                                        let proto = match tp.adv_protocol.as_str() {
-                                            "HTTP" => "http://",
-                                            "HTTPS" => "https://",
-                                            _ => "https://",
-                                        };
-                                        let host = tp
-                                            .adv_host_regex
-                                            .trim_start_matches('^')
-                                            .trim_end_matches('$')
-                                            .replace("\\.", ".");
-                                        let file = tp
-                                            .adv_file_regex
-                                            .trim_start_matches('^')
-                                            .trim_end_matches('$');
-                                        format!("{proto}{host}{file}")
-                                    };
+                                    let build_rule =
+                                        |tp: &TargetPanel| -> String { tp.advanced_scope_rule() };
                                     ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
-                                    if ui.button("Add to Include").clicked() {
-                                        let rule = build_rule(&app.panels.target_panel);
-                                        if !app.panels.target_panel.scope.trim().is_empty() {
-                                            app.panels.target_panel.scope.push_str(", ");
+                                    for (label, exclude) in [("Add to Include", false), ("Add to Exclude", true)] {
+                                        if !ui.button(label).clicked() {
+                                            continue;
                                         }
-                                        app.panels.target_panel.scope.push_str(&rule);
-                                    }
-                                    if ui.button("Add to Exclude").clicked() {
                                         let rule = build_rule(&app.panels.target_panel);
-                                        if !app.panels.target_panel.scope_exclude.trim().is_empty() {
-                                            app.panels.target_panel.scope_exclude.push_str(", ");
+                                        let pattern = rule.trim_start_matches(SCOPE_REGEX);
+                                        if rule.contains(',') {
+                                            app.status = "Scope rule not added: a comma separates rules, so write {1,3} as a repeat without it".into();
+                                        } else if let Err(why) = regex::Regex::new(pattern) {
+                                            app.status = format!("Scope rule not added: {why}");
+                                        } else {
+                                            let panel = &mut app.panels.target_panel;
+                                            let list = if exclude { &mut panel.scope_exclude } else { &mut panel.scope };
+                                            if !list.trim().is_empty() {
+                                                list.push_str(", ");
+                                            }
+                                            list.push_str(&rule);
+                                            app.status = format!("Added scope rule {rule}");
                                         }
-                                        app.panels.target_panel.scope_exclude.push_str(&rule);
                                     }
                                 });
                             });
@@ -2012,6 +2051,72 @@ fn paint_site_map_empty_icon(ui: &mut Ui, dark: bool) {
     }
 }
 
+/// One keyboard stop in the Site map tree, recorded in the order the rows are drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeNavRow {
+    pub host: String,
+    /// `None` for the host row itself.
+    pub path: Option<String>,
+    pub depth: usize,
+    /// Key in `TargetPanel::collapsed_nodes` when the row can be expanded or collapsed.
+    pub collapse_key: Option<String>,
+    pub expanded: bool,
+}
+
+/// What a navigation key does to the Site map tree.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TreeNavAction {
+    Select(usize),
+    Collapse(String),
+    Expand(String),
+}
+
+/// Maps a navigation key to a tree action, following the usual tree conventions: Up/Down move
+/// between visible rows, Left collapses an open branch or jumps to the parent, Right expands a
+/// closed branch or steps into its first child, Home/End jump to the first/last row.
+pub fn tree_nav(
+    rows: &[TreeNavRow],
+    current: Option<usize>,
+    key: egui::Key,
+) -> Option<TreeNavAction> {
+    use egui::Key;
+    if rows.is_empty() {
+        return None;
+    }
+    let last = rows.len() - 1;
+    let Some(cur) = current.filter(|i| *i <= last) else {
+        // Nothing selected yet: a vertical key lands on an end of the tree.
+        return match key {
+            Key::ArrowDown | Key::Home => Some(TreeNavAction::Select(0)),
+            Key::ArrowUp | Key::End => Some(TreeNavAction::Select(last)),
+            _ => None,
+        };
+    };
+    let row = &rows[cur];
+    match key {
+        Key::ArrowDown => (cur < last).then(|| TreeNavAction::Select(cur + 1)),
+        Key::ArrowUp => (cur > 0).then(|| TreeNavAction::Select(cur - 1)),
+        Key::Home => (cur != 0).then_some(TreeNavAction::Select(0)),
+        Key::End => (cur != last).then_some(TreeNavAction::Select(last)),
+        Key::ArrowLeft => match &row.collapse_key {
+            Some(key) if row.expanded => Some(TreeNavAction::Collapse(key.clone())),
+            _ => rows[..cur]
+                .iter()
+                .rposition(|r| r.depth < row.depth)
+                .map(TreeNavAction::Select),
+        },
+        Key::ArrowRight => match &row.collapse_key {
+            Some(key) if !row.expanded => Some(TreeNavAction::Expand(key.clone())),
+            Some(_) => rows
+                .get(cur + 1)
+                .filter(|next| next.depth > row.depth)
+                .map(|_| TreeNavAction::Select(cur + 1)),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
 /// Draws a single row in the left Site map tree with vector connector lines, a muted blue selection highlight,
 /// chevron (`⌄`/`›`), node icon, and label (`Pro-QSG-5-site-map.png` & `site-map-populated.png`).
 #[allow(clippy::too_many_arguments)]
@@ -2513,6 +2618,9 @@ fn draw_site_map(app: &mut App, ui: &mut Ui) {
                     .inner_margin(egui::Margin::symmetric(6, 6))
                     .show(ui, |ui| {
                         ui.set_min_height((avail_h - 12.0).max(200.0));
+                        let tree_pane_rect = ui.max_rect();
+                        let mut nav_rows: Vec<TreeNavRow> = Vec::new();
+                        let mut nav_rects: Vec<egui::Rect> = Vec::new();
                         egui::ScrollArea::vertical()
                             .id_salt("target-sitemap-left-tree")
                             .max_height((avail_h - 12.0).max(200.0))
@@ -2564,6 +2672,14 @@ fn draw_site_map(app: &mut App, ui: &mut Ui) {
                                         selected_host,
                                         false,
                                     );
+                                    nav_rows.push(TreeNavRow {
+                                        host: host.clone(),
+                                        path: None,
+                                        depth: 0,
+                                        collapse_key: Some(host_collapse_key.clone()),
+                                        expanded: host_expanded,
+                                    });
+                                    nav_rects.push(host_resp.rect);
                                     if host_resp.clicked() {
                                         let clicked_chevron = host_resp
                                             .interact_pointer_pos()
@@ -2651,8 +2767,15 @@ fn draw_site_map(app: &mut App, ui: &mut Ui) {
                                                 ui.close();
                                             }
                                             if ui.button("Delete issues for this host").clicked() {
-                                                app.status =
-                                                    format!("Cleared issues filter for {host}");
+                                                let removed = app
+                                                    .workspace
+                                                    .issues
+                                                    .remove_where(|issue| url_is_on_host(&issue.url, host));
+                                                app.panels.target_panel.selected_issue = None;
+                                                app.status = format!(
+                                                    "Deleted {removed} issue{} for {host}",
+                                                    if removed == 1 { "" } else { "s" }
+                                                );
                                                 ui.close();
                                             }
                                         });
@@ -2724,6 +2847,14 @@ fn draw_site_map(app: &mut App, ui: &mut Ui) {
                                             selected,
                                             false,
                                         );
+                                        nav_rows.push(TreeNavRow {
+                                            host: host.clone(),
+                                            path: Some(path.clone()),
+                                            depth: 1,
+                                            collapse_key: None,
+                                            expanded: false,
+                                        });
+                                        nav_rects.push(leaf_resp.rect);
                                         if leaf_resp.clicked() || leaf_resp.secondary_clicked() {
                                             app.panels.target_panel.host = Some(host.clone());
                                             app.panels.target_panel.path = Some(path.clone());
@@ -2775,6 +2906,14 @@ fn draw_site_map(app: &mut App, ui: &mut Ui) {
                                             folder_sel,
                                             false,
                                         );
+                                        nav_rows.push(TreeNavRow {
+                                            host: host.clone(),
+                                            path: Some(folder_prefix.clone()),
+                                            depth: 1,
+                                            collapse_key: Some(folder_collapse_key.clone()),
+                                            expanded: folder_expanded,
+                                        });
+                                        nav_rects.push(folder_resp.rect);
                                         if folder_resp.clicked() {
                                             if folder_expanded {
                                                 app.panels
@@ -2852,9 +2991,22 @@ fn draw_site_map(app: &mut App, ui: &mut Ui) {
                                                 icon,
                                                 Some(Color32::from_rgb(0x18, 0x58, 0xA8)),
                                                 rel_name.split('?').next().unwrap_or(rel_name),
-                                                selected && !has_query,
+                                                selected && !(has_query && query_expanded),
                                                 false,
                                             );
+                                            // An open query parent shares its selection with the
+                                            // `?query` row below, which is the keyboard stop then.
+                                            if !(has_query && query_expanded) {
+                                                nav_rows.push(TreeNavRow {
+                                                    host: host.clone(),
+                                                    path: Some(full_path.clone()),
+                                                    depth: 2,
+                                                    collapse_key: has_query
+                                                        .then(|| query_collapse_key.clone()),
+                                                    expanded: false,
+                                                });
+                                                nav_rects.push(child_resp.rect);
+                                            }
                                             if child_resp.clicked() {
                                                 if has_query {
                                                     let clicked_chevron = child_resp
@@ -2922,6 +3074,16 @@ fn draw_site_map(app: &mut App, ui: &mut Ui) {
                                                         selected,
                                                         false,
                                                     );
+                                                    nav_rows.push(TreeNavRow {
+                                                        host: host.clone(),
+                                                        path: Some(full_path.clone()),
+                                                        depth: 3,
+                                                        collapse_key: Some(
+                                                            query_collapse_key.clone(),
+                                                        ),
+                                                        expanded: true,
+                                                    });
+                                                    nav_rects.push(q_resp.rect);
                                                     if q_resp.clicked()
                                                         || q_resp.secondary_clicked()
                                                     {
@@ -2961,9 +3123,19 @@ fn draw_site_map(app: &mut App, ui: &mut Ui) {
                                                 None,
                                                 path.trim_start_matches('/'),
                                                 app.panels.target_panel.path.as_deref()
-                                                    == Some(path.as_str()),
+                                                    == Some(path.as_str())
+                                                    && app.panels.target_panel.host.as_deref()
+                                                        == Some(host.as_str()),
                                                 true,
                                             );
+                                            nav_rows.push(TreeNavRow {
+                                                host: host.clone(),
+                                                path: Some(path.clone()),
+                                                depth: 1,
+                                                collapse_key: None,
+                                                expanded: false,
+                                            });
+                                            nav_rects.push(u_resp.rect);
                                             if u_resp.clicked() {
                                                 app.panels.target_panel.host = Some(host.clone());
                                                 app.panels.target_panel.path = Some(path.clone());
@@ -2971,6 +3143,59 @@ fn draw_site_map(app: &mut App, ui: &mut Ui) {
                                         }
                                     }
                                     ui.add_space(4.0);
+                                }
+
+                                // Keyboard navigation: the tree owns the arrow keys after a
+                                // press inside it, until a press lands elsewhere.
+                                if let Some(pos) = ui.input(|i| {
+                                    i.pointer
+                                        .any_pressed()
+                                        .then(|| i.pointer.interact_pos())
+                                        .flatten()
+                                }) {
+                                    app.panels.target_panel.tree_focused =
+                                        tree_pane_rect.contains(pos);
+                                }
+                                let typing = ui.memory(|m| m.focused().is_some());
+                                if app.panels.target_panel.tree_focused
+                                    && !typing
+                                    && !egui::Popup::is_any_open(ui.ctx())
+                                {
+                                    let panel = &mut app.panels.target_panel;
+                                    let current = nav_rows.iter().position(|r| {
+                                        Some(r.host.as_str()) == panel.host.as_deref()
+                                            && r.path == panel.path
+                                    });
+                                    for key in [
+                                        egui::Key::ArrowUp,
+                                        egui::Key::ArrowDown,
+                                        egui::Key::ArrowLeft,
+                                        egui::Key::ArrowRight,
+                                        egui::Key::Home,
+                                        egui::Key::End,
+                                    ] {
+                                        if !ui.input_mut(|i| {
+                                            i.consume_key(egui::Modifiers::NONE, key)
+                                        }) {
+                                            continue;
+                                        }
+                                        match tree_nav(&nav_rows, current, key) {
+                                            Some(TreeNavAction::Select(index)) => {
+                                                panel.host = Some(nav_rows[index].host.clone());
+                                                panel.path = nav_rows[index].path.clone();
+                                                ui.scroll_to_rect(nav_rects[index], None);
+                                            }
+                                            Some(TreeNavAction::Collapse(node)) => {
+                                                panel.collapsed_nodes.insert(node);
+                                            }
+                                            Some(TreeNavAction::Expand(node)) => {
+                                                panel.collapsed_nodes.remove(&node);
+                                            }
+                                            None => {}
+                                        }
+                                        ui.ctx().request_repaint();
+                                        break;
+                                    }
                                 }
                             });
                     });
@@ -3363,6 +3588,104 @@ fn draw_site_map(app: &mut App, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nav_row(path: Option<&str>, depth: usize, key: Option<&str>, expanded: bool) -> TreeNavRow {
+        TreeNavRow {
+            host: "https://h.test".into(),
+            path: path.map(str::to_string),
+            depth,
+            collapse_key: key.map(str::to_string),
+            expanded,
+        }
+    }
+
+    fn nav_fixture() -> Vec<TreeNavRow> {
+        vec![
+            nav_row(None, 0, Some("host:h"), true),
+            nav_row(Some("/about"), 1, None, false),
+            nav_row(Some("/api"), 1, Some("folder:api"), true),
+            nav_row(Some("/api/login"), 2, None, false),
+            nav_row(Some("/catalog"), 1, Some("folder:catalog"), false),
+        ]
+    }
+
+    #[test]
+    fn vertical_arrows_walk_visible_rows_and_stop_at_the_ends() {
+        use egui::Key;
+        let rows = nav_fixture();
+        assert_eq!(tree_nav(&rows, Some(1), Key::ArrowDown), Some(TreeNavAction::Select(2)));
+        assert_eq!(tree_nav(&rows, Some(1), Key::ArrowUp), Some(TreeNavAction::Select(0)));
+        assert_eq!(tree_nav(&rows, Some(0), Key::ArrowUp), None);
+        assert_eq!(tree_nav(&rows, Some(4), Key::ArrowDown), None);
+        assert_eq!(tree_nav(&rows, Some(2), Key::Home), Some(TreeNavAction::Select(0)));
+        assert_eq!(tree_nav(&rows, Some(2), Key::End), Some(TreeNavAction::Select(4)));
+        assert_eq!(tree_nav(&rows, None, Key::ArrowDown), Some(TreeNavAction::Select(0)));
+        assert_eq!(tree_nav(&[], None, Key::ArrowDown), None);
+    }
+
+    #[test]
+    fn left_collapses_an_open_branch_then_climbs_to_the_parent() {
+        use egui::Key;
+        let rows = nav_fixture();
+        assert_eq!(
+            tree_nav(&rows, Some(2), Key::ArrowLeft),
+            Some(TreeNavAction::Collapse("folder:api".into()))
+        );
+        assert_eq!(tree_nav(&rows, Some(3), Key::ArrowLeft), Some(TreeNavAction::Select(2)));
+        assert_eq!(tree_nav(&rows, Some(4), Key::ArrowLeft), Some(TreeNavAction::Select(0)));
+    }
+
+    #[test]
+    fn right_expands_a_closed_branch_then_enters_its_first_child() {
+        use egui::Key;
+        let rows = nav_fixture();
+        assert_eq!(
+            tree_nav(&rows, Some(4), Key::ArrowRight),
+            Some(TreeNavAction::Expand("folder:catalog".into()))
+        );
+        assert_eq!(tree_nav(&rows, Some(2), Key::ArrowRight), Some(TreeNavAction::Select(3)));
+        assert_eq!(tree_nav(&rows, Some(3), Key::ArrowRight), None);
+    }
+
+    #[test]
+    fn the_advanced_scope_builder_adds_a_rule_that_really_matches() {
+        let mut panel = TargetPanel::default();
+        // The shipped field defaults describe "any subdomain of example.com on 80 or 443".
+        panel.scope = panel.advanced_scope_rule();
+        assert!(panel.in_scope("https://shop.example.com/cart?id=1"));
+        assert!(panel.in_scope("http://API.Example.com:443/v1"));
+        assert!(!panel.in_scope("https://shop.example.com:8443/cart"), "port outside the rule");
+        assert!(!panel.in_scope("https://example.org/"), "another host");
+        assert!(!panel.in_scope("https://shop.example.com.evil.test/"), "host must end where the rule ends");
+
+        panel.adv_protocol = "HTTPS".into();
+        panel.adv_host_regex = "^target\\.test$".into();
+        panel.adv_port_regex.clear();
+        panel.adv_file_regex = "^/admin(/.*)?$".into();
+        panel.scope = panel.advanced_scope_rule();
+        assert!(panel.in_scope("https://target.test:9443/admin/users"));
+        assert!(!panel.in_scope("http://target.test/admin"), "protocol is part of the rule");
+        assert!(!panel.in_scope("https://target.test/public"));
+    }
+
+    #[test]
+    fn plain_scope_rules_still_match_by_substring_and_exclude_wins() {
+        let mut panel = TargetPanel::default();
+        panel.scope = "https://a.test, b.test".into();
+        panel.scope_exclude = "/logout".into();
+        assert!(panel.in_scope("https://A.test/home"));
+        assert!(panel.in_scope("http://b.test/"));
+        assert!(!panel.in_scope("https://c.test/"));
+        assert!(!panel.in_scope("https://a.test/logout"));
+    }
+
+    #[test]
+    fn url_is_on_host_needs_a_boundary_after_the_host() {
+        assert!(url_is_on_host("https://a.test/x", "https://a.test"));
+        assert!(url_is_on_host("https://a.test", "https://a.test"));
+        assert!(!url_is_on_host("https://a.test.evil/x", "https://a.test"));
+        assert!(!url_is_on_host("https://a.testing/", "https://a.test"));
+    }
 
     #[test]
     fn an_empty_filter_matches_everything() {

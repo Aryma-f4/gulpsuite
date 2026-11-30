@@ -319,6 +319,18 @@ pub struct AttackOptions {
     pub delay_ms: u64,
     pub update_host: bool,
     pub rules: MatchRules,
+    /// How many extra times a request that errors or times out is resent before giving up.
+    pub retries: usize,
+    pub retry_pause_ms: u64,
+    /// Replace the request's `Connection` header with `Connection: close`.
+    pub connection_close: bool,
+    /// Keep response bodies in the results. Off saves memory on a long attack.
+    pub store_responses: bool,
+    /// The unmodified base request to send once before the attack, already host-adjusted.
+    pub baseline: Option<String>,
+    /// Status codes that mean the server is rate-limiting; seeing one adds a short pause.
+    pub throttle_codes: Vec<u16>,
+    pub throttle_pause_ms: u64,
 }
 
 impl Default for AttackOptions {
@@ -329,6 +341,13 @@ impl Default for AttackOptions {
             delay_ms: 0,
             update_host: true,
             rules: MatchRules::default(),
+            retries: 0,
+            retry_pause_ms: 0,
+            connection_close: false,
+            store_responses: true,
+            baseline: None,
+            throttle_codes: Vec::new(),
+            throttle_pause_ms: 0,
         }
     }
 }
@@ -542,6 +561,77 @@ pub fn update_host_header(raw: &str, authority: &str) -> String {
     updated
 }
 
+/// The request `raw` with any `Connection` header replaced by `Connection: close`.
+pub fn set_connection_close(raw: &str) -> String {
+    let (head, body) = crate::analysis::split_message(raw);
+    let mut out = String::with_capacity(raw.len() + 20);
+    for (index, line) in head.lines().enumerate() {
+        if index > 0 && line.split_once(':').is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("connection")) {
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    out.push_str(body);
+    out
+}
+
+/// The unmodified base request a template describes: its payload markers removed.
+pub fn baseline_request(template: &str) -> String {
+    template.replace('§', "")
+}
+
+/// Keeps the capturable part of `response` within the shared budget and reports whether it was cut.
+fn clamp_capture(response: &mut String, budget: &AtomicUsize) {
+    let length = response.len();
+    let wanted = length.min(crate::proxy::BODY_CAPTURE_LIMIT);
+    let left = budget.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |budget| Some(budget.saturating_sub(wanted))).unwrap_or(0);
+    let mut keep = wanted.min(left);
+    while keep < length && !response.is_char_boundary(keep) { keep -= 1; }
+    response.truncate(keep);
+}
+
+/// Sends one request, resending it up to `retries` times while it errors or times out. Returns
+/// `None` only when the attack was cancelled while waiting.
+async fn attempt_request(
+    proxy: &Proxy,
+    target: &HttpTarget,
+    raw: &str,
+    options: &AttackOptions,
+    cancellation: &mut watch::Receiver<AttackState>,
+) -> Option<(u16, String, Option<String>, u128, bool)> {
+    let start = std::time::Instant::now();
+    let mut attempt = 0;
+    loop {
+        let outcome = tokio::select! {
+            biased;
+            _ = cancelled(cancellation) => return None,
+            result = proxy.one_shot_secure(&target.host, target.port, raw, target.secure, options.timeout_ms) => result,
+        };
+        let (status, response, error) = match outcome {
+            Ok((status, response)) => (status, response, None),
+            Err(error) => (0, String::new(), Some(error)),
+        };
+        let timed_out = error.as_deref().is_some_and(|e| {
+            let e = e.to_lowercase();
+            e.contains("timed out") || e.contains("timeout")
+        });
+        if error.is_some() && attempt < options.retries {
+            attempt += 1;
+            if options.retry_pause_ms > 0 {
+                tokio::select! {
+                    biased;
+                    _ = cancelled(cancellation) => return None,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(options.retry_pause_ms)) => {}
+                }
+            }
+            continue;
+        }
+        return Some((status, response, error, start.elapsed().as_millis(), timed_out));
+    }
+}
+
 pub async fn run_attack(
     proxy: Proxy,
     target: HttpTarget,
@@ -556,6 +646,30 @@ pub async fn run_attack(
     let matches = Arc::new(AtomicUsize::new(0));
     let baseline = Arc::new(AtomicUsize::new(usize::MAX));
     let capture_budget = Arc::new(AtomicUsize::new(64 * 1024 * 1024));
+
+    // The unmodified base request goes first, so its length and status are the row every payload
+    // result is read against. It is counted past the payload requests, never overwriting one.
+    if let Some(base) = &options.baseline {
+        let raw = if options.connection_close { set_connection_close(base) } else { base.clone() };
+        let mut cancellation = control.state.subscribe();
+        if let Some((status, mut response, error, elapsed, timed_out)) =
+            attempt_request(&proxy, &target, &raw, &options, &mut cancellation).await
+        {
+            let matched = error.is_none() && crate::proxy::apply_rules(&options.rules, &baseline, status, &response);
+            if matched { matches.fetch_add(1, Ordering::SeqCst); }
+            let length = response.len();
+            clamp_capture(&mut response, &capture_budget);
+            let response_truncated = response.len() < length;
+            if !options.store_responses { response.clear(); }
+            let result = AttackResult {
+                index: requests.len(), payloads: vec!["(base request)".into()], request: raw,
+                length, response_truncated, target: Some(target.clone()), response, status, matched,
+                error, timed_out, comment: "Baseline".into(), elapsed_ms: elapsed,
+            };
+            let _ = updates.send(AttackUpdate::Result(result));
+        }
+    }
+
     let mut workers = Vec::new();
     for _ in 0..options.concurrency.clamp(1, 64).min(requests.len()) {
         let (requests, cursor, completed, matches, baseline) = (
@@ -578,33 +692,28 @@ pub async fn run_attack(
             while ready(&mut state).await {
                 let index = cursor.fetch_add(1, Ordering::SeqCst);
                 let Some(row) = requests.get(index) else { break; };
-                let raw = if options.update_host { update_host_header(&row.request, &target.authority()) } else { row.request.clone() };
-                let start = std::time::Instant::now();
-                let outcome = tokio::select! {
-                    biased;
-                    _ = cancelled(&mut cancellation) => break,
-                    result = proxy.one_shot_secure(&target.host, target.port, &raw, target.secure, options.timeout_ms) => result,
-                };
-                let (status, mut response, error) = match outcome {
-                    Ok((status, response)) => (status, response, None),
-                    Err(error) => (0, String::new(), Some(error)),
-                };
+                let mut raw = if options.update_host { update_host_header(&row.request, &target.authority()) } else { row.request.clone() };
+                if options.connection_close { raw = set_connection_close(&raw); }
+                let Some((status, mut response, error, elapsed_ms, timed_out)) =
+                    attempt_request(&proxy, &target, &raw, &options, &mut cancellation).await
+                else { break };
                 let matched = error.is_none() && crate::proxy::apply_rules(&options.rules, &baseline, status, &response);
                 if matched { matches.fetch_add(1, Ordering::SeqCst); }
                 completed.fetch_add(1, Ordering::SeqCst);
                 let length = response.len();
-                let wanted = length.min(crate::proxy::BODY_CAPTURE_LIMIT);
-                let budget = capture_budget.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |budget| Some(budget.saturating_sub(wanted))).unwrap_or(0);
-                let mut keep = wanted.min(budget);
-                while !response.is_char_boundary(keep) { keep -= 1; }
-                response.truncate(keep);
-                let timed_out = error.as_deref().is_some_and(|e| e.to_lowercase().contains("timed out") || e.to_lowercase().contains("timeout"));
-                let result = AttackResult { index, payloads: row.payloads.clone(), request: raw, length, response_truncated: keep < length, target: Some(target.clone()), response, status, matched, error, timed_out, comment: String::new(), elapsed_ms: start.elapsed().as_millis() };
+                clamp_capture(&mut response, &capture_budget);
+                let response_truncated = response.len() < length;
+                if !options.store_responses { response.clear(); }
+                let throttled = options.throttle_codes.contains(&status);
+                let result = AttackResult { index, payloads: row.payloads.clone(), request: raw, length, response_truncated, target: Some(target.clone()), response, status, matched, error, timed_out, comment: String::new(), elapsed_ms };
                 if updates.send(AttackUpdate::Result(result)).is_err() { break; }
-                if options.delay_ms > 0 {
+                // A rate-limiting status earns a pause on top of any fixed delay, to ease off the server.
+                let pause = options.delay_ms + if throttled { options.throttle_pause_ms } else { 0 };
+                if pause > 0 {
                     tokio::select! {
+                        biased;
                         _ = cancelled(&mut cancellation) => break,
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(options.delay_ms)) => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(pause)) => {}
                     }
                 }
             }
@@ -619,4 +728,29 @@ pub async fn run_attack(
         matches: matches.load(Ordering::SeqCst),
         cancelled: control.state() == AttackState::Cancelled,
     }));
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn set_connection_close_replaces_any_existing_connection_header() {
+        let with = "GET / HTTP/1.1\r\nHost: h.test\r\nConnection: keep-alive\r\nAccept: */*\r\n\r\nbody";
+        assert_eq!(
+            set_connection_close(with),
+            "GET / HTTP/1.1\r\nHost: h.test\r\nAccept: */*\r\nConnection: close\r\n\r\nbody"
+        );
+        let without = "POST /x HTTP/1.1\r\nHost: h.test\r\n\r\nq=1";
+        assert_eq!(set_connection_close(without), "POST /x HTTP/1.1\r\nHost: h.test\r\nConnection: close\r\n\r\nq=1");
+        // The start line is never mistaken for a Connection header.
+        let odd = "GET /Connection:keep HTTP/1.1\r\nHost: h.test\r\n\r\n";
+        assert!(set_connection_close(odd).starts_with("GET /Connection:keep HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn baseline_request_strips_the_payload_markers() {
+        assert_eq!(baseline_request("u=§alice§&p=§secret§"), "u=alice&p=secret");
+        assert_eq!(baseline_request("no markers here"), "no markers here");
+    }
 }
