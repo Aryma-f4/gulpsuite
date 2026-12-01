@@ -280,6 +280,10 @@ pub struct AuditCtx<'a> {
     pub concurrency: usize,
     pub delay_ms: u64,
     pub tx: &'a std::sync::mpsc::Sender<crate::ui::panels::scanner::ScanUpdate>,
+    /// Shared log the persistent-XSS rule writes its injected markers into, hunted for later by
+    /// [`refetch_for_stored_markers`]. `None` disables marker collection (so the persistent pass
+    /// does nothing), which is how callers that never re-fetch opt out.
+    pub markers: Option<&'a crate::scanner::active::MarkerLog>,
 }
 
 /// Build an [`AuditItemUpdate`](crate::ui::panels::scanner::AuditItemUpdate), splitting host/path
@@ -716,6 +720,57 @@ pub async fn audit_address_insertion_points(
                     };
                 }
             }
+
+            // Persistent (stored) XSS: inject a unique marker at every insertion point and record
+            // it in the shared marker log. The finding itself is raised later, by the re-fetch pass
+            // in `refetch_for_stored_markers`, when a marker surfaces on a re-fetched page. Gated on
+            // the rule's minimum tier (Deep) and on a marker log being present.
+            crate::scanner::active::Detection::Marker { build } => {
+                if !profile.tier.includes(check.min_tier) || ctx.markers.is_none() {
+                    outcome = RuleOutcome::SkippedByThreshold;
+                } else {
+                    let collector = ctx.markers.unwrap();
+                    for point in &points {
+                        let token = crate::scanner::active::new_marker_token();
+                        let payload = (build)(&token);
+                        let Some((h, p, tls, request)) = point.request(&payload) else {
+                            continue;
+                        };
+                        ctx.pause_gate.wait().await;
+                        if ctx.delay_ms > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                ctx.delay_ms.min(2_000),
+                            ))
+                            .await;
+                        }
+                        rule_requests += 1;
+                        requests += 1;
+                        match ctx.proxy.one_shot_secure(&h, p, &request, tls, 8_000).await {
+                            Ok(_) => {
+                                if let Ok(mut log) = collector.lock() {
+                                    log.push(crate::scanner::active::StoredMarker {
+                                        token,
+                                        url: url.to_string(),
+                                        parameter: point.name.clone(),
+                                        payload,
+                                    });
+                                }
+                            }
+                            Err(_) => {
+                                rule_errors += 1;
+                                network_errors += 1;
+                            }
+                        }
+                    }
+                    // Whether a marker surfaces is decided in the re-fetch pass, so submitting the
+                    // markers is recorded as NoIssue here (Error only if every submit failed).
+                    outcome = if rule_requests > 0 && rule_requests == rule_errors {
+                        RuleOutcome::Error
+                    } else {
+                        RuleOutcome::NoIssue
+                    };
+                }
+            }
         }
 
         rule_results.push(RuleResult {
@@ -813,6 +868,69 @@ pub async fn audit_one_address(
     audit_address_insertion_points(ctx, url, &baseline, profile, checks, 1, 0).await
 }
 
+/// The persistent (stored) XSS re-fetch pass: after the audit has injected markers (via the
+/// [`Marker`](crate::scanner::active::Detection::Marker) rule, which filled `markers`), fetch every
+/// crawled page once more and search its body for any recorded marker. A marker that surfaces means
+/// its payload was stored and is now served on this page, so a persistent-XSS finding is raised on
+/// the page where it surfaced, noting the insertion point it was submitted through.
+///
+/// Each re-fetch waits on the pause gate and honours `ctx.delay_ms`, so a paused scan sends nothing.
+/// At most one finding per (surfaced page, submitting address, parameter) is returned.
+pub async fn refetch_for_stored_markers(
+    ctx: &AuditCtx<'_>,
+    pages: &[(String, u16)],
+    markers: &crate::scanner::active::MarkerLog,
+) -> Vec<Finding> {
+    let recorded = match markers.lock() {
+        Ok(log) => log.clone(),
+        Err(_) => return Vec::new(),
+    };
+    if recorded.is_empty() {
+        return Vec::new();
+    }
+
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
+    for (page_url, _status) in pages {
+        let Some((h, p, tls, raw)) =
+            crate::scanner::active::InjectionPoint::baseline_request(page_url)
+        else {
+            continue;
+        };
+        ctx.pause_gate.wait().await;
+        if ctx.delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(ctx.delay_ms.min(2_000))).await;
+        }
+        let Ok((_, text)) = ctx.proxy.one_shot_secure(&h, p, &raw, tls, 8_000).await else {
+            continue;
+        };
+        let body = crate::scanner::http::parse_response(&text).body;
+        for marker in crate::scanner::active::markers_found_in(&body, &recorded) {
+            let key = (
+                page_url.clone(),
+                marker.url.clone(),
+                marker.parameter.clone(),
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            findings.push(Finding::new(
+                "Cross-site scripting (persistent)",
+                Severity::High,
+                page_url,
+                Some(marker.parameter.clone()),
+                &marker.payload,
+                &format!(
+                    "A marker submitted through `{}` at {} surfaced unescaped on this page, so the payload is stored and served to visitors.",
+                    marker.parameter, marker.url
+                ),
+            ));
+        }
+    }
+    findings
+}
+
 /// Audit a list of addresses with the profile and stream [`ScanUpdate`] events on `tx`.
 ///
 /// The testable seam: the UI scan loop and the end-to-end tests share the same aggregator
@@ -828,12 +946,15 @@ pub async fn run_audit_for_test(
 ) {
     let gate = crate::scanner::pause::PauseGate::new();
     let checks = crate::scanner::active::all_checks();
+    let markers: crate::scanner::active::MarkerLog =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let ctx = AuditCtx {
         proxy,
         pause_gate: &gate,
         concurrency: 8,
         delay_ms: 0,
         tx: &tx,
+        markers: Some(&markers),
     };
     let mut total_requests: u64 = 0;
     let mut total_errors: u64 = 0;
@@ -848,6 +969,29 @@ pub async fn run_audit_for_test(
             network_errors: total_errors,
             findings: total_findings,
         });
+    }
+
+    // Persistent (stored) XSS re-fetch pass, Deep only: re-fetch every audited address and report a
+    // finding wherever an injected marker now surfaces. Streamed on `ScanUpdate::Live` so callers
+    // and the e2e test can observe the stored-XSS findings.
+    if profile.tier.includes(crate::scanner::profile::Tier::Deep) {
+        let pages: Vec<(String, u16)> = urls.iter().map(|u| (u.clone(), 200)).collect();
+        let persistent = refetch_for_stored_markers(&ctx, &pages, &markers).await;
+        if !persistent.is_empty() {
+            total_findings += persistent.len();
+            let _ = tx.send(crate::ui::panels::scanner::ScanUpdate::Live {
+                status: format!("Stored XSS re-fetch: {} finding(s)", persistent.len()),
+                completed: pages.len(),
+                total: pages.len().max(1),
+                page: None,
+                findings: persistent,
+            });
+            let _ = tx.send(crate::ui::panels::scanner::ScanUpdate::Counters {
+                requests: total_requests,
+                network_errors: total_errors,
+                findings: total_findings,
+            });
+        }
     }
 }
 

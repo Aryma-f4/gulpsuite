@@ -15,6 +15,25 @@ pub enum Tier {
     Custom,
 }
 
+impl Tier {
+    /// Depth rank for `min_tier` comparison: a deeper tier runs every shallower tier's rules.
+    /// `Custom` is ranked with `Balanced`, the tier it starts from, so a Custom scan does not pull
+    /// in the Deep-only rules on its own.
+    pub fn rank(self) -> u8 {
+        match self {
+            Tier::Lightweight => 0,
+            Tier::Fast => 1,
+            Tier::Balanced | Tier::Custom => 2,
+            Tier::Deep => 3,
+        }
+    }
+
+    /// True when a scan at this tier runs a rule whose minimum tier is `min_tier`.
+    pub fn includes(self, min_tier: Tier) -> bool {
+        self.rank() >= min_tier.rank()
+    }
+}
+
 /// Payload strength used by active checks.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Strength {

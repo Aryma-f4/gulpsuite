@@ -324,6 +324,10 @@ pub enum Detection {
     TimeDelay { build: fn(u32) -> Vec<String> },
     /// Compare a true/false payload pair (not yet implemented).
     BooleanPair { pairs: &'static [(&'static str, &'static str)] },
+    /// Persistent (stored) injection: inject a unique marker at every insertion point during the
+    /// audit, recording each in the shared marker log, then hunt for the markers in a re-fetch of
+    /// every crawled page after the audit. `build` embeds a marker token into the sent payload.
+    Marker { build: fn(&str) -> String },
 }
 
 /// A single named check.
@@ -389,6 +393,43 @@ fn database_error(body: &str) -> bool {
     ];
     let lower = body.to_ascii_lowercase();
     SIGNATURES.iter().any(|s| lower.contains(s))
+}
+
+/// Names the database engine behind a SQL error body, splitting the [`database_error`] signature
+/// list per engine. Returns `"MySQL"`, `"PostgreSQL"`, `"MSSQL"`, `"Oracle"` or `"SQLite"` when a
+/// fingerprint that is specific to one engine is present, or `None` for a generic syntax error that
+/// names no engine (so the finding stays the plain "SQL injection"). The engines are checked in a
+/// fixed order and the first match wins.
+pub fn sql_error_database(body: &str) -> Option<&'static str> {
+    let lower = body.to_ascii_lowercase();
+    // Each engine's fingerprints are drawn from the combined `database_error` signature list, split
+    // out so only engine-specific tokens classify (a bare "sql syntax" stays unnamed).
+    const BY_ENGINE: [(&str, &[&str]); 5] = [
+        ("MySQL", &["mysql", "mysqli_", "mysql_fetch", "mariadb"]),
+        (
+            "PostgreSQL",
+            &["postgresql", "psqlexception", "pg_query", "syntax error at or near"],
+        ),
+        (
+            "MSSQL",
+            &[
+                "microsoft ole db provider for sql server",
+                "odbc sql",
+                "unclosed quotation mark",
+                "incorrect syntax near",
+                "sql server",
+            ],
+        ),
+        (
+            "Oracle",
+            &["ora-00933", "ora-01756", "ora-", "quoted string not properly terminated"],
+        ),
+        ("SQLite", &["sqlite3::", "sqlite_error", "unrecognized token:"]),
+    ];
+    BY_ENGINE
+        .iter()
+        .find(|(_, sigs)| sigs.iter().any(|s| lower.contains(s)))
+        .map(|(name, _)| *name)
 }
 
 /// The body shows a server-side template expression being evaluated.
@@ -583,6 +624,48 @@ where
     body_similarity(baseline_body, &repeat_true, payload) >= 0.95
 }
 
+/// One persistent-XSS marker that was injected during the audit, to be hunted for later.
+#[derive(Clone, Debug)]
+pub struct StoredMarker {
+    /// The unique token embedded in the payload and searched for in the re-fetch.
+    pub token: String,
+    /// The address the payload was submitted to.
+    pub url: String,
+    /// The insertion point (parameter / header / cookie name) it went into.
+    pub parameter: String,
+    /// The full payload sent, kept as finding evidence.
+    pub payload: String,
+}
+
+/// A shared log of injected markers, written by the aggregator and read by the re-fetch pass.
+pub type MarkerLog = std::sync::Arc<std::sync::Mutex<Vec<StoredMarker>>>;
+
+/// A fresh, process-unique marker token. No RNG dependency: a monotonic counter plus the current
+/// nanosecond clock makes a token that will not appear naturally in a page or collide across
+/// injections. The `gsx` prefix keeps it searchable and recognisable in evidence.
+pub fn new_marker_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("gsx{nanos:x}{n:x}")
+}
+
+/// Wraps a marker token in a stored-XSS probe payload: an element that would execute if the token
+/// surfaces unescaped. The token is what the re-fetch searches for. Non-destructive.
+pub fn persistent_marker_payload(token: &str) -> String {
+    format!("\"><svg/onload=alert('{token}')>")
+}
+
+/// The recorded markers whose token appears verbatim in `body`: the surfaced stored-XSS markers for
+/// a page. The single search routine the re-fetch pass and its unit test share.
+pub fn markers_found_in<'a>(body: &str, markers: &'a [StoredMarker]) -> Vec<&'a StoredMarker> {
+    markers.iter().filter(|m| body.contains(&m.token)).collect()
+}
+
 /// Builds the SQL time-based payloads for a `n`-second delay, one per database family. A delay of
 /// `n = 0` yields the instant form of each (so the confirmation's fast step is honest). No
 /// destructive statements are used.
@@ -612,6 +695,19 @@ fn cmdi_time_payloads(n: u32) -> Vec<String> {
         format!("$(sleep {n})"),
         format!("& ping -n {} 127.0.0.1 &", n + 1), // Windows
         format!("| ping -n {} 127.0.0.1", n + 1),
+    ]
+}
+
+/// Builds the MongoDB `$where` time-based payloads for a `n`-second delay. `$where` runs
+/// server-side JavaScript, so a `sleep(ms)` busy-wait delays the query by the requested time. The
+/// milliseconds form (`n * 1000`) and the two breakout shapes cover value and JSON contexts. No
+/// destructive operation is used.
+fn nosqli_time_payloads(n: u32) -> Vec<String> {
+    let ms = n * 1_000;
+    vec![
+        format!("{{\"$where\":\"sleep({ms})\"}}"),
+        format!("';sleep({ms});'"),
+        format!("0;return sleep({ms})"),
     ]
 }
 
@@ -779,16 +875,29 @@ pub fn cross_site_scripting() -> Check {
         name: "Cross-site scripting (reflected)",
         severity: Severity::Medium,
         min_tier: Tier::Lightweight,
+        // Context-aware payloads, grouped by strength: the plain element contexts first, then an
+        // attribute breakout, then a `<script>`/JS-string breakout, then a URL (href/src) context.
         payloads: Payloads {
             low: &[
-            "<script>alert(1)</script>",
-            "\"><script>alert(1)</script>",
-            "'><img src=x onerror=alert(1)>",
-            "<svg/onload=alert(1)>",
-        ],
-            medium: &[],
-            high: &[],
-            insane: &[],
+                "<script>alert(1)</script>",
+                "\"><script>alert(1)</script>",
+                "'><img src=x onerror=alert(1)>",
+                "<svg/onload=alert(1)>",
+            ],
+            // Attribute context: break out of a double- or single-quoted attribute value.
+            medium: &[
+                "\" autofocus onfocus=alert(1) x=\"",
+                "' autofocus onfocus=alert(1) x='",
+                "\"><svg/onload=alert(1)>",
+            ],
+            // Inside a <script> block / JS string literal: close the string or the element.
+            high: &[
+                "';alert(1);//",
+                "\";alert(1);//",
+                "</script><script>alert(1)</script>",
+            ],
+            // URL context: a javascript: scheme in an href/src sink.
+            insane: &["javascript:alert(1)", "javascript:alert(document.domain)"],
         },
         detection: Detection::Signal(|response, payload| match reflection(&response.body, payload) {
             Reflection::Verbatim => Signal::Reflected,
@@ -1011,6 +1120,71 @@ pub fn nosql_injection() -> Check {
     }
 }
 
+/// NoSQL injection – MongoDB, confirmed by a boolean `$ne`/`$eq` operator pair: the always-matching
+/// `$ne` condition leaves the page unchanged while the non-matching `$eq` condition changes it.
+pub fn nosql_injection_boolean() -> Check {
+    Check {
+        id: "nosqli.mongodb.boolean",
+        name: "NoSQL injection (boolean)",
+        severity: Severity::High,
+        min_tier: Tier::Fast,
+        payloads: Payloads {
+            low: &["[$ne]=gulpsuite_nomatch", "[$eq]=gulpsuite_nomatch"],
+            medium: &["{\"$ne\":null}", "{\"$eq\":null}"],
+            high: &["[$ne]=1", "[$eq]=1"],
+            insane: &[],
+        },
+        detection: Detection::BooleanPair {
+            pairs: &[
+                ("[$ne]=gulpsuite_nomatch", "[$eq]=gulpsuite_nomatch"),
+                ("{\"$ne\":null}", "{\"$eq\":null}"),
+                ("[$ne]=1", "[$eq]=1"),
+            ],
+        },
+        explain: "A MongoDB `$ne` operator matched every row while `$eq` matched none, proving the value reaches the query as an operator.",
+    }
+}
+
+/// NoSQL injection – MongoDB, confirmed by a reproducible `$where` time delay (server-side
+/// JavaScript `sleep`).
+pub fn nosql_injection_time() -> Check {
+    Check {
+        id: "nosqli.mongodb.time",
+        name: "NoSQL injection (time-based)",
+        severity: Severity::High,
+        min_tier: Tier::Balanced,
+        payloads: Payloads {
+            low: &["{\"$where\":\"sleep(5000)\"}"],
+            medium: &["';sleep(5000);'"],
+            high: &["0;return sleep(5000)"],
+            insane: &[],
+        },
+        detection: Detection::TimeDelay { build: nosqli_time_payloads },
+        explain: "A MongoDB `$where` JavaScript sleep delayed the response by the requested time, reproducibly, and only when a non-zero delay was asked for.",
+    }
+}
+
+/// Persistent (stored) cross-site scripting: a unique marker is injected at every insertion point
+/// during the audit and hunted for when every crawled page is re-fetched afterwards. Deep only.
+pub fn stored_xss() -> Check {
+    Check {
+        id: "xss.persistent",
+        name: "Cross-site scripting (persistent)",
+        severity: Severity::High,
+        min_tier: Tier::Deep,
+        // A representative payload so the strength grouping and the "every rule has payloads"
+        // invariant hold; the real per-injection payload is built from a unique marker token.
+        payloads: Payloads {
+            low: &["\"><svg/onload=alert('gsxMARKER')>"],
+            medium: &[],
+            high: &[],
+            insane: &[],
+        },
+        detection: Detection::Marker { build: persistent_marker_payload },
+        explain: "A marker injected at one address surfaced unescaped when a crawled page was re-fetched, so the payload is stored and served to other visitors.",
+    }
+}
+
 /// Every check the active scanner runs, in report order.
 pub fn all_checks() -> Vec<Check> {
     vec![
@@ -1018,6 +1192,7 @@ pub fn all_checks() -> Vec<Check> {
         sql_injection_boolean(),
         sql_injection_time(),
         cross_site_scripting(),
+        stored_xss(),
         template_injection(),
         command_injection(),
         command_injection_time(),
@@ -1026,6 +1201,8 @@ pub fn all_checks() -> Vec<Check> {
         ssrf(),
         xxe_injection(),
         nosql_injection(),
+        nosql_injection_boolean(),
+        nosql_injection_time(),
         crlf_injection(),
         log_injection(),
         open_redirect(),
@@ -1078,8 +1255,18 @@ pub fn evaluate(check: &Check, url: &str, parameter: &str, payload: &str, respon
         Signal::Inert => "Payload echoed back percent-encoded, so it would not execute as sent.",
         Signal::Nothing => return None,
     };
+    // The SQL error-based rule names its finding by the engine behind the error, when the error
+    // fingerprints one; otherwise the finding keeps the plain rule name.
+    let name: std::borrow::Cow<'_, str> = if check.id == "sqli.error" && signal == Signal::Error {
+        match sql_error_database(&response.body) {
+            Some(db) => std::borrow::Cow::Owned(format!("SQL injection \u{2013} {db}")),
+            None => std::borrow::Cow::Borrowed(check.name),
+        }
+    } else {
+        std::borrow::Cow::Borrowed(check.name)
+    };
     Some(Finding::new(
-        check.name,
+        &name,
         severity,
         url,
         Some(parameter.to_string()),
@@ -1515,8 +1702,19 @@ mod tests {
         assert_eq!(sql_injection_boolean().min_tier, Tier::Fast);
         assert_eq!(sql_injection_time().min_tier, Tier::Balanced);
         assert_eq!(command_injection_time().min_tier, Tier::Balanced);
+        assert_eq!(nosql_injection_boolean().min_tier, Tier::Fast);
+        assert_eq!(nosql_injection_time().min_tier, Tier::Balanced);
+        assert_eq!(stored_xss().min_tier, Tier::Deep);
         for c in &checks {
-            if !matches!(c.id, "sqli.boolean" | "sqli.time" | "cmdi.time") {
+            if !matches!(
+                c.id,
+                "sqli.boolean"
+                    | "sqli.time"
+                    | "cmdi.time"
+                    | "nosqli.mongodb.boolean"
+                    | "nosqli.mongodb.time"
+                    | "xss.persistent"
+            ) {
                 assert_eq!(c.min_tier, Tier::Lightweight, "{} min_tier", c.id);
             }
         }
@@ -1549,8 +1747,68 @@ mod tests {
         let check = sql_injection();
         let response = body("You have an error in your SQL syntax near 'x'");
         let finding = evaluate(&check, "http://a.test/", "id", "'", &response).expect("missed");
+        // A generic syntax error with no engine fingerprint stays the plain name.
         assert_eq!(finding.name, "SQL injection");
         assert_eq!(finding.severity, Severity::High);
+    }
+
+    #[test]
+    fn a_sql_error_is_named_by_its_database() {
+        assert_eq!(
+            sql_error_database("You have an error in your SQL syntax; MySQL server"),
+            Some("MySQL")
+        );
+        assert_eq!(
+            sql_error_database("org.postgresql.util.PSQLException: ..."),
+            Some("PostgreSQL")
+        );
+        assert_eq!(sql_error_database("<html>fine</html>"), None);
+    }
+
+    #[test]
+    fn a_known_database_error_names_the_finding() {
+        let check = sql_injection();
+        let mysql = body(
+            "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version",
+        );
+        let finding = evaluate(&check, "http://a.test/", "id", "'", &mysql).expect("missed");
+        assert_eq!(finding.name, "SQL injection \u{2013} MySQL");
+        assert_eq!(finding.severity, Severity::High);
+
+        let pg = body("org.postgresql.util.PSQLException: ERROR: unterminated quoted string");
+        let finding = evaluate(&check, "http://a.test/", "id", "'", &pg).expect("missed");
+        assert_eq!(finding.name, "SQL injection \u{2013} PostgreSQL");
+    }
+
+    #[test]
+    fn stored_markers_are_found_by_token_in_a_page_body() {
+        let token = new_marker_token();
+        let other = new_marker_token();
+        assert_ne!(token, other, "each marker token must be unique");
+
+        let markers = vec![
+            StoredMarker {
+                token: token.clone(),
+                url: "http://a.test/post?comment=1".into(),
+                parameter: "comment".into(),
+                payload: persistent_marker_payload(&token),
+            },
+            StoredMarker {
+                token: other.clone(),
+                url: "http://a.test/post?comment=1".into(),
+                parameter: "comment".into(),
+                payload: persistent_marker_payload(&other),
+            },
+        ];
+
+        // The first token surfaces on this page; the second does not.
+        let page = format!("<div class=\"comment\">{}</div>", persistent_marker_payload(&token));
+        let hits = markers_found_in(&page, &markers);
+        assert_eq!(hits.len(), 1, "only the surfaced marker should be reported");
+        assert_eq!(hits[0].token, token);
+        assert_eq!(hits[0].parameter, "comment");
+
+        assert!(markers_found_in("<p>nothing here</p>", &markers).is_empty());
     }
 
     #[test]

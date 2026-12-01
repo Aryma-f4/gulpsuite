@@ -49,10 +49,11 @@ async fn start_vulnerable_origin() -> u16 {
                 let target = first.split_whitespace().nth(1).unwrap_or("/").to_string();
 
                 let response = if target.starts_with("/search") {
-                    // Reflects the q parameter, and errors when it looks like SQL.
+                    // Reflects the q parameter, and errors when it looks like SQL. The error names
+                    // MySQL, so the finding is named by its database engine.
                     if target.contains("%27") || target.contains("OR") {
                         http(500, "text/html",
-                            "<b>You have an error in your SQL syntax</b> near your input")
+                            "<b>You have an error in your SQL syntax</b>; check the manual that corresponds to your MySQL server version for the right syntax near your input")
                     } else {
                         let q = target.split("q=").nth(1).unwrap_or("hello");
                         http(200, "text/html", &format!("<p>results for {q}</p>"))
@@ -101,6 +102,48 @@ async fn start_vulnerable_origin() -> u16 {
                     // of the boolean confirmation must reject it.
                     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     http(200, "text/html", &format!("<ul><li>Alice</li><li>nonce {n}</li></ul>"))
+                } else {
+                    http(404, "text/html", "<h1>404</h1>")
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            });
+        }
+    });
+    port
+}
+
+/// A stored-XSS origin: `/post?comment=…` persists the decoded comment, and `/board` renders every
+/// stored comment back unescaped. A marker submitted to `/post` therefore surfaces on `/board`.
+async fn start_stored_xss_origin() -> u16 {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let store: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            let store = store.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 16384];
+                let Ok(n) = socket.read(&mut buf).await else { return };
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = request.lines().next().unwrap_or("").to_string();
+                let target = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+
+                let response = if target.starts_with("/post") {
+                    // Persist the submitted comment (decoded). Nothing is reflected here, so the
+                    // only way a marker can be observed is on the page that renders the store.
+                    let v = percent_decode(target.split("comment=").nth(1).unwrap_or(""));
+                    if !v.is_empty() {
+                        store.lock().unwrap().push(v);
+                    }
+                    http(200, "text/html", "<p>comment saved</p>")
+                } else if target.starts_with("/board") {
+                    // Render every stored comment back unescaped: the stored-XSS sink.
+                    let joined = store.lock().unwrap().join("\n");
+                    http(200, "text/html", &format!("<div id=board>{joined}</div>"))
                 } else {
                     http(404, "text/html", "<h1>404</h1>")
                 };
@@ -163,7 +206,8 @@ async fn sql_injection_is_confirmed_against_a_live_server() {
 
     let finding = active::evaluate(&check, &url, "q", payload, &parse_response(&injected.1))
         .expect("SQL injection was not reported");
-    assert_eq!(finding.name, "SQL injection");
+    // The error text fingerprints MySQL, so the finding is named by its database engine.
+    assert_eq!(finding.name, "SQL injection \u{2013} MySQL");
     assert_eq!(finding.severity, Severity::High);
     assert!(finding.evidence.contains('\''));
 }
@@ -356,6 +400,7 @@ async fn audit_one_rule(
         concurrency: 4,
         delay_ms: 0,
         tx: &tx,
+        markers: None,
     };
     let checks = vec![check];
     gulpsuite::scanner::audit_one_address(&ctx, url, &profile, &checks).await
@@ -518,4 +563,78 @@ async fn the_crawler_walks_links_and_stays_in_scope() {
         "an off-site link must never be fetched: {urls:?}"
     );
     assert!(coverage.requests_made >= 2);
+}
+
+#[tokio::test]
+async fn a_db_named_sqli_finding_comes_through_the_full_audit() {
+    // The vulnerable /search endpoint errors with a MySQL banner, so the audit reports the SQLi
+    // finding named by its database engine ("SQL injection – MySQL").
+    let port = start_vulnerable_origin().await;
+    let (proxy, _events) = Proxy::new();
+    let url = format!("http://127.0.0.1:{port}/search?q=x");
+
+    let audit = audit_one_rule(
+        &proxy,
+        &url,
+        gulpsuite::scanner::profile::Tier::Lightweight,
+        active::sql_injection(),
+    )
+    .await;
+
+    assert!(
+        audit
+            .findings
+            .iter()
+            .any(|f| f.name == "SQL injection \u{2013} MySQL" && f.severity == Severity::High),
+        "expected a MySQL-named SQL injection finding, got {:?}",
+        audit.findings.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn persistent_xss_is_found_when_a_marker_surfaces_on_another_page() {
+    // A marker submitted to /post is stored and later rendered unescaped on /board. The Deep-tier
+    // audit injects the marker, and the post-audit re-fetch pass finds it surfaced on /board.
+    let port = start_stored_xss_origin().await;
+    let (proxy, _events) = Proxy::new();
+    let submit = format!("http://127.0.0.1:{port}/post?comment=1");
+    let board = format!("http://127.0.0.1:{port}/board");
+    let profile =
+        gulpsuite::scanner::profile::ScanProfile::for_tier(gulpsuite::scanner::profile::Tier::Deep);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    gulpsuite::scanner::run_audit_for_test(&proxy, &[submit.clone(), board.clone()], &profile, tx)
+        .await;
+
+    // Collect every finding streamed on Live updates (the stored-XSS pass emits there).
+    let mut persistent = Vec::new();
+    while let Ok(u) = rx.try_recv() {
+        if let gulpsuite::ui::panels::scanner::ScanUpdate::Live { findings, .. } = u {
+            persistent.extend(findings);
+        }
+    }
+
+    let stored: Vec<_> = persistent
+        .iter()
+        .filter(|f| f.name == "Cross-site scripting (persistent)")
+        .collect();
+    assert_eq!(
+        stored.len(),
+        1,
+        "exactly one stored-XSS finding expected, got {:?}",
+        persistent.iter().map(|f| (&f.name, &f.url)).collect::<Vec<_>>()
+    );
+    let finding = stored[0];
+    assert_eq!(finding.severity, Severity::High);
+    assert!(
+        finding.url.ends_with("/board"),
+        "the finding must be reported on the page where the marker surfaced, got {}",
+        finding.url
+    );
+    assert_eq!(finding.parameter.as_deref(), Some("comment"));
+    assert!(
+        finding.confidence.contains("/post"),
+        "the finding should note the submitting address, got {}",
+        finding.confidence
+    );
 }

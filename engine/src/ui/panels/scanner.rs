@@ -3858,6 +3858,10 @@ pub(crate) fn start(app: &mut App) {
                 let rules_total = checks.len();
                 let mut audit_requests: u64 = 0;
                 let mut audit_errors: u64 = 0;
+                // Shared log the persistent-XSS rule writes markers into during the audit; hunted
+                // for in the re-fetch pass after the loop (Deep only).
+                let markers: crate::scanner::active::MarkerLog =
+                    std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                 for (page_idx, (url, status)) in audit_pages.iter().enumerate() {
                     if *status == 0 || (*status >= 400 && !url.contains('?')) {
                         continue;
@@ -3974,6 +3978,7 @@ pub(crate) fn start(app: &mut App) {
                         concurrency,
                         delay_ms,
                         tx: &tx,
+                        markers: Some(&markers),
                     };
                     let audit = crate::scanner::audit_address_insertion_points(
                         &ctx,
@@ -4016,6 +4021,51 @@ pub(crate) fn start(app: &mut App) {
                         findings: live_new,
                     });
                 }
+
+                // Persistent (stored) XSS re-fetch pass (Deep only): re-fetch every crawled page
+                // and report wherever a marker injected during the audit now surfaces.
+                if profile.tier.includes(crate::scanner::profile::Tier::Deep) {
+                    let ctx = crate::scanner::AuditCtx {
+                        proxy: &proxy,
+                        pause_gate: &pause_gate,
+                        concurrency,
+                        delay_ms,
+                        tx: &tx,
+                        markers: Some(&markers),
+                    };
+                    let persistent =
+                        crate::scanner::refetch_for_stored_markers(&ctx, &pages, &markers).await;
+                    let mut live_new = Vec::new();
+                    for finding in persistent {
+                        let duplicate = findings.iter().any(|existing| {
+                            existing.name == finding.name
+                                && existing.url == finding.url
+                                && existing.parameter == finding.parameter
+                        });
+                        if !duplicate {
+                            findings.push(finding.clone());
+                            live_new.push(finding);
+                        }
+                    }
+                    if !live_new.is_empty() {
+                        let _ = tx.send(ScanUpdate::Live {
+                            status: format!(
+                                "Stored XSS re-fetch: {} finding(s)",
+                                live_new.len()
+                            ),
+                            completed: audit_page_total,
+                            total: audit_page_total,
+                            page: None,
+                            findings: live_new,
+                        });
+                        let _ = tx.send(ScanUpdate::Counters {
+                            requests: audit_requests,
+                            network_errors: audit_errors,
+                            findings: findings.len(),
+                        });
+                    }
+                }
+
                 let _ = tx.send(ScanUpdate::Progress(format!(
                     "{total_probes_sent} probe(s) sent"
                 )));
