@@ -3,10 +3,11 @@
 //! Link and form extraction are pure functions over the HTML so they can be tested without a
 //! network; the walk itself is async and drives them.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
-use super::active::InjectionPoint;
+use super::active::{InjectionMethod, InjectionPoint};
 use super::http::{parse_response, Response};
+use super::profile::InsertionKind;
 use super::{Coverage, Finding, Scope};
 use crate::proxy::Proxy;
 
@@ -165,38 +166,46 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
     None
 }
 
-/// Injection points a page offers: query parameters, form fields, and JSON properties,
+/// Injection points a page offers, gated by the profile's allowed insertion `kinds`:
+/// query parameters, form fields, JSON properties, request headers, and path segments,
 /// skipping ignored analytics/session parameters from `AuditDefaults.json`.
-pub fn injection_points(url: &str, body: &str) -> Vec<InjectionPoint> {
+///
+/// Cookie insertion points would come from the baseline response's `Set-Cookie` names, which this
+/// pure `(url, body, kinds)` entry point does not have, so `Cookie` is skipped here.
+pub fn injection_points(url: &str, body: &str, kinds: &BTreeSet<InsertionKind>) -> Vec<InjectionPoint> {
     let mut points = Vec::new();
 
     let path = super::http::path_of(url);
-    if let Some(query) = path.split_once('?').map(|(_, q)| q) {
-        for pair in query.split('&') {
-            if let Some((name, _)) = pair.split_once('=') {
-                let decoded = decode(name);
-                if !decoded.is_empty() && !super::active::is_ignored_insertion_point(&decoded) {
-                    points.push(InjectionPoint::query(url, &decoded));
+    if kinds.contains(&InsertionKind::Query) {
+        if let Some(query) = path.split_once('?').map(|(_, q)| q) {
+            for pair in query.split('&') {
+                if let Some((name, _)) = pair.split_once('=') {
+                    let decoded = decode(name);
+                    if !decoded.is_empty() && !super::active::is_ignored_insertion_point(&decoded) {
+                        points.push(InjectionPoint::query(url, &decoded));
+                    }
                 }
             }
         }
     }
 
-    for (action_url, fields) in forms_with_actions(body, url) {
-        for (index, (name, _)) in fields.iter().enumerate() {
-            if super::active::is_ignored_insertion_point(name) {
-                continue;
+    if kinds.contains(&InsertionKind::Form) {
+        for (action_url, fields) in forms_with_actions(body, url) {
+            for (index, (name, _)) in fields.iter().enumerate() {
+                if super::active::is_ignored_insertion_point(name) {
+                    continue;
+                }
+                let mut siblings = fields.clone();
+                siblings.remove(index);
+                let mut point = InjectionPoint::query(&action_url, name);
+                point.method = InjectionMethod::Form;
+                point.siblings = siblings;
+                points.push(point);
             }
-            let mut siblings = fields.clone();
-            siblings.remove(index);
-            let mut point = InjectionPoint::query(&action_url, name);
-            point.method = super::active::InjectionMethod::Form;
-            point.siblings = siblings;
-            points.push(point);
         }
     }
 
-    if body.trim_start().starts_with('{') {
+    if kinds.contains(&InsertionKind::Json) && body.trim_start().starts_with('{') {
         if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(body)
         {
             for key in map.keys().take(8) {
@@ -206,7 +215,42 @@ pub fn injection_points(url: &str, body: &str) -> Vec<InjectionPoint> {
             }
         }
     }
+
+    if kinds.contains(&InsertionKind::Header) {
+        for header in ["User-Agent", "Referer", "X-Forwarded-For"] {
+            points.push(InjectionPoint::header(url, header));
+        }
+    }
+
+    if kinds.contains(&InsertionKind::Path) {
+        if let Some(origin) = origin_of(url) {
+            let path_only = path.split(['?', '#']).next().unwrap_or(&path);
+            let segments: Vec<&str> = path_only.split('/').collect();
+            for (index, segment) in segments.iter().enumerate() {
+                if segment.is_empty() {
+                    continue;
+                }
+                let mut rebuilt = segments.clone();
+                rebuilt[index] = "{value}";
+                let templated = format!("{origin}{}", rebuilt.join("/"));
+                let mut point = InjectionPoint::query(&templated, segment);
+                point.method = InjectionMethod::Path;
+                points.push(point);
+            }
+        }
+    }
+
     points
+}
+
+/// The `scheme://authority` of an absolute URL, dropping any path, query, or fragment.
+fn origin_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{authority}"))
 }
 
 /// Parses `Allow:` and `Disallow:` paths from `/robots.txt` (`CrawlDefaults.json` `request_robots_txt`).
@@ -364,6 +408,25 @@ pub async fn crawl(
 mod tests {
     use super::*;
 
+    /// A one-kind set, so a test exercises exactly the extraction it is about.
+    fn only(kind: InsertionKind) -> BTreeSet<InsertionKind> {
+        [kind].into_iter().collect()
+    }
+
+    /// Every insertion kind, for tests that want the full point set.
+    fn all_kinds() -> BTreeSet<InsertionKind> {
+        [
+            InsertionKind::Query,
+            InsertionKind::Form,
+            InsertionKind::Json,
+            InsertionKind::Cookie,
+            InsertionKind::Path,
+            InsertionKind::Header,
+        ]
+        .into_iter()
+        .collect()
+    }
+
     #[test]
     fn relative_references_resolve_against_the_page() {
         // The last segment of the base is a file, so "z" is a sibling of it, not a child.
@@ -452,7 +515,7 @@ mod tests {
 
     #[test]
     fn injection_points_cover_query_parameters() {
-        let points = injection_points("http://a.test/s?q=1&page=2", "<p>x</p>");
+        let points = injection_points("http://a.test/s?q=1&page=2", "<p>x</p>", &only(InsertionKind::Query));
         let names: Vec<&str> = points.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["q", "page"]);
     }
@@ -460,7 +523,7 @@ mod tests {
     #[test]
     fn injection_points_cover_form_fields_as_posts() {
         let body = r#"<form method="post"><input name="user"><input name="pass"></form>"#;
-        let points = injection_points("http://a.test/login", body);
+        let points = injection_points("http://a.test/login", body, &only(InsertionKind::Form));
         assert_eq!(points.len(), 2);
         assert_eq!(points[0].method, super::super::active::InjectionMethod::Form);
         assert_eq!(points[0].name, "user");
@@ -469,8 +532,38 @@ mod tests {
 
     #[test]
     fn urlencoded_parameter_names_are_decoded() {
-        let points = injection_points("http://a.test/s?first%20name=x", "<p>x</p>");
+        let points = injection_points("http://a.test/s?first%20name=x", "<p>x</p>", &only(InsertionKind::Query));
         assert_eq!(points[0].name, "first name");
+    }
+
+    #[test]
+    fn insertion_kinds_gate_which_points_are_built() {
+        // Query-only: no header or path points even though the URL has a path segment.
+        let q = injection_points("http://a.test/s?q=1", "<p>x</p>", &only(InsertionKind::Query));
+        assert!(q.iter().all(|p| p.method == InjectionMethod::Query));
+
+        // Header kind adds three fixed request-header points.
+        let h = injection_points("http://a.test/s?q=1", "<p>x</p>", &only(InsertionKind::Header));
+        let header_names: Vec<&str> = h
+            .iter()
+            .filter(|p| p.method == InjectionMethod::Header)
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(header_names, vec!["User-Agent", "Referer", "X-Forwarded-For"]);
+
+        // Path kind templates each path segment with a {value} marker.
+        let p = injection_points("http://a.test/files/report", "", &only(InsertionKind::Path));
+        let path_points: Vec<&InjectionPoint> =
+            p.iter().filter(|p| p.method == InjectionMethod::Path).collect();
+        assert_eq!(path_points.len(), 2, "two path segments");
+        assert!(path_points.iter().any(|p| p.url == "http://a.test/{value}/report"));
+        assert!(path_points.iter().any(|p| p.url == "http://a.test/files/{value}"));
+
+        // All kinds together build at least the query, header, and path points.
+        let everything = injection_points("http://a.test/files/report?q=1", "", &all_kinds());
+        assert!(everything.iter().any(|p| p.method == InjectionMethod::Query));
+        assert!(everything.iter().any(|p| p.method == InjectionMethod::Header));
+        assert!(everything.iter().any(|p| p.method == InjectionMethod::Path));
     }
 
     #[test]

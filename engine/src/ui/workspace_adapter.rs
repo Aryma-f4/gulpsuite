@@ -201,6 +201,9 @@ impl WorkspaceAdapter {
                     Some(task_id),
                 );
             }
+            // Per-address audit progress and running counters are wired into the workspace in Task 6.
+            ScanUpdate::AuditItem(_) => {}
+            ScanUpdate::Counters { .. } => {}
         }
     }
 

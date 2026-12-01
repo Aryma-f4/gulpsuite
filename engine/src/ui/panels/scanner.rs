@@ -913,6 +913,8 @@ pub struct ScannerPanel {
     pub manual_issue_detail: String,
     pub manual_issue_remediation: String,
     pub selected_finding: Option<usize>,
+    /// Gate every probe waits on, so Pause/Resume can hold a running audit (wired in Task 10).
+    pub pause_gate: crate::scanner::pause::PauseGate,
 }
 
 impl Default for ScannerPanel {
@@ -1027,6 +1029,7 @@ impl Default for ScannerPanel {
             manual_issue_detail: "Unauthenticated or low-privileged user accessed a restricted endpoint.".into(),
             manual_issue_remediation: "Enforce server-side role and ownership authorization checks on every request.".into(),
             selected_finding: None,
+            pause_gate: crate::scanner::pause::PauseGate::new(),
         }
     }
 }
@@ -3608,6 +3611,13 @@ pub(crate) fn start(app: &mut App) {
     let run_active = scan_type != 1 && app.panels.scanner.active_checks;
     let enabled_vuln_checks = app.panels.scanner.enabled_vuln_checks.clone();
     let audit_preset = app.panels.scanner.config_preset;
+    // The scan profile for the chosen tier drives how many pages to audit, how many insertion
+    // points per page, and which insertion kinds to build (Task 5).
+    let profile = crate::scanner::profile::ScanProfile::for_tier(
+        crate::scanner::profile::tier_from_preset(audit_preset),
+    );
+    // The gate every probe waits on; a fresh gate is never paused here (Task 10 wires Pause/Resume).
+    let pause_gate = app.panels.scanner.pause_gate.clone();
     let concurrency = app.panels.scanner.resource_pool_concurrency.clamp(1, 32);
     let delay_ms = app.panels.scanner.resource_pool_delay_ms;
     let auto_throttle = app.panels.scanner.resource_pool_auto_throttle;
@@ -3825,21 +3835,61 @@ pub(crate) fn start(app: &mut App) {
                     }
                 }
 
-                // Phase 2: Per-page live OSV.dev worldwide CVE query + bounded active injection probes
-                let audit_pages: Vec<(String, u16)> = pages.iter().take(40).cloned().collect();
+                // Phase 2: Per-page live OSV.dev worldwide CVE query + profile-bounded active
+                // injection probes, with live per-address AuditItem/Counters progress (Task 5).
+                let audit_pages: Vec<(String, u16)> =
+                    pages.iter().take(profile.max_audit_pages).cloned().collect();
                 let audit_page_total = audit_pages.len().max(1);
+                let rules_total = checks.len();
+                let mut audit_requests: u64 = 0;
+                let mut audit_errors: u64 = 0;
                 for (page_idx, (url, status)) in audit_pages.iter().enumerate() {
                     if *status == 0 || (*status >= 400 && !url.contains('?')) {
                         continue;
                     }
+                    let (a_host, a_path) = crate::scanner::split(url)
+                        .unwrap_or_else(|| (String::new(), "/".to_string()));
+                    let audit_item = |status: AuditStatus,
+                                      insertion_points: usize,
+                                      rules_run: usize,
+                                      requests: u64,
+                                      network_errors: u64,
+                                      issues: usize| {
+                        ScanUpdate::AuditItem(AuditItemUpdate {
+                            url: url.clone(),
+                            host: a_host.clone(),
+                            path: a_path.clone(),
+                            insertion_points,
+                            rules_run,
+                            rules_total,
+                            requests,
+                            network_errors,
+                            issues,
+                            status,
+                            rule_results: Vec::new(),
+                        })
+                    };
+                    let _ = tx.send(audit_item(AuditStatus::Queued, 0, 0, 0, 0, 0));
+
                     let Some((host, port, tls, raw)) =
                         crate::scanner::active::InjectionPoint::baseline_request(url)
                     else {
+                        let _ = tx.send(audit_item(AuditStatus::Skipped, 0, rules_total, 0, 0, 0));
                         continue;
                     };
+                    let mut page_requests: u64 = 1;
+                    let mut page_errors: u64 = 0;
                     let Ok((resp_code, body_text)) =
                         proxy.one_shot_secure(&host, port, &raw, tls, 8_000).await
                     else {
+                        audit_requests += 1;
+                        audit_errors += 1;
+                        let _ = tx.send(audit_item(AuditStatus::Done, 0, rules_total, 1, 1, 0));
+                        let _ = tx.send(ScanUpdate::Counters {
+                            requests: audit_requests,
+                            network_errors: audit_errors,
+                            findings: findings.len(),
+                        });
                         continue;
                     };
                     if auto_throttle && throttle_codes.contains(&resp_code) {
@@ -3897,10 +3947,26 @@ pub(crate) fn start(app: &mut App) {
                     let body = parsed_base.body;
                     let mut page_probe_tasks = Vec::new();
 
-                    for point in crate::scanner::crawler::injection_points(url, &body)
-                        .into_iter()
-                        .take(6)
-                    {
+                    // The profile decides which insertion kinds to build and how many to keep.
+                    let mut points = crate::scanner::crawler::injection_points(
+                        url,
+                        &body,
+                        &profile.insertion_points,
+                    );
+                    if let Some(cap) = profile.max_points_per_page {
+                        points.truncate(cap);
+                    }
+                    let insertion_points = points.len();
+                    let _ = tx.send(audit_item(
+                        AuditStatus::Auditing,
+                        insertion_points,
+                        0,
+                        page_requests,
+                        page_errors,
+                        0,
+                    ));
+
+                    for point in points {
                         for check_idx in 0..checks.len() {
                             for payload in checks[check_idx].payloads.all() {
                                 let Some((h, p, tls, request)) = point.request(payload) else {
@@ -3914,47 +3980,85 @@ pub(crate) fn start(app: &mut App) {
                                 let url = url.clone();
                                 let param_name = point.name.clone();
                                 let baseline_resp = baseline_arc.clone();
+                                let pause_gate = pause_gate.clone();
                                 page_probe_tasks.push(tokio::spawn(async move {
                                     let _permit = permit;
+                                    // Wait at the gate before every probe is sent (Task 10).
+                                    pause_gate.wait().await;
                                     if delay_ms > 0 {
                                         tokio::time::sleep(std::time::Duration::from_millis(
                                             delay_ms.min(2_000),
                                         ))
                                         .await;
                                     }
-                                    let (_, text) = proxy
+                                    match proxy
                                         .one_shot_secure(&h, p, &request, tls, 8_000)
                                         .await
-                                        .ok()?;
-                                    let response = crate::scanner::http::parse_response(&text);
-                                    crate::scanner::active::evaluate_against_baseline(
-                                        &checks[check_idx],
-                                        &url,
-                                        &param_name,
-                                        payload,
-                                        &baseline_resp,
-                                        &response,
-                                    )
+                                    {
+                                        Ok((_, text)) => {
+                                            let response =
+                                                crate::scanner::http::parse_response(&text);
+                                            let finding =
+                                                crate::scanner::active::evaluate_against_baseline(
+                                                    &checks[check_idx],
+                                                    &url,
+                                                    &param_name,
+                                                    payload,
+                                                    &baseline_resp,
+                                                    &response,
+                                                );
+                                            (false, finding)
+                                        }
+                                        Err(_) => (true, None),
+                                    }
                                 }));
                             }
                         }
                     }
 
                     total_probes_sent += page_probe_tasks.len();
+                    page_requests += page_probe_tasks.len() as u64;
                     let mut live_new = Vec::new();
+                    let mut page_issues = 0usize;
                     for handle in page_probe_tasks {
-                        if let Ok(Some(finding)) = handle.await {
-                            let duplicate = findings.iter().any(|existing| {
-                                existing.name == finding.name
-                                    && existing.url == finding.url
-                                    && existing.parameter == finding.parameter
-                            });
-                            if !duplicate {
-                                findings.push(finding.clone());
-                                live_new.push(finding);
+                        match handle.await {
+                            Ok((network_error, finding)) => {
+                                if network_error {
+                                    page_errors += 1;
+                                }
+                                if let Some(finding) = finding {
+                                    let duplicate = findings.iter().any(|existing| {
+                                        existing.name == finding.name
+                                            && existing.url == finding.url
+                                            && existing.parameter == finding.parameter
+                                    });
+                                    if !duplicate {
+                                        findings.push(finding.clone());
+                                        live_new.push(finding);
+                                        page_issues += 1;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                page_errors += 1;
                             }
                         }
                     }
+                    audit_requests += page_requests;
+                    audit_errors += page_errors;
+                    let _ = tx.send(audit_item(
+                        AuditStatus::Done,
+                        insertion_points,
+                        rules_total,
+                        page_requests,
+                        page_errors,
+                        page_issues,
+                    ));
+                    let _ = tx.send(ScanUpdate::Counters {
+                        requests: audit_requests,
+                        network_errors: audit_errors,
+                        findings: findings.len(),
+                    });
                     let _ = tx.send(ScanUpdate::Live {
                         status: format!(
                             "Auditing page {}/{audit_page_total} ({total_probes_sent} probes)",
@@ -3992,4 +4096,56 @@ pub enum ScanUpdate {
         findings: Vec<crate::scanner::Finding>,
         pages: Vec<(String, u16)>,
     },
+    /// Live per-address audit progress: one address being audited, its rule tally so far.
+    AuditItem(AuditItemUpdate),
+    /// Running totals across the whole audit, emitted as they change.
+    Counters {
+        requests: u64,
+        network_errors: u64,
+        findings: usize,
+    },
+}
+
+/// A snapshot of one address's active audit: how far through its rules it is, how many
+/// requests it has cost, and what each finished rule concluded.
+#[derive(Clone, Debug)]
+pub struct AuditItemUpdate {
+    pub url: String,
+    pub host: String,
+    pub path: String,
+    pub insertion_points: usize,
+    pub rules_run: usize,
+    pub rules_total: usize,
+    pub requests: u64,
+    pub network_errors: u64,
+    pub issues: usize,
+    pub status: AuditStatus,
+    pub rule_results: Vec<RuleResult>,
+}
+
+/// Where an address is in its audit lifecycle.
+#[derive(Clone, Debug)]
+pub enum AuditStatus {
+    Queued,
+    Auditing,
+    Done,
+    Skipped,
+}
+
+/// The outcome of one rule against one address.
+#[derive(Clone, Debug)]
+pub struct RuleResult {
+    pub id: &'static str,
+    pub name: String,
+    pub requests: u64,
+    pub outcome: RuleOutcome,
+}
+
+/// What a finished rule concluded for an address.
+#[derive(Clone, Debug)]
+pub enum RuleOutcome {
+    NoIssue,
+    Issue,
+    SkippedByThreshold,
+    Error,
 }

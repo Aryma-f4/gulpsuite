@@ -1335,6 +1335,9 @@ impl App {
                         self.scanner_findings = findings.len();
                         done = Some((findings, pages));
                     }
+                    // Per-address audit progress and running counters are surfaced in Task 6.
+                    panels::scanner::ScanUpdate::AuditItem(_) => {}
+                    panels::scanner::ScanUpdate::Counters { .. } => {}
                 }
             }
             if let Some((findings, pages)) = done {

@@ -238,6 +238,31 @@ async fn a_clean_response_is_not_padded_with_false_positives() {
 }
 
 #[tokio::test]
+async fn an_audit_emits_per_address_rule_progress() {
+    let port = start_vulnerable_origin().await;
+    let (proxy, _events) = Proxy::new();
+    let url = format!("http://127.0.0.1:{port}/search?q=x");
+    let profile = gulpsuite::scanner::profile::ScanProfile::for_tier(
+        gulpsuite::scanner::profile::Tier::Balanced,
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    gulpsuite::scanner::run_audit_for_test(&proxy, &[url.clone()], &profile, tx).await;
+    let mut saw_done = false;
+    while let Ok(u) = rx.try_recv() {
+        if let gulpsuite::ui::panels::scanner::ScanUpdate::AuditItem(item) = u {
+            if item.url == url
+                && matches!(item.status, gulpsuite::ui::panels::scanner::AuditStatus::Done)
+            {
+                assert_eq!(item.rules_run, item.rules_total);
+                assert!(item.requests > 0);
+                saw_done = true;
+            }
+        }
+    }
+    assert!(saw_done, "no Done AuditItem for the audited address");
+}
+
+#[tokio::test]
 async fn the_crawler_walks_links_and_stays_in_scope() {
     // A site with an in-scope index, an in-scope page, and an off-site link that must be refused.
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
