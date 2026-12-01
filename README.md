@@ -2,7 +2,7 @@
 
 <img src="assets/logo.png" alt="Gulpsuite Logo" width="120" height="120" />
 
-# Gulpsuite (`v0.2.5`)
+# Gulpsuite (`v0.2.6`)
 
 > ***"Gulp it before burp"***
 
@@ -19,7 +19,7 @@
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](CONTRIBUTING.md)
 [![Code of Conduct](https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa.svg?style=flat-square)](CODE_OF_CONDUCT.md)
 
-[**Download v0.2.5 Installers**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.2.5) · [**What's New in v0.2.5**](#-whats-new-in-v025) · [**Screenshots**](#-visual-tour--screenshots) · [**Performance Benchmarks**](#why-gulpsuite-performance--memory-benchmarks) · [**Contributing**](CONTRIBUTING.md) · [**Security Policy**](SECURITY.md)
+[**Download v0.2.6 Installers**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.2.6) · [**What's New in v0.2.6**](#-whats-new-in-v026) · [**Screenshots**](#-visual-tour--screenshots) · [**Performance Benchmarks**](#why-gulpsuite-performance--memory-benchmarks) · [**Contributing**](CONTRIBUTING.md) · [**Security Policy**](SECURITY.md)
 
 </div>
 
@@ -35,7 +35,20 @@ Designed for bug bounty hunters, penetration testers, red teams, and AppSec engi
 
 ---
 
-## ✨ What's New in `v0.2.5`
+## ✨ What's New in `v0.2.6`
+
+- **Dashboard:** Navigate the site map and task cards with the arrow keys. The **Issues** and **Audit items** tabs show Request, Response, and Audit item details with a read-only Inspector.
+- **Proxy:** Connections stay open between requests; 8 sequential HTTPS requests took about 0.59 s instead of 1.70 s. Match and replace rules rewrite live traffic, and a client that disconnects mid-transfer no longer appears as "Incomplete response: Broken pipe".
+- **Settings that take effect:** Many Proxy listener, Intruder, Scanner, Repeater, and session-handling options that previously did nothing now change behavior. Options Gulpsuite does not support are disabled with an explanation.
+
+See the [v0.2.6 changelog](CHANGELOG.md#026).
+
+### Coming in the next release
+
+- **Choose vulnerability classes** ([#3](https://github.com/Aryma-f4/gulpsuite/issues/3)): Limit a scan's active phase to selected classes, such as SQL injection or XSS. See [Choosing vulnerability classes](docs/vulnerability-classes.md).
+- **Safer updates and installers:** Fixes for Windows in-app updates, Linux package ownership and update type, and macOS architecture checks. See the [unreleased changelog](CHANGELOG.md#unreleased) and [Updates and installers](docs/updates-and-installers.md).
+
+### Previous release — `v0.2.5`
 
 - Redesigned Proxy empty-state illustrations for Intercept, HTTP history, and WebSockets history.
 - Refined the Collaborator radar and the Target site map's topology and tree icons for light and dark themes.
@@ -130,30 +143,32 @@ See the [v0.1.1 release notes](https://github.com/Aryma-f4/gulpsuite/releases/ta
 
 ---
 
-## Cross-Platform Installers (`v0.2.5`)
+## Cross-Platform Installers (`v0.2.6`)
 
-Check available native installers at [**GitHub Releases (`v0.2.5`)**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.2.5):
+Check available native installers at [**GitHub Releases (`v0.2.6`)**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.2.6):
 
 | Platform | Architecture | Installer Packages | Format |
 |---|---|---|---|
-| **macOS (Apple Silicon)** | `arm64` | `Gulpsuite-0.2.5-macos-arm64.dmg` / `Gulpsuite-0.2.5-macos-arm64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
-| **macOS (Intel)** | `x86_64` | `Gulpsuite-0.2.5-macos-x64.dmg` / `Gulpsuite-0.2.5-macos-x64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
-| **Windows** | `x86_64` | `Gulpsuite-0.2.5-windows-x64-setup.exe` | Self-Contained Windows Graphical Setup Wizard + Bundled Chromium (`.exe`) |
-| **Linux (CachyOS / Arch / Universal)** | `x86_64` | `Gulpsuite-0.2.5-x86_64.AppImage` / `gulpsuite-0.2.5-1-x86_64.pkg.tar.gz` | FUSE-free Portable AppImage (`.AppImage`) & Native CachyOS/Arch Package (`.pkg.tar.gz`) |
-| **Linux (Debian / Ubuntu / Setup)** | `x86_64` | `Gulpsuite-0.2.5-linux-x64-setup.run` / `gulpsuite_0.2.5_amd64.deb` | Self-Extracting Setup Installer (`.run`) & Debian/Ubuntu Package (`.deb`) |
+| **macOS (Apple Silicon)** | `arm64` | `Gulpsuite-0.2.6-macos-arm64.dmg` / `Gulpsuite-0.2.6-macos-arm64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
+| **macOS (Intel)** | `x86_64` | `Gulpsuite-0.2.6-macos-x64.dmg` / `Gulpsuite-0.2.6-macos-x64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
+| **Windows** | `x86_64` | `Gulpsuite-0.2.6-windows-x64-setup.exe` | Self-Contained Windows Graphical Setup Wizard + Bundled Chromium (`.exe`) |
+| **Linux (CachyOS / Arch / Universal)** | `x86_64` | `Gulpsuite-0.2.6-x86_64.AppImage` / `gulpsuite-0.2.6-1-x86_64.pkg.tar.gz` | FUSE-free Portable AppImage (`.AppImage`) & Native CachyOS/Arch Package (`.pkg.tar.gz`) |
+| **Linux (Debian / Ubuntu / Setup)** | `x86_64` | `Gulpsuite-0.2.6-linux-x64-setup.run` / `gulpsuite_0.2.6_amd64.deb` | Self-Extracting Setup Installer (`.run`) & Debian/Ubuntu Package (`.deb`) |
 
 ### Quick Start on CachyOS / Arch Linux (`AppImage` or `pacman`)
 ```bash
 # Option 1: Run Portable AppImage directly (FUSE-free — works out of the box on CachyOS)
-chmod +x Gulpsuite-0.2.5-x86_64.AppImage
-./Gulpsuite-0.2.5-x86_64.AppImage
+chmod +x Gulpsuite-0.2.6-x86_64.AppImage
+./Gulpsuite-0.2.6-x86_64.AppImage
 
 # Optional: Integrate AppImage into CachyOS desktop launcher & ~/.local/bin/gulpsuite
-./Gulpsuite-0.2.5-x86_64.AppImage --install
+./Gulpsuite-0.2.6-x86_64.AppImage --install
 
 # Option 2: Install native CachyOS / Arch Linux pacman package
-sudo pacman -U gulpsuite-0.2.5-1-x86_64.pkg.tar.gz
+sudo pacman -U gulpsuite-0.2.6-1-x86_64.pkg.tar.gz
 ```
+
+Each installer has a matching `.sha256` file. Gulpsuite verifies it before installing an in-app update. Each macOS `.pkg` installs only on its own architecture. macOS packages are development-signed and not notarized, so allow the first launch in **System Settings → Privacy & Security**. See [Updates and installers](docs/updates-and-installers.md) for how each platform updates and for known limitations.
 
 ---
 
@@ -170,6 +185,8 @@ Live task orchestration (`Live passive crawl from Proxy`, `Live audit from Proxy
 
 ### 2. New Scan Launcher (`Crawl and audit` / `Crawl` / `Audit selected items` / `API-only scan`)
 Standalone scan configuration window featuring `#26649D` navigation tiles (`Scan details`, `Scan configuration`, `Application login`, `Resource pool`), full-card clickable scan type and preset cards (`Crawl strategy: Fastest / Faster / More complete / Most complete` & `Audit coverage: Critical issues only / Light / Medium / Thorough`), OpenAPI/SOAP/Postman API definition parser, custom `.bcheck` checks, and ProjectDiscovery Nuclei YAML templates.
+
+Under **Scan configuration → Enable active vulnerability checks**, **Vulnerability classes to scan** limits the active phase to the classes you select from 12 built-in classes (unreleased; see [Choosing vulnerability classes](docs/vulnerability-classes.md)).
 
 ![New Scan Launcher](docs/screenshots/03-new-scan-launcher.png)
 
@@ -223,7 +240,7 @@ Interactive HTTP request manipulation and replay across multiple grouped tabs, f
 - **Organizer**: Long-term request/response storage with collections, notes, and search.
 - **Extensions (Bambda)**: Live HTTP traffic filter and transformation scripting engine.
 - **Discover**: Threaded directory and content discovery scanner.
-- **In-App Auto-Updater**: Automatic startup & on-demand (`Help -> Check for updates…`, `Settings -> Suite -> Software Updates`, `Extensions -> Updates`) GitHub Releases checker with SHA-256 verification and 1-click native installer launch across macOS, Windows, and Linux.
+- **In-App Auto-Updater**: Automatic startup & on-demand (`Help -> Check for updates…`, `Settings -> Suite -> Software Updates`, `Extensions -> Updates`) GitHub Releases checker with SHA-256 verification and 1-click native installer launch across macOS, Windows, and Linux. See [Updates and installers](docs/updates-and-installers.md).
 
 ![Collaborator — Out-of-Band Interactions](docs/screenshots/10-collaborator-interactions.png)
 
@@ -276,6 +293,10 @@ open Gulpsuite.app
 | Shortcut | Action |
 |---|---|
 | `↑ / ↓` in the issue definitions table | Move to the previous or next definition |
+| `↑ / ↓` in the Dashboard tasks, Issues, Audit items, and Event log | Move to the previous or next row |
+| `↑ / ↓` and `Home / End` in the Target site map | Move to the previous, next, first, or last node |
+| `→` in the Target site map | Expand a collapsed node, or move to its first child |
+| `←` in the Target site map | Collapse an expanded node, or move to its parent |
 | `Cmd/Ctrl + R` | Send selected request to **Repeater** (or send active Repeater tab) |
 | `Cmd/Ctrl + I` | Send selected request to **Intruder** (or toggle Proxy Intercept) |
 | `Cmd/Ctrl + K` / `Cmd/Ctrl + F` | Open Command Palette & Global Search |

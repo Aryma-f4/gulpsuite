@@ -30,6 +30,29 @@ class PackageTests(unittest.TestCase):
         binary.write_bytes(b'fixture')
         return stage, binary
 
+    def test_archives_installed_as_root_record_root_not_the_build_user(self):
+        # The .run installer and the Arch package are extracted by root; any file owned by the CI
+        # runner's uid (often a real second user on the target machine) could be swapped by them.
+        module = self.module()
+        import tarfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            item = root / 'gulpsuite'
+            item.write_bytes(b'binary')
+            archive_path = root / 'out.tar.gz'
+            with tarfile.open(archive_path, 'w:gz') as archive:
+                archive.add(item, arcname='gulpsuite', filter=module.root_owned)
+            with tarfile.open(archive_path) as archive:
+                info = archive.getmember('gulpsuite')
+            self.assertEqual((info.uid, info.gid, info.uname, info.gname), (0, 0, 'root', 'root'))
+
+    def test_each_macos_pkg_only_installs_on_its_own_architecture(self):
+        module = self.module()
+        self.assertEqual(module.macos_host_architecture('Gulpsuite-0.2.7-macos-arm64-setup.pkg'), 'arm64')
+        self.assertEqual(module.macos_host_architecture('Gulpsuite-0.2.7-macos-x64-setup.pkg'), 'x86_64')
+        with self.assertRaises(ValueError):
+            module.macos_host_architecture('Gulpsuite-0.2.7-linux-x64-setup.run')
+
     def test_linux_layout_copies_browser_notices_and_desktop_entry(self):
         module = self.module()
         with tempfile.TemporaryDirectory() as tmp:

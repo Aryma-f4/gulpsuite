@@ -812,6 +812,8 @@ pub struct ScannerPanel {
     pub max_depth: usize,
     pub max_pages: usize,
     pub active_checks: bool,
+    /// The active vulnerability classes the scan runs, by display name (GitHub issue #3).
+    pub enabled_vuln_checks: std::collections::BTreeSet<String>,
     pub running: bool,
     pub progress: String,
     pub completed_steps: usize,
@@ -921,6 +923,10 @@ impl Default for ScannerPanel {
             max_depth: 2,
             max_pages: 50,
             active_checks: true,
+            enabled_vuln_checks: crate::scanner::active::all_check_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
             running: false,
             progress: String::new(),
             completed_steps: 0,
@@ -1926,8 +1932,11 @@ fn draw_launcher_step_configuration(app: &mut App, ui: &mut Ui) {
         );
         ui.checkbox(
             &mut app.panels.scanner.active_checks,
-            "Enable active vulnerability checks (SQLi, XSS, SSRF, XXE, NoSQLi, CMDi, SSTI, Traversal, CORS)",
+            "Enable active vulnerability checks",
         );
+        if app.panels.scanner.active_checks {
+            vulnerability_class_picker(app, ui);
+        }
         ui.checkbox(
             &mut app.panels.scanner.only_high,
             "Report High and Medium severity issues only",
@@ -2096,6 +2105,41 @@ fn draw_bchecks_section(app: &mut App, ui: &mut Ui) {
             .hint_text("Paste a ProjectDiscovery Nuclei .yaml template (with `http:` and `matchers: - type: dsl`) or BCheck script…"),
     );
     let _ = theme;
+}
+
+/// Lets the operator choose which active vulnerability classes the scan runs (GitHub issue #3):
+/// pick specific classes like SQL injection or XSS instead of always running all of them.
+fn vulnerability_class_picker(app: &mut App, ui: &mut Ui) {
+    let selected = app.panels.scanner.enabled_vuln_checks.len();
+    let total = crate::scanner::active::all_check_names().len();
+    egui::CollapsingHeader::new(format!("Vulnerability classes to scan ({selected}/{total})"))
+        .id_salt("scanner-vuln-class-picker")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.small_button("Select all").clicked() {
+                    app.panels.scanner.enabled_vuln_checks = crate::scanner::active::all_check_names()
+                        .into_iter().map(str::to_string).collect();
+                }
+                if ui.small_button("Select none").clicked() {
+                    app.panels.scanner.enabled_vuln_checks.clear();
+                }
+            });
+            ui.add_space(2.0);
+            for name in crate::scanner::active::all_check_names() {
+                let mut on = app.panels.scanner.enabled_vuln_checks.contains(name);
+                if ui.checkbox(&mut on, name).changed() {
+                    if on {
+                        app.panels.scanner.enabled_vuln_checks.insert(name.to_string());
+                    } else {
+                        app.panels.scanner.enabled_vuln_checks.remove(name);
+                    }
+                }
+            }
+            if app.panels.scanner.enabled_vuln_checks.is_empty() {
+                muted(ui, &app.theme, "No class selected — the active phase will run no injection checks.");
+            }
+        });
 }
 
 fn load_local_nuclei_cve_templates(out: &mut Vec<CustomScanCheck>) -> usize {
@@ -3562,6 +3606,7 @@ pub(crate) fn start(app: &mut App) {
         )
     };
     let run_active = scan_type != 1 && app.panels.scanner.active_checks;
+    let enabled_vuln_checks = app.panels.scanner.enabled_vuln_checks.clone();
     let audit_preset = app.panels.scanner.config_preset;
     let concurrency = app.panels.scanner.resource_pool_concurrency.clamp(1, 32);
     let delay_ms = app.panels.scanner.resource_pool_delay_ms;
@@ -3731,7 +3776,7 @@ pub(crate) fn start(app: &mut App) {
                     "Auditing: {} passive issue(s); injecting active payloads…",
                     findings.len()
                 )));
-                let checks = Arc::new(crate::scanner::active::all_checks());
+                let checks = Arc::new(crate::scanner::active::checks_named(&enabled_vuln_checks));
                 let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
                 let mut queried_osv_pkgs: std::collections::HashSet<(String, String)> =
                     std::collections::HashSet::new();

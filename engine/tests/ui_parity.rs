@@ -1932,3 +1932,33 @@ fn scan_report_include_toggles_change_what_the_html_holds() {
     // The issue is still listed in the summary table either way.
     assert!(bare.contains("SQL injection") && bare.contains("https://shop.test/item?id=1"));
 }
+
+#[test]
+fn the_operator_can_pick_which_vulnerability_classes_the_scan_runs() {
+    // GitHub issue #3: scan for specific vulnerability classes, not always all of them.
+    let mut h = harness(false, 1440.0);
+    let all = gulpsuite::scanner::active::all_check_names();
+    assert_eq!(h.state().panels.scanner.enabled_vuln_checks.len(), all.len());
+    let run_all: Vec<_> = gulpsuite::scanner::active::checks_named(&h.state().panels.scanner.enabled_vuln_checks)
+        .into_iter().map(|c| c.name).collect();
+    assert_eq!(run_all.len(), all.len(), "a default scan still runs every class");
+
+    {
+        let set = &mut h.state_mut().panels.scanner.enabled_vuln_checks;
+        set.clear();
+        set.insert("SQL injection".into());
+        set.insert("Cross-site scripting (reflected)".into());
+    }
+    let run_two: Vec<_> = gulpsuite::scanner::active::checks_named(&h.state().panels.scanner.enabled_vuln_checks)
+        .into_iter().map(|c| c.name).collect();
+    assert_eq!(run_two, vec!["SQL injection", "Cross-site scripting (reflected)"]);
+
+    // Drawing the launcher's configuration step runs the picker UI without panicking.
+    h.get_by_label("New scan").click();
+    h.state_mut().panels.scanner.launcher_tab = 1;
+    h.state_mut().panels.scanner.active_checks = true;
+    h.run();
+    if let Ok(dir) = std::env::var("GULP_SCAN_PICKER_SHOT") {
+        h.render().unwrap().save(std::path::Path::new(&dir).join("vuln-picker.png")).unwrap();
+    }
+}

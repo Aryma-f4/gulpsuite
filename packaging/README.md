@@ -34,10 +34,15 @@ If Windows Application Control blocks the bundled Chromium executable (for examp
 ### Produced Setup Installers by Platform
 
 - **macOS (`macos-arm64`, `macos-x64`)**:
-  - `dist/Gulpsuite-VERSION-macos-arm64-setup.pkg` — Native macOS `Installer.app` GUI Setup Wizard (Welcome → Destination → Install → Summary).
+  - `dist/Gulpsuite-VERSION-macos-arm64-setup.pkg` — Native macOS `Installer.app` GUI Setup Wizard (Welcome → Destination → Install → Summary). Each package installs only on its own architecture (`arm64` or `x86_64`). Installer upgrades an existing app with bundle ID `net.gulpsuite.app` wherever it is located.
   - `dist/Gulpsuite-VERSION-macos-arm64.dmg` — Drag-and-drop Disk Image with `Gulpsuite.app` and `/Applications` link.
 - **Linux (`linux-x64`)**:
   - `dist/Gulpsuite-VERSION-linux-x64-setup.run` — Self-extracting Linux Setup Wizard (GUI via `zenity` or terminal wizard; supports `--prefix`, `--yes`, `--uninstall`).
-  - `dist/gulpsuite_VERSION_amd64.deb` — Debian/Ubuntu package installing `/opt/gulpsuite`, `/usr/bin/gulpsuite`, and `/usr/share/applications/gulpsuite.desktop`.
+  - `dist/gulpsuite_VERSION_amd64.deb` — Debian/Ubuntu package installing `/opt/gulpsuite`, `/usr/bin/gulpsuite`, and `/usr/share/applications/gulpsuite.desktop`. Requires Ubuntu 24.04 or later, or Debian 13 or later.
+  - `dist/gulpsuite-VERSION-1-x86_64.pkg.tar.gz` — Arch/CachyOS package for `pacman -U`.
+  - `dist/Gulpsuite-VERSION-x86_64.AppImage` — Portable AppImage.
+  - Files in the `.run` installer and the Arch package are recorded as owned by `root:root`, so a root installation does not leave files owned by the build user's uid.
 - **Windows (`windows-x64`)**:
-  - `dist/Gulpsuite-VERSION-windows-x64-setup.exe` — NSIS Modern UI 2 Setup Wizard (Welcome → Directory → Install → Finish & Launch, Start Menu + Desktop shortcuts, and `Uninstall.exe`).
+  - `dist/Gulpsuite-VERSION-windows-x64-setup.exe` — Self-extracting Gulpsuite Setup Wizard (`gulpsuite-setup.exe` with the Chromium zip appended), creating Start Menu and Desktop shortcuts and `Uninstall.exe`. Supports `--install --yes --prefix <folder>`; the in-app updater uses these options to install over the running copy. If `gulpsuite-setup.exe` is not available, the build falls back to an NSIS installer (`makensis`).
+
+Every installer is published with a `.sha256` file. For how each platform updates and the release workflow, see [Updates and installers](../docs/updates-and-installers.md).

@@ -202,6 +202,61 @@ fn copy_tree_preserving_links(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Renames an existing file at `target` to `<name>.old` so a new file can be written there.
+///
+/// Windows will not open a running executable for writing, but it does allow renaming it. An
+/// in-app update runs the setup while `gulpsuite.exe` is still open, so overwriting in place
+/// fails; renaming first lets the new binary take the name. A leftover `.old` from the previous
+/// update is removed first; if that one is itself still running the error is ignored.
+pub fn move_aside(target: &Path) {
+    if !target.exists() {
+        return;
+    }
+    let mut old_name = target.as_os_str().to_owned();
+    old_name.push(".old");
+    let old = PathBuf::from(old_name);
+    let _ = std::fs::remove_file(&old);
+    let _ = std::fs::rename(target, &old);
+}
+
+/// Deletes the `.old` copy `move_aside` left once the new binary is in place. On macOS a stray
+/// Mach-O in `Contents/MacOS` would break the bundle's code signature; on Windows the delete fails
+/// while the old exe is still running and the next update's `move_aside` clears it instead.
+pub fn discard_aside(target: &Path) {
+    let mut old_name = target.as_os_str().to_owned();
+    old_name.push(".old");
+    let _ = std::fs::remove_file(PathBuf::from(old_name));
+}
+
+/// The command Windows runs for "Uninstall" in Apps & Features. It is a command line, so both
+/// paths are quoted (spaces), and it names its own folder: without `--prefix` the uninstaller
+/// would clean the default folder instead of the one the user chose.
+pub fn uninstall_command(uninstaller: &Path, install_dir: &Path) -> String {
+    format!(
+        "\"{}\" --uninstall --prefix \"{}\"",
+        uninstaller.display(),
+        install_dir.display()
+    )
+}
+
+/// The full path of a Windows system tool. Starting `tar`, `reg` or `wscript` by bare name would
+/// search the setup's own folder (usually Downloads) first, so a planted copy there would run; the
+/// System32 `tar` is also the bsdtar that can read the attached zip, unlike GNU tar from Git.
+pub fn system_tool(system_root: Option<&std::ffi::OsStr>, name: &str) -> PathBuf {
+    PathBuf::from(system_root.unwrap_or(std::ffi::OsStr::new(r"C:\Windows")))
+        .join("System32")
+        .join(format!("{name}.exe"))
+}
+
+/// The program to start for a Windows system tool on this machine.
+fn windows_tool(name: &str) -> PathBuf {
+    if cfg!(target_os = "windows") {
+        system_tool(std::env::var_os("SystemRoot").as_deref(), name)
+    } else {
+        PathBuf::from(name)
+    }
+}
+
 /// Checks if `binary_path` carries an attached `[zip_bytes][u64 zip_len_le][b"GULPCHROMIUMZIP1"]`
 /// self-extracting Chromium bundle trailer.
 /// - Always writes the clean executable prefix (`0..exe_len`) to `target_bin`.
@@ -213,6 +268,7 @@ pub fn install_binary_and_extract_attached_bundle(
     dest_resources: &Path,
     include_chromium: bool,
 ) -> Result<bool, String> {
+    move_aside(target_bin);
     use std::io::{Read, Seek, SeekFrom, Write};
 
     let mut file = std::fs::File::open(binary_path).map_err(|e| e.to_string())?;
@@ -248,7 +304,7 @@ pub fn install_binary_and_extract_attached_bundle(
                 }
                 let zip_str = tmp_zip.to_string_lossy().into_owned();
                 let dst_str = dest_resources.to_string_lossy().into_owned();
-                run_windows_hidden("tar", &["-xf", &zip_str, "-C", &dst_str]);
+                run_windows_hidden(windows_tool("tar"), &["-xf", &zip_str, "-C", &dst_str]);
                 if !dest_resources.join("chromium-manifest.json").is_file() {
                     #[cfg(not(target_os = "windows"))]
                     {
@@ -308,6 +364,7 @@ pub fn perform_install(
             &res_dir,
             include_chromium,
         )?;
+        discard_aside(&target_bin);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -333,7 +390,7 @@ pub fn perform_install(
              <key>CFBundleDisplayName</key><string>Gulpsuite</string>\n\
              <key>CFBundleExecutable</key><string>Gulpsuite</string>\n\
              <key>CFBundleIconFile</key><string>Gulpsuite</string>\n\
-             <key>CFBundleIdentifier</key><string>io.github.aryma-f4.gulpsuite</string>\n\
+             <key>CFBundleIdentifier</key><string>net.gulpsuite.app</string>\n\
              <key>CFBundlePackageType</key><string>APPL</string>\n\
              <key>CFBundleShortVersionString</key><string>{version}</string>\n\
              <key>CFBundleVersion</key><string>{version}</string>\n\
@@ -368,6 +425,7 @@ pub fn perform_install(
             &res_dir,
             include_chromium,
         )?;
+        discard_aside(&target_bin);
         if platform == "windows-x64" {
             let uninst_bin = destination.join("Uninstall.exe");
             let _ = std::fs::copy(&target_bin, &uninst_bin);
@@ -418,7 +476,7 @@ pub fn perform_install(
     }
 }
 
-fn run_windows_hidden(program: &str, args: &[&str]) {
+fn run_windows_hidden(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) {
     let mut cmd = std::process::Command::new(program);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
@@ -448,7 +506,7 @@ fn register_windows_installation(
         exe_path.clone().into_owned()
     };
     let uninst_path = destination.join("Uninstall.exe");
-    let uninst_str = uninst_path.to_string_lossy();
+    let uninst_str = uninstall_command(&uninst_path, destination);
 
     let reg_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Gulpsuite";
     for (name, val) in [
@@ -461,7 +519,7 @@ fn register_windows_installation(
         ("URLInfoAbout", REPO_URL),
     ] {
         run_windows_hidden(
-            "reg",
+            windows_tool("reg"),
             &["add", reg_key, "/v", name, "/t", "REG_SZ", "/d", val, "/f"],
         );
     }
@@ -471,7 +529,7 @@ fn register_windows_installation(
         ("EstimatedSize", "28000"),
     ] {
         run_windows_hidden(
-            "reg",
+            windows_tool("reg"),
             &[
                 "add",
                 reg_key,
@@ -513,7 +571,7 @@ fn register_windows_installation(
         );
         if std::fs::write(&vbs_path, vbs).is_ok() {
             let vbs_str = vbs_path.to_string_lossy();
-            run_windows_hidden("wscript", &["//B", "//NoLogo", &vbs_str]);
+            run_windows_hidden(windows_tool("wscript"), &["//B", "//NoLogo", &vbs_str]);
             let _ = std::fs::remove_file(&vbs_path);
         }
     }
@@ -553,7 +611,7 @@ pub fn perform_uninstall(destination: &Path, platform: &str) -> Result<(), Strin
         let _ = std::fs::remove_dir(destination);
         if platform == "windows-x64" {
             run_windows_hidden(
-                "reg",
+                windows_tool("reg"),
                 &[
                     "delete",
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Gulpsuite",
@@ -981,6 +1039,52 @@ impl eframe::App for SetupWizard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_running_binary_is_moved_aside_so_the_new_one_can_be_written() {
+        // Windows refuses to open a running exe for writing but does allow renaming it, so the
+        // in-app update must rename first. The same sequence works on every platform.
+        let dir = std::env::temp_dir().join(format!("gulp-move-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("gulpsuite.exe");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::write(dir.join("gulpsuite.exe.old"), b"older").unwrap();
+
+        move_aside(&target);
+        assert!(!target.exists(), "the name is free for the new binary");
+        assert_eq!(std::fs::read(dir.join("gulpsuite.exe.old")).unwrap(), b"old", "a previous .old is replaced");
+        // Once the new binary is written the old copy is cleared away.
+        std::fs::write(&target, b"new").unwrap();
+        discard_aside(&target);
+        assert!(!dir.join("gulpsuite.exe.old").exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        // Nothing to move is not an error.
+        move_aside(&dir.join("absent.exe"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_uninstall_command_names_its_own_folder_and_survives_spaces() {
+        let cmd = uninstall_command(
+            Path::new(r"D:\Tools\My Apps\Gulpsuite\Uninstall.exe"),
+            Path::new(r"D:\Tools\My Apps\Gulpsuite"),
+        );
+        assert_eq!(
+            cmd,
+            r#""D:\Tools\My Apps\Gulpsuite\Uninstall.exe" --uninstall --prefix "D:\Tools\My Apps\Gulpsuite""#
+        );
+    }
+
+    #[test]
+    fn windows_tools_are_taken_from_system32_not_the_download_folder() {
+        assert_eq!(
+            system_tool(Some(std::ffi::OsStr::new(r"C:\Windows")), "tar"),
+            PathBuf::from(r"C:\Windows").join("System32").join("tar.exe")
+        );
+        // Without SystemRoot the standard location is still used, never a bare name.
+        assert_eq!(system_tool(None, "reg"), PathBuf::from(r"C:\Windows").join("System32").join("reg.exe"));
+    }
 
     #[test]
     fn native_installer_installs_and_uninstalls_preserving_user_sentinel() {

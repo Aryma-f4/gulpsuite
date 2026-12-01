@@ -7,19 +7,35 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to upload installers to (e.g. v0.1.2)'
+        description: 'Release tag to upload installers to (e.g. v0.2.6); must match engine/Cargo.toml'
         required: true
-        default: 'v0.1.2'
 
 concurrency:
   group: release-${{ github.event.inputs.tag || github.ref_name }}
-  cancel-in-progress: true
+  # Queue rather than cancel: cancelling mid-upload leaves a release with some installers replaced.
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
+  check-version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag must match the version being built
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' engine/Cargo.toml | head -n 1)"
+          # A mismatch would publish installers of one version under another tag, and the in-app
+          # updater would then offer the same install again on every check.
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::Tag $TAG does not match engine/Cargo.toml version $VERSION (expected v$VERSION)"
+            exit 1
+          fi
+
   build-installers:
+    needs: check-version
     strategy:
       fail-fast: false
       matrix:
@@ -83,7 +99,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Gulpsuite $TAG — Gulp it before burp" --generate-notes || true
+          # Created as a draft: the in-app updater reads releases/latest, which skips drafts, so users
+          # never see a release while some platforms are still building. `publish` makes it live.
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --title "Gulpsuite $TAG — Gulp it before burp" --generate-notes || true
           for f in dist/*.dmg dist/*.pkg dist/*-setup.exe dist/*-setup.run dist/*.AppImage dist/*.pkg.tar.gz dist/*.deb dist/*.sha256; do
             if [ -f "$f" ]; then
               for attempt in 1 2 3; do
@@ -91,3 +109,15 @@ jobs:
               done
             fi
           done
+
+  publish:
+    # Runs only when every platform built and uploaded, so a published release is never missing one.
+    needs: build-installers
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false --latest

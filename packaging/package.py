@@ -19,6 +19,28 @@ chromium = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chromium)
 
 
+def root_owned(info):
+    """tarfile filter: record every member as root-owned.
+
+    The .run installer and the Arch package are extracted by root, and tar/pacman keep the
+    recorded owner. Without this the files would belong to the CI runner's uid, which on many
+    machines is a real (second) user who could then swap binaries that root and others run.
+    """
+    info.uid = info.gid = 0
+    info.uname = info.gname = 'root'
+    return info
+
+
+def macos_host_architecture(artifact_name):
+    """The single CPU architecture a macOS pkg may install on, from its file name."""
+    name = str(artifact_name)
+    if '-macos-arm64' in name:
+        return 'arm64'
+    if '-macos-x64' in name:
+        return 'x86_64'
+    raise ValueError(f'not a macOS installer name: {name}')
+
+
 def validate_stage(stage, platform):
     entry = json.loads((stage / 'resources/chromium-manifest.json').read_text())
     if entry['platform'] != platform:
@@ -177,7 +199,7 @@ __GULPSUITE_ARCHIVE_BELOW__
         with tarfile.open(tar_path, 'w:gz') as archive:
             app_dir = layout / 'opt/gulpsuite'
             for item in sorted(app_dir.iterdir()):
-                archive.add(item, arcname=item.name)
+                archive.add(item, arcname=item.name, filter=root_owned)
         with artifact.open('xb') as out:
             out.write(header)
             out.write(tar_path.read_bytes())
@@ -299,7 +321,7 @@ def build_linux_appimage(layout, artifact, version):
         tar_path = tmp_path / 'appdir.tar.gz'
         with tarfile.open(tar_path, 'w:gz') as archive:
             for item in sorted(appdir.iterdir()):
-                archive.add(item, arcname=item.name)
+                archive.add(item, arcname=item.name, filter=root_owned)
         with artifact.open('xb') as out:
             out.write(elf_hdr)
             out.write(tar_path.read_bytes())
@@ -339,9 +361,9 @@ def build_arch_pkg(layout, artifact, version):
         )
         (pkg_root / '.PKGINFO').write_text(pkginfo)
         with tarfile.open(artifact, 'w:gz') as archive:
-            archive.add(pkg_root / '.PKGINFO', arcname='.PKGINFO')
+            archive.add(pkg_root / '.PKGINFO', arcname='.PKGINFO', filter=root_owned)
             for sub in ['opt', 'usr']:
-                archive.add(pkg_root / sub, arcname=sub)
+                archive.add(pkg_root / sub, arcname=sub, filter=root_owned)
     return artifact
 
 
@@ -386,7 +408,7 @@ def build_macos_pkg(layout, artifact, version, scratch):
         f'  <title>Gulpsuite {version}</title>\n'
         '  <welcome file="welcome.html" mime-type="text/html"/>\n'
         '  <conclusion file="conclusion.html" mime-type="text/html"/>\n'
-        '  <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>\n'
+        f'  <options customize="never" require-scripts="false" hostArchitectures="{macos_host_architecture(artifact.name)}"/>\n'
         '  <domains enable_anyone="true" enable_currentUserHome="true" enable_localSystem="true"/>\n'
         '  <choices-outline><line choice="default"><line choice="net.gulpsuite.app.pkg"/></line></choices-outline>\n'
         '  <choice id="default"/>\n'

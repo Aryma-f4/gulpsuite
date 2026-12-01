@@ -126,26 +126,80 @@ pub fn select_installer_asset(assets: &[ReleaseAsset], platform: &str) -> Option
         "macos-arm64" => &["-macos-arm64-setup.pkg", "-macos-arm64.dmg"],
         "macos-x64" => &["-macos-x64-setup.pkg", "-macos-x64.dmg"],
         "windows-x64" => &["-windows-x64-setup.exe"],
-        "linux-x64" if std::env::var_os("APPIMAGE").is_some() => &[
-            "-x86_64.appimage",
-            "-linux-x64-setup.run",
-            "_amd64.deb",
-            "-x86_64.pkg.tar.gz",
-        ],
-        "linux-x64" => &[
-            "-linux-x64-setup.run",
-            "-x86_64.appimage",
-            "_amd64.deb",
-            "-x86_64.pkg.tar.gz",
-        ],
+        "linux-x64" => return linux_installer_asset(assets, detect_linux_install()),
         _ => return None,
     };
-    preferences.iter().find_map(|suffix| {
+    first_matching(assets, preferences)
+}
+
+fn first_matching(assets: &[ReleaseAsset], suffixes: &[&str]) -> Option<ReleaseAsset> {
+    suffixes.iter().find_map(|suffix| {
         assets
             .iter()
             .find(|a| safe_asset_name(&a.name) && a.name.to_ascii_lowercase().ends_with(suffix))
             .cloned()
     })
+}
+
+/// How the running Linux copy of Gulpsuite was installed. An update has to arrive in the same
+/// form, or it is installed beside the old copy instead of replacing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinuxInstall {
+    /// Running from an AppImage (`$APPIMAGE` is set).
+    AppImage,
+    /// Installed by dpkg from the `.deb`.
+    Deb,
+    /// Installed by pacman from the Arch package.
+    Pacman,
+    /// Unpacked by the self-extracting `.run` installer, or anything unrecognised.
+    Portable,
+}
+
+/// Works out how this copy was installed, from the environment and the package databases.
+pub fn detect_linux_install() -> LinuxInstall {
+    if std::env::var_os("APPIMAGE").is_some() {
+        return LinuxInstall::AppImage;
+    }
+    if std::path::Path::new("/var/lib/dpkg/info/gulpsuite.list").is_file() {
+        return LinuxInstall::Deb;
+    }
+    let pacman_owned = std::fs::read_dir("/var/lib/pacman/local").is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                // pacman names each record `<pkgname>-<pkgver>-<pkgrel>`.
+                name.strip_prefix("gulpsuite-").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+            })
+        })
+    });
+    if pacman_owned {
+        return LinuxInstall::Pacman;
+    }
+    LinuxInstall::Portable
+}
+
+/// The Linux installer for an install of the given kind: its own package type first, then the
+/// portable forms, so a release missing that type still offers something that works.
+pub fn linux_installer_asset(assets: &[ReleaseAsset], install: LinuxInstall) -> Option<ReleaseAsset> {
+    let preferences: &[&str] = match install {
+        LinuxInstall::AppImage => &["-x86_64.appimage", "-linux-x64-setup.run", "_amd64.deb", "-x86_64.pkg.tar.gz"],
+        LinuxInstall::Deb => &["_amd64.deb", "-linux-x64-setup.run", "-x86_64.appimage"],
+        LinuxInstall::Pacman => &["-x86_64.pkg.tar.gz", "-linux-x64-setup.run", "-x86_64.appimage"],
+        LinuxInstall::Portable => &["-linux-x64-setup.run", "-x86_64.appimage", "_amd64.deb", "-x86_64.pkg.tar.gz"],
+    };
+    first_matching(assets, preferences)
+}
+
+/// Removes earlier `update-*` staging folders from the updater's own download directory. Each holds
+/// a whole installer (hundreds of MB), and nothing else cleans them up. Returns how many went;
+/// a folder still in use (a running Windows setup) fails to delete and is left for next time.
+pub fn clear_stale_downloads(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| entry.file_name().to_str().is_some_and(|name| name.starts_with("update-")))
+        .filter(|entry| std::fs::remove_dir_all(entry.path()).is_ok())
+        .count()
 }
 
 /// Finds the `.sha256` companion asset for `installer_name`, if published on the release.
@@ -526,6 +580,7 @@ pub async fn download_and_verify_release(
     }
 
     let dest_dir = dest_dir.to_path_buf();
+    clear_stale_downloads(&dest_dir);
     let out_path =
         tokio::task::spawn_blocking(move || stage_installer(&dest_dir, &asset.name, &bytes))
             .await
@@ -649,6 +704,18 @@ pub fn relaunch_current_executable() -> Result<(), String> {
     std::process::exit(0);
 }
 
+/// Arguments for the Windows setup during an in-app update: install silently, into the folder
+/// the running copy lives in (`install_dir`), so the update replaces that copy instead of creating
+/// a second one in the default folder.
+pub fn windows_setup_args(install_dir: Option<&Path>) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec!["--install".into(), "--yes".into()];
+    if let Some(dir) = install_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        args.push("--prefix".into());
+        args.push(dir.as_os_str().to_owned());
+    }
+    args
+}
+
 /// Launches the downloaded native installer (`-setup.pkg` / `.dmg` on macOS, `-setup.exe` on Windows,
 /// `-setup.run` / `.AppImage` / `.deb` on Linux). Replaces an existing portable AppImage atomically.
 pub fn launch_installer(installer_path: &Path) -> Result<String, String> {
@@ -688,9 +755,8 @@ pub fn launch_installer(installer_path: &Path) -> Result<String, String> {
             return Err(format!("Unsupported Windows installer: {name}"));
         }
         let mut cmd = std::process::Command::new(installer_path);
-        if name.contains("setup") {
-            cmd.arg("--install").arg("--yes");
-        }
+        let current = std::env::current_exe().ok();
+        cmd.args(windows_setup_args(current.as_deref().and_then(Path::parent)));
         cmd.spawn()
             .map_err(|e| format!("Failed to launch Windows setup {}: {e}", name))?;
         return Ok(format!(
@@ -777,6 +843,67 @@ fn replace_portable_appimage(current: &Path, installer: &Path) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn linux_release() -> Vec<ReleaseAsset> {
+        [
+            "Gulpsuite-0.2.7-linux-x64-setup.run",
+            "Gulpsuite-0.2.7-x86_64.AppImage",
+            "gulpsuite_0.2.7_amd64.deb",
+            "gulpsuite-0.2.7-1-x86_64.pkg.tar.gz",
+        ]
+        .into_iter()
+        .map(|name| ReleaseAsset { name: name.into(), browser_download_url: format!("https://example.test/{name}"), size: 1 })
+        .collect()
+    }
+
+    #[test]
+    fn the_windows_update_installs_over_the_running_copy() {
+        let dir = Path::new(r"D:\Tools\Gulpsuite");
+        let args: Vec<String> = windows_setup_args(Some(dir)).into_iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["--install", "--yes", "--prefix", r"D:\Tools\Gulpsuite"]);
+        // Without a known location the setup falls back to its default folder.
+        let args: Vec<String> = windows_setup_args(None).into_iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["--install", "--yes"]);
+    }
+
+    #[test]
+    fn a_linux_install_is_updated_with_the_package_type_it_came_from() {
+        let assets = linux_release();
+        let pick = |install: LinuxInstall| linux_installer_asset(&assets, install).map(|a| a.name);
+        // A dpkg-managed install must get the .deb, or the update lands beside it as a second copy.
+        assert_eq!(pick(LinuxInstall::Deb).as_deref(), Some("gulpsuite_0.2.7_amd64.deb"));
+        assert_eq!(pick(LinuxInstall::Pacman).as_deref(), Some("gulpsuite-0.2.7-1-x86_64.pkg.tar.gz"));
+        assert_eq!(pick(LinuxInstall::AppImage).as_deref(), Some("Gulpsuite-0.2.7-x86_64.AppImage"));
+        assert_eq!(pick(LinuxInstall::Portable).as_deref(), Some("Gulpsuite-0.2.7-linux-x64-setup.run"));
+    }
+
+    #[test]
+    fn a_package_install_without_its_package_type_falls_back_instead_of_failing() {
+        let assets: Vec<_> = linux_release().into_iter().filter(|a| !a.name.ends_with(".deb")).collect();
+        assert_eq!(
+            linux_installer_asset(&assets, LinuxInstall::Deb).map(|a| a.name).as_deref(),
+            Some("Gulpsuite-0.2.7-linux-x64-setup.run")
+        );
+    }
+
+    #[test]
+    fn old_update_downloads_are_cleared_before_a_new_one_is_staged() {
+        let root = std::env::temp_dir().join(format!("gulp-updater-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("update-1-old")).unwrap();
+        std::fs::write(root.join("update-1-old/Gulpsuite-0.2.5-windows-x64-setup.exe"), b"old").unwrap();
+        // Something else living in the folder is not ours to delete.
+        std::fs::write(root.join("notes.txt"), b"keep").unwrap();
+        std::fs::create_dir_all(root.join("unrelated")).unwrap();
+
+        let removed = clear_stale_downloads(&root);
+        assert_eq!(removed, 1);
+        assert!(!root.join("update-1-old").exists());
+        assert!(root.join("notes.txt").exists() && root.join("unrelated").exists());
+        // A missing folder is not an error.
+        assert_eq!(clear_stale_downloads(&root.join("absent")), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn semver_comparison_handles_v_prefixes_and_prereleases() {

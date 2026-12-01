@@ -666,6 +666,20 @@ pub fn all_checks() -> Vec<Check> {
     ]
 }
 
+/// The display names of every active vulnerability check, in the order `all_checks` returns them.
+pub fn all_check_names() -> Vec<&'static str> {
+    all_checks().iter().map(|check| check.name).collect()
+}
+
+/// The active checks whose name is in `enabled`. An empty set selects none, so the caller can let
+/// an operator scan for only the vulnerability classes they picked (GitHub issue #3).
+pub fn checks_named(enabled: &std::collections::BTreeSet<String>) -> Vec<Check> {
+    all_checks()
+        .into_iter()
+        .filter(|check| enabled.contains(check.name))
+        .collect()
+}
+
 /// Runs one check against one response and turns a signal into a finding.
 pub fn evaluate(check: &Check, url: &str, parameter: &str, payload: &str, response: &Response) -> Option<Finding> {
     // A finding must come from one of this check's own payloads; otherwise any echoed value
@@ -1090,6 +1104,22 @@ pub async fn audit_origin_cve_probes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_named_selects_only_the_requested_vulnerability_classes() {
+        use std::collections::BTreeSet;
+        let all = all_check_names();
+        assert!(all.contains(&"SQL injection") && all.contains(&"Cross-site scripting (reflected)"));
+        assert_eq!(checks_named(&all.iter().map(|s| s.to_string()).collect()).len(), all.len());
+
+        let pick: BTreeSet<String> = ["SQL injection", "Open redirect"].iter().map(|s| s.to_string()).collect();
+        let names: Vec<_> = checks_named(&pick).into_iter().map(|c| c.name).collect();
+        assert_eq!(names, vec!["SQL injection", "Open redirect"]);
+
+        assert!(checks_named(&BTreeSet::new()).is_empty(), "no class selected runs nothing");
+        let unknown: BTreeSet<String> = ["Made up"].iter().map(|s| s.to_string()).collect();
+        assert!(checks_named(&unknown).is_empty());
+    }
     use crate::scanner::http::parse_response;
 
     fn body(raw: &str) -> Response {
