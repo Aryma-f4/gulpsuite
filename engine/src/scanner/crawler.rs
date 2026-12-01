@@ -304,6 +304,7 @@ pub async fn crawl(
     scope: &Scope,
     proxy: &Proxy,
     on_progress: &(dyn Fn(Progress) + Send + Sync),
+    gate: &crate::scanner::pause::PauseGate,
 ) -> Coverage {
     let mut coverage = Coverage::default();
     if !scope.allows(seed) {
@@ -341,6 +342,10 @@ pub async fn crawl(
         else {
             continue;
         };
+        // A paused scan fetches nothing, crawl included.
+        gate.wait().await;
+        // A paused scan fetches nothing, crawl included.
+        gate.wait().await;
         let response_text = match proxy.one_shot_secure(&host, port, &raw, tls, 15_000).await {
             Ok((_, text)) => text,
             Err(_) => continue,
@@ -577,11 +582,12 @@ mod tests {
         let (proxy, _events) = Proxy::new();
         let scope = Scope::for_host("example.com");
         let seen = std::sync::Mutex::new(Vec::new());
+        let gate = crate::scanner::pause::PauseGate::new();
         let coverage = crawl("http://other.test/", &scope, &proxy, &|event| {
             if let Progress::Skipped { url, .. } = event {
                 seen.lock().unwrap().push(url);
             }
-        })
+        }, &gate)
         .await;
         assert!(coverage.pages.is_empty());
         assert!(coverage.findings.is_empty());

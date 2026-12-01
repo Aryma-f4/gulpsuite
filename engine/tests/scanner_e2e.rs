@@ -557,6 +557,7 @@ async fn the_crawler_walks_links_and_stays_in_scope() {
                 watcher.lock().unwrap().push(url);
             }
         },
+        &gulpsuite::scanner::pause::PauseGate::new(),
     )
     .await;
 
@@ -725,4 +726,26 @@ async fn a_paused_scan_sends_no_requests() {
     let finished = tokio::time::timeout(std::time::Duration::from_secs(20), task).await;
     assert!(finished.is_ok(), "the scan finishes once resumed");
     assert!(hits.load(Ordering::SeqCst) > 0, "resuming lets probes through");
+}
+
+#[tokio::test]
+async fn a_paused_crawl_fetches_nothing() {
+    use std::sync::atomic::Ordering;
+    let (port, hits) = start_counting_origin().await;
+    let (proxy, _e) = Proxy::new();
+    let gate = gulpsuite::scanner::pause::PauseGate::new();
+    gate.pause();
+    let scope = Scope::for_host("127.0.0.1");
+    let g = gate.clone();
+    let task = tokio::spawn(async move {
+        crawler::crawl(&format!("http://127.0.0.1:{port}/"), &scope, &proxy, &|_| {}, &g).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "a paused crawl must fetch nothing");
+    gate.resume();
+    let coverage = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+        .await
+        .expect("crawl finishes once resumed")
+        .unwrap();
+    assert!(coverage.requests_made > 0 && hits.load(Ordering::SeqCst) > 0);
 }

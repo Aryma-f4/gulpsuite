@@ -3588,6 +3588,9 @@ pub(crate) fn start(app: &mut App) {
     app.panels.scanner.host = host.clone();
     app.panels.scanner.findings.clear();
     app.panels.scanner.pages.clear();
+    // A new scan starts from zero: no previous scan's totals or audit rows.
+    app.panels.scanner.live_counters = Counters::default();
+    app.panels.scanner.audit_items.clear();
     app.panels.scanner.running = true;
     app.panels.scanner.completed_steps = 0;
     app.panels.scanner.total_steps = app.panels.scanner.max_pages.max(1);
@@ -3634,7 +3637,8 @@ pub(crate) fn start(app: &mut App) {
     let profile = crate::scanner::profile::ScanProfile::for_tier(
         crate::scanner::profile::tier_from_preset(audit_preset),
     );
-    // The gate every probe waits on; a fresh gate is never paused here (Task 10 wires Pause/Resume).
+    // The gate every request of this scan (crawl, login, origin/nuclei probes, audit) waits on;
+    // the Dashboard Pause/Resume commands toggle it.
     let pause_gate = app.panels.scanner.pause_gate.clone();
     let concurrency = app.panels.scanner.resource_pool_concurrency.clamp(1, 32);
     let delay_ms = app.panels.scanner.resource_pool_delay_ms;
@@ -3699,7 +3703,7 @@ pub(crate) fn start(app: &mut App) {
                     }
                 };
                 let coverage =
-                    crate::scanner::crawler::crawl(start_url, &u_scope, &proxy, &on_progress)
+                    crate::scanner::crawler::crawl(start_url, &u_scope, &proxy, &on_progress, &pause_gate)
                         .await;
                 if coverage.pages.is_empty() {
                     let tls = start_url.starts_with("https://");
@@ -3731,6 +3735,7 @@ pub(crate) fn start(app: &mut App) {
                         "POST /login HTTP/1.1\r\nHost: {u_host}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
+                    pause_gate.wait().await;
                     let _ = proxy
                         .one_shot_secure(&u_host, port, &login_req, tls, 5_000)
                         .await;
@@ -3812,7 +3817,7 @@ pub(crate) fn start(app: &mut App) {
                 // Phase 1: Origin-level high-impact CVE & exposure probes + active Nuclei YAML templates
                 for start_url in &target_urls {
                     let mut origin_cves =
-                        crate::scanner::active::audit_origin_cve_probes(start_url, &pages, &proxy)
+                        crate::scanner::active::audit_origin_cve_probes(start_url, &pages, &proxy, &pause_gate)
                             .await;
                     for bchk in &active_bchecks {
                         if crate::scanner::nuclei::is_nuclei_template(&bchk.script) {
@@ -3821,7 +3826,7 @@ pub(crate) fn start(app: &mut App) {
                             {
                                 origin_cves.extend(
                                     crate::scanner::nuclei::execute_template_active(
-                                        &tmpl, start_url, &proxy,
+                                        &tmpl, start_url, &proxy, &pause_gate,
                                     )
                                     .await,
                                 );
@@ -3897,6 +3902,7 @@ pub(crate) fn start(app: &mut App) {
                         )));
                         continue;
                     };
+                    pause_gate.wait().await;
                     let Ok((resp_code, body_text)) =
                         proxy.one_shot_secure(&host, port, &raw, tls, 8_000).await
                     else {
@@ -4154,4 +4160,40 @@ pub enum RuleOutcome {
     Issue,
     SkippedByThreshold,
     Error,
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    #[test]
+    fn a_new_scan_starts_from_zero_counters_and_audit_rows() {
+        let mut app = App::with_context(&egui::Context::default());
+        app.panels.scanner.live_counters = Counters { requests: 77, network_errors: 5, findings: 3 };
+        app.panels.scanner.upsert_audit_item(AuditItemUpdate {
+            url: "http://old.test/a".into(),
+            host: "http://old.test".into(),
+            path: "/a".into(),
+            insertion_points: 1,
+            rules_run: 1,
+            rules_total: 1,
+            requests: 9,
+            network_errors: 0,
+            issues: 0,
+            status: AuditStatus::Done,
+            rule_results: Vec::new(),
+        });
+        assert_eq!(app.panels.scanner.audit_items.len(), 1);
+        app.panels.scanner.seed = "http://127.0.0.1:1/".into();
+        app.panels.scanner.urls_to_scan = "http://127.0.0.1:1/".into();
+        start(&mut app);
+        assert_eq!(app.panels.scanner.live_counters.requests, 0, "old request total carried over");
+        assert_eq!(app.panels.scanner.live_counters.network_errors, 0);
+        assert!(
+            app.panels.scanner.audit_items.iter().all(|i| i.url != "http://old.test/a"),
+            "stale audit rows must be cleared at scan start"
+        );
+        app.panels.scanner.pause_gate.resume();
+        app.panels.scanner.running = false;
+    }
 }

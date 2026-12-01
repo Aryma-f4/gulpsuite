@@ -2187,14 +2187,17 @@ fn apply_command(app: &mut App, command: DashboardCommand) {
                     app.status = "Task resumed".into();
                 }
                 Err(_) if scan_scope.is_some() => {
-                    // Restart a completed/cancelled scan task when its toggle switch is clicked
-                    if let Some(scope) = scan_scope {
-                        if !scope.trim().is_empty() && scope.starts_with("http") {
-                            app.panels.scanner.seed = scope.clone();
-                            app.panels.scanner.urls_to_scan = scope;
+                    // Restart a completed/cancelled scan task when its toggle switch is clicked,
+                    // but never spawn a second scan beside a live one.
+                    if !(app.panels.scanner.running && app.scanner_updates.is_some()) {
+                        if let Some(scope) = scan_scope {
+                            if !scope.trim().is_empty() && scope.starts_with("http") {
+                                app.panels.scanner.seed = scope.clone();
+                                app.panels.scanner.urls_to_scan = scope;
+                            }
                         }
+                        super::scanner::start(app);
                     }
-                    super::scanner::start(app);
                 }
                 Err(error) => app.status = error.to_string(),
             }

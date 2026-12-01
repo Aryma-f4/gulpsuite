@@ -1590,6 +1590,7 @@ pub async fn audit_origin_cve_probes(
     seed_url: &str,
     pages: &[(String, u16)],
     proxy: &crate::proxy::Proxy,
+    gate: &crate::scanner::pause::PauseGate,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     let Some((scheme, rest)) = seed_url.split_once("://") else {
@@ -1604,6 +1605,7 @@ pub async fn audit_origin_cve_probes(
     else {
         return findings;
     };
+    gate.wait().await;
     let baseline_resp = proxy
         .one_shot_secure(&host, port, &base_req, tls, 6_000)
         .await
@@ -1619,6 +1621,7 @@ pub async fn audit_origin_cve_probes(
              x-middleware-subrequest: middleware:middleware:middleware:middleware:middleware\r\n\
              Connection: close\r\n\r\n"
         );
+        gate.wait().await;
         if let Ok((code, text)) = proxy.one_shot_secure(&host, port, &bypass_req, tls, 6_000).await
         {
             let resp = crate::scanner::http::parse_response(&text);
@@ -1685,6 +1688,7 @@ pub async fn audit_origin_cve_probes(
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
         );
+        gate.wait().await;
         if let Ok((code, text)) = proxy.one_shot_secure(&host, port, &req, tls, 5_000).await {
             if code == 200 {
                 let resp = crate::scanner::http::parse_response(&text);

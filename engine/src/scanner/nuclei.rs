@@ -1934,6 +1934,7 @@ pub async fn execute_template_active(
     tmpl: &NucleiTemplate,
     base_url: &str,
     proxy: &crate::proxy::Proxy,
+    gate: &crate::scanner::pause::PauseGate,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     let Some((scheme, rest)) = base_url.split_once("://") else {
@@ -2007,6 +2008,7 @@ pub async fn execute_template_active(
         }
 
         for (req_url, raw_wire) in raw_payloads {
+            gate.wait().await;
             let started = std::time::Instant::now();
             let Ok((_, resp_text)) = proxy
                 .one_shot_secure(&host, port, &raw_wire, tls, 6_000)
