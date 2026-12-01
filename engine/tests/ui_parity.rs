@@ -1988,3 +1988,49 @@ fn the_scanner_panel_tracks_live_audit_items() {
     assert_eq!(items[0].rules_run, 3);
     assert!(items[1].url.ends_with("/y"));
 }
+
+#[test]
+fn audit_items_show_live_rule_progress() {
+    use gulpsuite::ui::panels::scanner::{AuditItemUpdate, AuditStatus, RuleOutcome, RuleResult};
+    let mut h = harness(false, 1440.0);
+    let mk = |url: &str, path: &str, status, run, results| AuditItemUpdate {
+        url: url.into(),
+        host: "http://live.test".into(),
+        path: path.into(),
+        insertion_points: 4,
+        rules_run: run,
+        rules_total: 5,
+        requests: 17,
+        network_errors: 1,
+        issues: 2,
+        status,
+        rule_results: results,
+    };
+    let rr = |name: &str, requests, outcome| RuleResult { id: "r", name: name.into(), requests, outcome };
+    h.state_mut().apply_audit_item(mk(
+        "http://live.test/a", "/a", AuditStatus::Auditing, 3,
+        vec![
+            rr("Reflected XSS probe", 6, RuleOutcome::Issue),
+            rr("SQL injection probe", 8, RuleOutcome::NoIssue),
+            rr("Open redirect probe", 3, RuleOutcome::SkippedByThreshold),
+        ],
+    ));
+    h.state_mut().apply_audit_item(mk("http://live.test/b", "/b", AuditStatus::Skipped, 0, vec![]));
+    let scan = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan).unwrap().id;
+    h.state_mut().workspace.tasks.select(scan).unwrap();
+    h.state_mut().view = 1;
+    h.run();
+    assert!(h.query_by_label("Rules").is_some(), "Rules column header");
+    assert!(h.query_by_label("Passive phases").is_none(), "hard-coded phase columns are gone");
+    assert!(h.query_by_label("3/5").is_some(), "live Rules cell");
+    assert!(h.query_by_label("Auditing").is_some());
+    assert!(h.query_by_label("Skipped").is_some(), "skipped rows read Skipped, not in progress");
+    assert!(h.query_by_label("0/5").is_some());
+    h.get_by_label("/a").click();
+    h.run();
+    h.get_all_by_label("Rules").last().unwrap().click();
+    h.run();
+    for cell in ["Reflected XSS probe", "SQL injection probe", "Issue", "No issue", "Skipped by threshold"] {
+        assert!(h.query_by_label(cell).is_some(), "missing rule cell: {cell}");
+    }
+}

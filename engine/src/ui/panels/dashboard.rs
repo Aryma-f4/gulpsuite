@@ -40,7 +40,7 @@ struct TaskViews {
     audit_search: String,
     /// Position of the selected audit item in the unfiltered list.
     audit_item: Option<usize>,
-    /// 0 Base request, 1 Base response, 2 Insertion points.
+    /// 0 Base request, 1 Base response, 2 Insertion points, 3 Rules.
     audit_tab: usize,
     /// Inspector side panel beside the base request / response.
     inspector_split: f32,
@@ -1267,10 +1267,14 @@ struct AuditRow<'a> {
     path: String,
     url: String,
     status: String,
-    /// Completed phase counts, drawn as numbered circles.
-    phases: [u8; 3],
+    /// Live audit progress as `(rules_run, rules_total)`; `None` when no audit data exists yet.
+    rules: Option<(usize, usize)>,
+    /// Insertion points counted by the audit; `None` derives them from the base request.
+    insertion_points: Option<usize>,
     issues: usize,
-    requests: usize,
+    requests: u64,
+    errors: u64,
+    rule_results: &'a [crate::ui::panels::scanner::RuleResult],
     tx: Option<&'a crate::ui::app::Transaction>,
 }
 
@@ -1432,22 +1436,51 @@ fn audit_items(app: &mut App, ui: &mut Ui, task: &Task) {
         *issue_counts.entry(issue.url.as_str()).or_default() += 1;
     }
     let mut rows: Vec<AuditRow> = Vec::new();
-    if task.kind == TaskKind::Scan && !scanner.pages.is_empty() {
-        for (index, (url, code)) in scanner.pages.iter().enumerate() {
+    if task.kind == TaskKind::Scan && (!scanner.audit_items.is_empty() || !scanner.pages.is_empty()) {
+        use crate::ui::panels::scanner::AuditStatus;
+        // Live per-address audit data wins; a crawled page without one yet falls back to its page row.
+        for item in &scanner.audit_items {
+            rows.push(AuditRow {
+                index: rows.len(),
+                host: item.host.clone(),
+                path: item.path.clone(),
+                url: item.url.clone(),
+                status: match item.status {
+                    AuditStatus::Queued => "Queued",
+                    AuditStatus::Auditing => "Auditing",
+                    AuditStatus::Done => "Done",
+                    AuditStatus::Skipped => "Skipped",
+                }
+                .into(),
+                rules: Some((item.rules_run, item.rules_total)),
+                insertion_points: Some(item.insertion_points),
+                issues: item.issues,
+                requests: item.requests,
+                errors: item.network_errors,
+                rule_results: &item.rule_results,
+                tx: log.iter().rev().find(|tx| tx.target == item.url),
+            });
+        }
+        for (url, code) in scanner.pages.iter() {
+            if scanner.audit_items.iter().any(|item| &item.url == url) {
+                continue;
+            }
             let host = url
                 .split_once("://")
                 .map(|(scheme, rest)| format!("{scheme}://{}", rest.split('/').next().unwrap_or(rest)))
                 .unwrap_or_else(|| url.clone());
             rows.push(AuditRow {
-                index,
+                index: rows.len(),
                 host,
                 path: crate::scanner::http::path_of(url),
                 url: url.clone(),
                 status: if scanner.running { format!("In progress ({code})") } else { format!("Done ({code})") },
-                phases: [2, if scanner.active_checks { 5 } else { 0 }, 3],
+                rules: None,
+                insertion_points: None,
                 issues: scanner.findings.iter().filter(|finding| &finding.url == url).count(),
-                // A scan does not count its requests per page, so the cell stays empty.
                 requests: 0,
+                errors: 0,
+                rule_results: &[],
                 tx: log.iter().rev().find(|tx| &tx.target == url),
             });
         }
@@ -1460,9 +1493,12 @@ fn audit_items(app: &mut App, ui: &mut Ui, task: &Task) {
                 path: tx.path_and_query(),
                 url: tx.target.clone(),
                 status: "Done".into(),
-                phases: [2, 0, 0],
+                rules: None,
+                insertion_points: None,
                 issues: issue_counts.get(tx.target.as_str()).copied().unwrap_or(0),
                 requests: 1,
+                errors: 0,
+                rule_results: &[],
                 tx: Some(tx),
             });
         }
@@ -1478,28 +1514,31 @@ fn audit_items(app: &mut App, ui: &mut Ui, task: &Task) {
         let selected = rows.iter().position(|row| Some(row.index) == state.audit_item);
         let available = ui.available_height();
         let height = if selected.is_some() { available * 0.45 } else { available - 4.0 };
-        let circle = theme.color("palette.secondary.core");
+        let bar_fill = theme.color("palette.secondary.core");
+        let bar_back = theme.color("ui.background.3");
         let (picked, _) = task_table(ui, theme, "task-audit-items",
-            &[("#", 40.0), ("Host", 190.0), ("URL", 250.0), ("Status", 80.0), ("Passive phases", 95.0),
-                ("Active phases", 100.0), ("JavaScript phases", 115.0), ("Issues", 55.0),
-                ("Requests", 65.0), ("Insertion points", 100.0)],
+            &[("#", 40.0), ("Host", 190.0), ("URL", 250.0), ("Status", 80.0), ("Insertion points", 100.0),
+                ("Rules", 90.0), ("Issues", 55.0), ("Requests", 65.0), ("Errors", 55.0)],
             rows.len(), height.max(100.0), selected, None,
             |i| {
                 let row = &rows[i];
-                let points = insertion_points(&row.url, row.tx.map_or("", |tx| tx.request.as_str())).len();
+                let points = row.insertion_points.unwrap_or_else(||
+                    insertion_points(&row.url, row.tx.map_or("", |tx| tx.request.as_str())).len());
                 let count = |n: usize| if n == 0 { String::new() } else { n.to_string() };
+                let rules = row.rules.map_or_else(String::new, |(run, total)| format!("{run}/{total}"));
                 vec![(row.index + 1).to_string(), row.host.clone(), row.path.clone(), row.status.clone(),
-                    String::new(), String::new(), String::new(), count(row.issues),
-                    count(row.requests), points.to_string()]
+                    points.to_string(), rules, count(row.issues), count(row.requests as usize),
+                    count(row.errors as usize)]
             },
             &mut |painter, r, col, cell| {
-                if let Some(done) = col.checked_sub(4).and_then(|phase| rows[r].phases.get(phase)) {
-                    for n in 0..*done {
-                        let centre = egui::pos2(cell.left() + 12.0 + f32::from(n) * 17.0, cell.center().y);
-                        painter.circle_filled(centre, 6.5, circle);
-                        painter.text(centre, egui::Align2::CENTER_CENTER, (n + 1).to_string(),
-                            FontId::proportional(9.0), Color32::WHITE);
-                    }
+                // A thin progress bar along the bottom of the Rules cell.
+                if let (5, Some((run, total))) = (col, rows[r].rules) {
+                    let track = egui::Rect::from_min_size(
+                        egui::pos2(cell.left() + 5.0, cell.bottom() - 4.0), Vec2::new(cell.width() - 10.0, 2.0));
+                    painter.rect_filled(track, 0.0, bar_back);
+                    let frac = if total == 0 { 0.0 } else { (run as f32 / total as f32).min(1.0) };
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(track.min, Vec2::new(track.width() * frac, 2.0)), 0.0, bar_fill);
                 }
                 0.0
             },
@@ -1508,12 +1547,38 @@ fn audit_items(app: &mut App, ui: &mut Ui, task: &Task) {
         if let Some(row) = rows.iter().find(|row| Some(row.index) == state.audit_item) {
             ui.add_space(8.0);
             detail_frame(ui, theme, |ui| {
-                pane_tabs(ui, theme, &["Base request", "Base response", "Insertion points"], &mut state.audit_tab);
+                pane_tabs(ui, theme, &["Base request", "Base response", "Insertion points", "Rules"], &mut state.audit_tab);
                 match state.audit_tab {
                     0 => pane_message_with_inspector(ui, theme, state, "task-audit-request", row.tx, false,
                         "The base request is no longer in the proxy history."),
                     1 => pane_message_with_inspector(ui, theme, state, "task-audit-response", row.tx, true,
                         "The base response is no longer in the proxy history."),
+                    3 => {
+                        use crate::ui::panels::scanner::RuleOutcome;
+                        egui::Frame::new().inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                            if row.rule_results.is_empty() {
+                                muted(ui, theme, "No rules run yet.");
+                                return;
+                            }
+                            egui::ScrollArea::vertical().id_salt("task-audit-rules").auto_shrink([false, false]).show(ui, |ui| {
+                                egui::Grid::new("task-audit-rules-grid").num_columns(3).spacing([28.0, 7.0]).striped(true).show(ui, |ui| {
+                                    for title in ["Rule", "Requests", "Outcome"] { ui.strong(title); }
+                                    ui.end_row();
+                                    for result in row.rule_results {
+                                        ui.label(&result.name);
+                                        ui.label(result.requests.to_string());
+                                        ui.label(match result.outcome {
+                                            RuleOutcome::NoIssue => "No issue",
+                                            RuleOutcome::Issue => "Issue",
+                                            RuleOutcome::SkippedByThreshold => "Skipped by threshold",
+                                            RuleOutcome::Error => "Error",
+                                        });
+                                        ui.end_row();
+                                    }
+                                });
+                            });
+                        });
+                    }
                     _ => {
                         let points = insertion_points(&row.url, row.tx.map_or("", |tx| tx.request.as_str()));
                         egui::Frame::new().inner_margin(egui::Margin::same(14)).show(ui, |ui| {
