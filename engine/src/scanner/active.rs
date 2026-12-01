@@ -540,14 +540,18 @@ where
 /// Confirms a boolean injection by comparing a true-condition response and a false-condition
 /// response against the baseline, rejecting pages that simply change on every request.
 ///
-/// `send_true`/`send_false` each return the response body for their condition. The finding is
-/// confirmed only when all three hold:
+/// `send_true`/`send_false` each return the response body for their condition, or `None` when the
+/// request failed. The finding is confirmed only when all three hold:
 ///
 /// 1. the true-condition body is ≥ 0.95 similar to `baseline_body` (an always-true condition does
 ///    not change the page), measured with [`body_similarity`] so an echoed `payload` is ignored;
 /// 2. the false-condition body is < 0.90 similar (an always-false condition does change it);
 /// 3. a repeated true-condition body is again ≥ 0.95 similar — a dynamic page that differs on every
 ///    request cannot satisfy this, so it is rejected.
+///
+/// Any failed request (`None`) at any of the three steps means "not confirmed": a transiently
+/// failed false-condition request would otherwise return an empty body that looks maximally
+/// different and falsely satisfy step 2.
 pub async fn confirm_boolean<FT, FutT, FF, FutF>(
     baseline_body: &str,
     payload: &str,
@@ -556,38 +560,43 @@ pub async fn confirm_boolean<FT, FutT, FF, FutF>(
 ) -> bool
 where
     FT: Fn() -> FutT,
-    FutT: std::future::Future<Output = String>,
+    FutT: std::future::Future<Output = Option<String>>,
     FF: Fn() -> FutF,
-    FutF: std::future::Future<Output = String>,
+    FutF: std::future::Future<Output = Option<String>>,
 {
-    let true_body = send_true().await;
+    let Some(true_body) = send_true().await else {
+        return false;
+    };
     if body_similarity(baseline_body, &true_body, payload) < 0.95 {
         return false;
     }
-    let false_body = send_false().await;
+    let Some(false_body) = send_false().await else {
+        return false;
+    };
     if body_similarity(baseline_body, &false_body, payload) >= 0.90 {
         return false;
     }
     // Re-request the true condition: a page that is simply dynamic will not reproduce the match.
-    let repeat_true = send_true().await;
+    let Some(repeat_true) = send_true().await else {
+        return false;
+    };
     body_similarity(baseline_body, &repeat_true, payload) >= 0.95
 }
 
 /// Builds the SQL time-based payloads for a `n`-second delay, one per database family. A delay of
 /// `n = 0` yields the instant form of each (so the confirmation's fast step is honest). No
 /// destructive statements are used.
+/// The templates are ordered so the cheapest, most common sleep (MySQL) comes first and the
+/// aggregator can run a strength-limited prefix of them. SQLite is intentionally absent: it has no
+/// `sleep()`, and the only time-based form is a hardware-dependent heavy query that risks the
+/// scanned host's stability — SQLite stays covered by error-based detection instead.
 fn sqli_time_payloads(n: u32) -> Vec<String> {
     vec![
         format!("1' AND SLEEP({n})-- -"),                       // MySQL / MariaDB
-        format!("1\" AND SLEEP({n})-- -"),                      // MySQL, double-quoted context
         format!("1'||pg_sleep({n})--"),                         // PostgreSQL
-        format!("1' AND 1=(SELECT 1 FROM PG_SLEEP({n}))-- -"),  // PostgreSQL, subquery form
         format!("1'; WAITFOR DELAY '0:0:{n}'--"),               // Microsoft SQL Server
-        // SQLite has no sleep; a heavy RANDOMBLOB hash scales with n and is instant at n = 0.
-        format!(
-            "1' AND 1=LIKE('A',UPPER(HEX(RANDOMBLOB({}))))-- -",
-            (n as u64) * 20_000_000
-        ),
+        format!("1\" AND SLEEP({n})-- -"),                      // MySQL, double-quoted context
+        format!("1' AND 1=(SELECT 1 FROM PG_SLEEP({n}))-- -"),  // PostgreSQL, subquery form
     ]
 }
 
@@ -643,7 +652,7 @@ pub fn sql_injection_time() -> Check {
             low: &["1' AND SLEEP(5)-- -"],
             medium: &["1'||pg_sleep(5)--"],
             high: &["1'; WAITFOR DELAY '0:0:5'--"],
-            insane: &["1' AND 1=LIKE('A',UPPER(HEX(RANDOMBLOB(100000000))))-- -"],
+            insane: &["1\" AND SLEEP(5)-- -", "1' AND 1=(SELECT 1 FROM PG_SLEEP(5))-- -"],
         },
         detection: Detection::TimeDelay { build: sqli_time_payloads },
         explain: "A sleep injected into the query delayed the response by the requested time, reproducibly, and only when a non-zero delay was asked for.",
@@ -1771,10 +1780,114 @@ mod tests {
         let counter = AtomicU32::new(0);
         // Every call returns a different body -> dynamic -> rejected.
         let dynamic = confirm_boolean(base, "p",
-            || async { let n = counter.fetch_add(1, Ordering::SeqCst); format!("a\nb\nc\n{n}") },
-            || async { "z\nz\nz\nz".to_string() },
+            || async { let n = counter.fetch_add(1, Ordering::SeqCst); Some(format!("a\nb\nc\n{n}")) },
+            || async { Some("z\nz\nz\nz".to_string()) },
         ).await;
         assert!(!dynamic);
+    }
+
+    #[tokio::test]
+    async fn boolean_confirmation_needs_the_repeated_true_to_reproduce() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        // The first true body matches the baseline, but the SECOND (repeated) true body does not:
+        // the page is unstable, so it must be rejected even though steps 1 and 2 pass.
+        let base = "a\nb\nc\nd";
+        let calls = AtomicU32::new(0);
+        let confirmed = confirm_boolean(base, "p",
+            || async {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                // First true call reproduces the baseline; the repeat drifts away.
+                Some(if n == 0 { "a\nb\nc\nd".to_string() } else { "a\nb\nc\nZZ".to_string() })
+            },
+            || async { Some("different\nentirely".to_string()) },
+        ).await;
+        assert!(!confirmed, "an unstable page whose repeated-true drifts must be rejected");
+    }
+
+    #[tokio::test]
+    async fn boolean_confirmation_rejects_a_failed_false_request() {
+        // The true condition matches the baseline and reproduces, but the false-condition request
+        // fails. A failed request must NOT be read as "maximally different"; the finding is not
+        // confirmed. (Guards the I-2 false-positive path.)
+        let base = "a\nb\nc\nd";
+        let confirmed = confirm_boolean(base, "p",
+            || async { Some("a\nb\nc\nd".to_string()) },
+            || async { None },
+        ).await;
+        assert!(!confirmed, "a failed false-condition request must not confirm a finding");
+    }
+
+    #[tokio::test]
+    async fn time_confirmation_rejects_an_unreproduced_spike() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        // A one-off spike: the first 5s probe is slow, the 0s probe is fast, but the second 5s
+        // probe does NOT reproduce the delay. Rejected at step 3.
+        let slow_calls = AtomicU32::new(0);
+        let confirmed = confirm_time_delay(100, |n| {
+            let slow_calls = &slow_calls;
+            async move {
+                if n >= 5 {
+                    let k = slow_calls.fetch_add(1, Ordering::SeqCst);
+                    // First 5s probe spikes; the second does not.
+                    Some(if k == 0 { 100 + 5000 } else { 100 })
+                } else {
+                    Some(100)
+                }
+            }
+        }).await;
+        assert!(!confirmed, "a spike that does not reproduce must be rejected");
+    }
+
+    #[tokio::test]
+    async fn time_confirmation_rejects_a_failed_probe_at_each_step() {
+        // None at step 1.
+        let s1 = confirm_time_delay(100, |_n| async move { None }).await;
+        assert!(!s1, "a failed first probe must not confirm");
+        // None at step 2 (the 0s probe): slow, then fail.
+        let s2 = confirm_time_delay(100, |n| async move {
+            if n >= 5 { Some(100 + 5000) } else { None }
+        }).await;
+        assert!(!s2, "a failed 0s probe must not confirm");
+        // None at step 3 (the second 5s probe).
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let slow_calls = AtomicU32::new(0);
+        let s3 = confirm_time_delay(100, |n| {
+            let slow_calls = &slow_calls;
+            async move {
+                if n >= 5 {
+                    let k = slow_calls.fetch_add(1, Ordering::SeqCst);
+                    if k == 0 { Some(100 + 5000) } else { None }
+                } else {
+                    Some(100)
+                }
+            }
+        }).await;
+        assert!(!s3, "a failed second slow probe must not confirm");
+    }
+
+    #[tokio::test]
+    async fn time_confirmation_rejects_a_server_slow_even_at_zero_delay() {
+        // The server is 5s-slow even when asked for a 0-second delay: the 0s step catches it.
+        let confirmed = confirm_time_delay(100, |_n| async move { Some(100 + 5000) }).await;
+        assert!(!confirmed, "a server slow at n=0 must be rejected at the fast step");
+    }
+
+    #[tokio::test]
+    async fn time_confirmation_thresholds_are_exact() {
+        // baseline 1000 -> slow threshold 5500, fast threshold 3000.
+        // Slow steps at exactly +4500 pass; the 0s step at +1999 passes.
+        let pass = confirm_time_delay(1000, |n| async move {
+            Some(if n >= 5 { 1000 + 4500 } else { 1000 + 1999 })
+        }).await;
+        assert!(pass, "exactly +4500 (slow) and +1999 (fast) must pass");
+        // A slow step one millisecond short (+4499) fails at step 1.
+        let short_slow = confirm_time_delay(1000, |_n| async move { Some(1000 + 4499) }).await;
+        assert!(!short_slow, "+4499 is below the slow threshold");
+        // The 0s step at exactly +2000 is not fast enough.
+        let slow_zero = confirm_time_delay(1000, |n| async move {
+            Some(if n >= 5 { 1000 + 4500 } else { 1000 + 2000 })
+        }).await;
+        assert!(!slow_zero, "+2000 at the 0s step is not under the fast threshold");
     }
 
     #[test]
