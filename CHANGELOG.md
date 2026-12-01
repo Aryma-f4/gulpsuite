@@ -9,7 +9,8 @@
 - **Confirmed true/false detection.** Boolean findings require a stable repeat. A page whose body changes on every request is not reported.
 - **Database-named SQL injection.** Error-based findings are named MySQL, PostgreSQL, MSSQL, Oracle or SQLite when the error identifies the database.
 - **MongoDB NoSQL injection** variants: JSON-body `$ne`/`$eq` operator and `$where`-based checks, in addition to error detection. They exercise endpoints that parse the value as JSON.
-- **Context-aware XSS payloads** and **persistent (stored) XSS** at the Deep tier. A unique marker is injected and crawled pages are fetched again. Only the active (executable) payload form is reported, so safely escaped storage is not flagged.
+- **Context-aware reflected XSS** payloads (attribute, `<script>`, URL contexts) run from the Lightweight tier.
+- **Persistent (stored) XSS** runs at the Deep tier only. A unique marker is injected and crawled pages are fetched again. Only the active (executable) payload form is reported, so safely escaped storage is not flagged.
 - **Scan rules table and saved configurations.** Enable or disable rules, set a scan-wide threshold, and save Custom configurations to disk. This replaces the vulnerability class picker.
 - Balanced maps to High strength, which runs a subset of the time-based and true/false templates. The full payload set runs at the Deep (Insane) tier.
 
@@ -19,12 +20,13 @@
 
 ### Known limitations
 - Cookie insertion points are not yet supported.
+- The full time-based and true/false payload set runs only at the Deep (Insane) tier. Balanced (High strength) runs a subset.
 - A Custom configuration edits strength and threshold only. The other tier settings are carried over from the tier and are not yet editable.
 
 ## 0.2.7
 
 ### Scanner
-- Choose which active vulnerability classes a scan runs ([#3](https://github.com/Aryma-f4/gulpsuite/issues/3)). Under **Enable active vulnerability checks**, open **Vulnerability classes to scan** and select from 12 built-in classes, such as SQL injection, reflected XSS, SSRF, and XXE. All classes are selected by default. If none are selected, the active phase sends no injection payloads. See [Choosing vulnerability classes](docs/vulnerability-classes.md).
+- Choose which active vulnerability classes a scan runs ([#3](https://github.com/Aryma-f4/gulpsuite/issues/3)). Under **Enable active vulnerability checks**, open **Vulnerability classes to scan** and select from 12 built-in classes, such as SQL injection, reflected XSS, SSRF, and XXE. All classes are selected by default. If none are selected, the active phase sends no injection payloads. See [Scan tiers and rules](docs/vulnerability-classes.md).
 
 ### Updater and installers
 - **Windows:** In-app updates rename the running `gulpsuite.exe` before writing the new copy. Previously, Windows refused the overwrite, and the update still reported success.
