@@ -364,84 +364,305 @@ pub async fn audit_address_insertion_points(
     let mut findings: Vec<Finding> = Vec::new();
     let mut rules_run = 0usize;
     let mut last_emit = std::time::Instant::now();
+    // A timing baseline for this address, measured once (a single unmodified request) the first
+    // time a time-based rule needs it and reused across every time-based probe.
+    let mut baseline_ms: Option<u64> = None;
 
     for check in checks {
-        let mut tasks = Vec::new();
-        for point in &points {
-            for payload in check.payloads.all() {
-                let Some((h, p, tls, request)) = point.request(payload) else {
-                    continue;
-                };
-                let Ok(permit) = sem.clone().acquire_owned().await else {
-                    continue;
-                };
-                let proxy = ctx.proxy.clone();
-                let pause_gate = ctx.pause_gate.clone();
-                let delay_ms = ctx.delay_ms;
-                let check = check.clone();
-                let url = url.to_string();
-                let param = point.name.clone();
-                let baseline = baseline.clone();
-                tasks.push(tokio::spawn(async move {
-                    let _permit = permit;
-                    // Hold at the gate before every probe is sent; a paused scan sends nothing.
-                    pause_gate.wait().await;
-                    if delay_ms > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms.min(2_000)))
-                            .await;
-                    }
-                    match proxy.one_shot_secure(&h, p, &request, tls, 8_000).await {
-                        Ok((_, text)) => {
-                            let response = crate::scanner::http::parse_response(&text);
-                            let finding = crate::scanner::active::evaluate_against_baseline(
-                                &check, &url, &param, payload, &baseline, &response,
-                            );
-                            ProbeOut { network_error: false, finding }
-                        }
-                        Err(_) => ProbeOut { network_error: true, finding: None },
-                    }
-                }));
-            }
-        }
-
         let mut rule_requests: u64 = 0;
         let mut rule_errors: u64 = 0;
         let mut rule_findings = 0usize;
-        for handle in tasks {
-            rule_requests += 1;
-            requests += 1;
-            match handle.await {
-                Ok(out) => {
-                    if out.network_error {
-                        rule_errors += 1;
-                        network_errors += 1;
+        let outcome: RuleOutcome;
+
+        match check.detection {
+            // Single-response signal rules: the existing concurrent probe-and-diff path.
+            crate::scanner::active::Detection::Signal(_) => {
+                let mut tasks = Vec::new();
+                for point in &points {
+                    for payload in check.payloads.all() {
+                        let Some((h, p, tls, request)) = point.request(payload) else {
+                            continue;
+                        };
+                        let Ok(permit) = sem.clone().acquire_owned().await else {
+                            continue;
+                        };
+                        let proxy = ctx.proxy.clone();
+                        let pause_gate = ctx.pause_gate.clone();
+                        let delay_ms = ctx.delay_ms;
+                        let check = check.clone();
+                        let url = url.to_string();
+                        let param = point.name.clone();
+                        let baseline = baseline.clone();
+                        tasks.push(tokio::spawn(async move {
+                            let _permit = permit;
+                            // Hold at the gate before every probe is sent; a paused scan sends nothing.
+                            pause_gate.wait().await;
+                            if delay_ms > 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    delay_ms.min(2_000),
+                                ))
+                                .await;
+                            }
+                            match proxy.one_shot_secure(&h, p, &request, tls, 8_000).await {
+                                Ok((_, text)) => {
+                                    let response = crate::scanner::http::parse_response(&text);
+                                    let finding = crate::scanner::active::evaluate_against_baseline(
+                                        &check, &url, &param, payload, &baseline, &response,
+                                    );
+                                    ProbeOut { network_error: false, finding }
+                                }
+                                Err(_) => ProbeOut { network_error: true, finding: None },
+                            }
+                        }));
                     }
-                    if let Some(finding) = out.finding {
-                        let duplicate = findings.iter().any(|existing| {
-                            existing.name == finding.name
-                                && existing.url == finding.url
-                                && existing.parameter == finding.parameter
-                        });
-                        if !duplicate {
-                            rule_findings += 1;
-                            findings.push(finding);
+                }
+
+                for handle in tasks {
+                    rule_requests += 1;
+                    requests += 1;
+                    match handle.await {
+                        Ok(out) => {
+                            if out.network_error {
+                                rule_errors += 1;
+                                network_errors += 1;
+                            }
+                            if let Some(finding) = out.finding {
+                                let duplicate = findings.iter().any(|existing| {
+                                    existing.name == finding.name
+                                        && existing.url == finding.url
+                                        && existing.parameter == finding.parameter
+                                });
+                                if !duplicate {
+                                    rule_findings += 1;
+                                    findings.push(finding);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            rule_errors += 1;
+                            network_errors += 1;
                         }
                     }
                 }
-                Err(_) => {
-                    rule_errors += 1;
-                    network_errors += 1;
+
+                outcome = if rule_findings > 0 {
+                    RuleOutcome::Issue
+                } else if rule_requests > 0 && rule_requests == rule_errors {
+                    RuleOutcome::Error
+                } else {
+                    RuleOutcome::NoIssue
+                };
+            }
+
+            // Time-based rules: gated on the profile, each probe confirmed by the four-step
+            // fast/slow/fast/slow pattern so a merely slow server is not reported.
+            crate::scanner::active::Detection::TimeDelay { build } => {
+                if !profile.time_based {
+                    outcome = RuleOutcome::SkippedByThreshold;
+                } else {
+                    // Establish the timing baseline once for this address.
+                    if baseline_ms.is_none() {
+                        if let Some((bh, bp, btls, braw)) =
+                            crate::scanner::active::InjectionPoint::baseline_request(url)
+                        {
+                            ctx.pause_gate.wait().await;
+                            let start = std::time::Instant::now();
+                            let measured = match ctx
+                                .proxy
+                                .one_shot_secure(&bh, bp, &braw, btls, 8_000)
+                                .await
+                            {
+                                Ok(_) => Some(start.elapsed().as_millis() as u64),
+                                Err(_) => None,
+                            };
+                            rule_requests += 1;
+                            requests += 1;
+                            match measured {
+                                Some(v) => baseline_ms = Some(v),
+                                None => {
+                                    rule_errors += 1;
+                                    network_errors += 1;
+                                }
+                            }
+                        }
+                    }
+                    let base_ms = baseline_ms.unwrap_or(0);
+                    let sent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let failed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    'time_points: for point in &points {
+                        let template_count = (build)(5).len();
+                        for i in 0..template_count {
+                            let proxy = ctx.proxy.clone();
+                            let pause_gate = ctx.pause_gate.clone();
+                            let point_c = point.clone();
+                            let sent_c = sent.clone();
+                            let failed_c = failed.clone();
+                            let confirmed = crate::scanner::active::confirm_time_delay(
+                                base_ms,
+                                move |secs| {
+                                    let proxy = proxy.clone();
+                                    let pause_gate = pause_gate.clone();
+                                    let point = point_c.clone();
+                                    let sent_c = sent_c.clone();
+                                    let failed_c = failed_c.clone();
+                                    async move {
+                                        let payloads = (build)(secs);
+                                        let payload = payloads.get(i)?.clone();
+                                        let (h, p, tls, request) = point.request(&payload)?;
+                                        pause_gate.wait().await;
+                                        sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        let timeout = (secs as u64 + 8) * 1_000;
+                                        let start = std::time::Instant::now();
+                                        match proxy
+                                            .one_shot_secure(&h, p, &request, tls, timeout)
+                                            .await
+                                        {
+                                            Ok(_) => Some(start.elapsed().as_millis() as u64),
+                                            Err(_) => {
+                                                failed_c.fetch_add(
+                                                    1,
+                                                    std::sync::atomic::Ordering::SeqCst,
+                                                );
+                                                None
+                                            }
+                                        }
+                                    }
+                                },
+                            )
+                            .await;
+                            if confirmed {
+                                let evidence =
+                                    (build)(5).get(i).cloned().unwrap_or_default();
+                                let finding = Finding::new(
+                                    check.name,
+                                    check.severity,
+                                    url,
+                                    Some(point.name.clone()),
+                                    &evidence,
+                                    check.explain,
+                                );
+                                let duplicate = findings.iter().any(|existing| {
+                                    existing.name == finding.name
+                                        && existing.url == finding.url
+                                        && existing.parameter == finding.parameter
+                                });
+                                if !duplicate {
+                                    rule_findings += 1;
+                                    findings.push(finding);
+                                }
+                                break 'time_points;
+                            }
+                        }
+                    }
+                    let s = sent.load(std::sync::atomic::Ordering::SeqCst);
+                    let f = failed.load(std::sync::atomic::Ordering::SeqCst);
+                    rule_requests += s;
+                    requests += s;
+                    rule_errors += f;
+                    network_errors += f;
+                    outcome = if rule_findings > 0 {
+                        RuleOutcome::Issue
+                    } else if rule_requests > 0 && rule_requests == rule_errors {
+                        RuleOutcome::Error
+                    } else {
+                        RuleOutcome::NoIssue
+                    };
+                }
+            }
+
+            // Boolean rules: gated on the profile, confirmed by a true/false/true comparison that
+            // rejects pages whose body changes on every request.
+            crate::scanner::active::Detection::BooleanPair { pairs } => {
+                if !profile.boolean_pairs {
+                    outcome = RuleOutcome::SkippedByThreshold;
+                } else {
+                    let sent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let failed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    'bool_points: for point in &points {
+                        for &(true_cond, false_cond) in pairs {
+                            let make_send = |cond: &'static str| {
+                                let proxy = ctx.proxy.clone();
+                                let pause_gate = ctx.pause_gate.clone();
+                                let point = point.clone();
+                                let sent_c = sent.clone();
+                                let failed_c = failed.clone();
+                                move || {
+                                    let proxy = proxy.clone();
+                                    let pause_gate = pause_gate.clone();
+                                    let point = point.clone();
+                                    let sent_c = sent_c.clone();
+                                    let failed_c = failed_c.clone();
+                                    async move {
+                                        let Some((h, p, tls, request)) = point.request(cond) else {
+                                            return String::new();
+                                        };
+                                        pause_gate.wait().await;
+                                        sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        match proxy
+                                            .one_shot_secure(&h, p, &request, tls, 8_000)
+                                            .await
+                                        {
+                                            Ok((_, text)) => {
+                                                crate::scanner::http::parse_response(&text).body
+                                            }
+                                            Err(_) => {
+                                                failed_c.fetch_add(
+                                                    1,
+                                                    std::sync::atomic::Ordering::SeqCst,
+                                                );
+                                                String::new()
+                                            }
+                                        }
+                                    }
+                                }
+                            };
+                            let confirmed = crate::scanner::active::confirm_boolean(
+                                &baseline.body,
+                                true_cond,
+                                make_send(true_cond),
+                                make_send(false_cond),
+                            )
+                            .await;
+                            if confirmed {
+                                let evidence = format!("{true_cond} / {false_cond}");
+                                let finding = Finding::new(
+                                    check.name,
+                                    check.severity,
+                                    url,
+                                    Some(point.name.clone()),
+                                    &evidence,
+                                    check.explain,
+                                );
+                                let duplicate = findings.iter().any(|existing| {
+                                    existing.name == finding.name
+                                        && existing.url == finding.url
+                                        && existing.parameter == finding.parameter
+                                });
+                                if !duplicate {
+                                    rule_findings += 1;
+                                    findings.push(finding);
+                                }
+                                break 'bool_points;
+                            }
+                        }
+                    }
+                    let s = sent.load(std::sync::atomic::Ordering::SeqCst);
+                    let f = failed.load(std::sync::atomic::Ordering::SeqCst);
+                    rule_requests += s;
+                    requests += s;
+                    rule_errors += f;
+                    network_errors += f;
+                    outcome = if rule_findings > 0 {
+                        RuleOutcome::Issue
+                    } else if rule_requests > 0 && rule_requests == rule_errors {
+                        RuleOutcome::Error
+                    } else {
+                        RuleOutcome::NoIssue
+                    };
                 }
             }
         }
 
-        let outcome = if rule_findings > 0 {
-            RuleOutcome::Issue
-        } else if rule_requests > 0 && rule_requests == rule_errors {
-            RuleOutcome::Error
-        } else {
-            RuleOutcome::NoIssue
-        };
         rule_results.push(RuleResult {
             id: check.id,
             name: check.name.to_string(),

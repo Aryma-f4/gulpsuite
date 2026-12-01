@@ -12,6 +12,26 @@ use gulpsuite::scanner::crawler;
 use gulpsuite::scanner::http::parse_response;
 use gulpsuite::scanner::{Coverage, Scope, Severity, passive};
 
+/// Per-request counter for the `/dynamic` endpoint, so its body changes every time.
+static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Parses the requested sleep duration (in seconds) out of a decoded injection value: the first
+/// integer following the first case-insensitive `sleep` (so `SLEEP(5)`, `pg_sleep(5)` and
+/// `; sleep 5` all read as 5). Clamped to 8 seconds so a malformed payload cannot hang the test.
+fn sleep_seconds(value: &str) -> u64 {
+    let lower = value.to_ascii_lowercase();
+    let Some(pos) = lower.find("sleep") else {
+        return 0;
+    };
+    let after = &lower[pos + "sleep".len()..];
+    let digits: String = after
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u64>().unwrap_or(0).min(8)
+}
+
 /// A tiny origin server that is vulnerable in several specific, predictable ways.
 async fn start_vulnerable_origin() -> u16 {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -51,6 +71,36 @@ async fn start_vulnerable_origin() -> u16 {
                     } else {
                         http(200, "text/plain", "ok")
                     }
+                } else if target.starts_with("/sleep") {
+                    // Honest time-based target: if the (decoded) value asks for a sleep of N
+                    // seconds, actually sleep N seconds, then return a constant body. A payload
+                    // asking for 0 seconds returns immediately.
+                    let value = percent_decode(target.split("id=").nth(1).unwrap_or(""));
+                    let secs = sleep_seconds(&value);
+                    if secs > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+                    }
+                    http(200, "text/plain", "row 1\nrow 2\nrow 3")
+                } else if target.starts_with("/alwaysslow") {
+                    // Noisy target: slow on every request regardless of the payload (including the
+                    // unmodified baseline), so the four-step confirmation must reject it.
+                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                    http(200, "text/plain", "row 1\nrow 2\nrow 3")
+                } else if target.starts_with("/bool") {
+                    // Honest boolean target: an always-false condition returns a different, shorter
+                    // body; anything else (baseline or an always-true condition) returns the full
+                    // list, matching the baseline.
+                    let value = percent_decode(target.split("id=").nth(1).unwrap_or(""));
+                    if value.contains("'2") || value.contains("=2") {
+                        http(200, "text/html", "<p>no results</p>")
+                    } else {
+                        http(200, "text/html", "<ul><li>Alice</li><li>Bob</li><li>Carol</li></ul>")
+                    }
+                } else if target.starts_with("/dynamic") {
+                    // Dynamic target: the body changes on every request, so the repeated-true step
+                    // of the boolean confirmation must reject it.
+                    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    http(200, "text/html", &format!("<ul><li>Alice</li><li>nonce {n}</li></ul>"))
                 } else {
                     http(404, "text/html", "<h1>404</h1>")
                 };
@@ -288,6 +338,135 @@ async fn an_audit_emits_per_address_rule_progress() {
     }
     assert!(saw_done, "no Done AuditItem for the audited address");
     assert!(saw_counters, "no Counters update was emitted");
+}
+
+/// Runs a single rule against one address through the shared aggregator and returns the result.
+async fn audit_one_rule(
+    proxy: &Proxy,
+    url: &str,
+    tier: gulpsuite::scanner::profile::Tier,
+    check: active::Check,
+) -> gulpsuite::scanner::AddressAudit {
+    let profile = gulpsuite::scanner::profile::ScanProfile::for_tier(tier);
+    let gate = gulpsuite::scanner::pause::PauseGate::new();
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let ctx = gulpsuite::scanner::AuditCtx {
+        proxy,
+        pause_gate: &gate,
+        concurrency: 4,
+        delay_ms: 0,
+        tx: &tx,
+    };
+    let checks = vec![check];
+    gulpsuite::scanner::audit_one_address(&ctx, url, &profile, &checks).await
+}
+
+#[tokio::test]
+async fn time_based_sqli_is_confirmed_against_a_live_server() {
+    // The confirmation sends two real 5-second probes, so this test takes ~10s by design: the
+    // spec fixes the delay at 5s and forbids special-casing tests. It is kept to a single rule and
+    // a single insertion point so only the first (MySQL `SLEEP`) template confirms.
+    let port = start_vulnerable_origin().await;
+    let (proxy, _events) = Proxy::new();
+    let url = format!("http://127.0.0.1:{port}/sleep?id=1");
+
+    let audit = audit_one_rule(
+        &proxy,
+        &url,
+        gulpsuite::scanner::profile::Tier::Balanced,
+        active::sql_injection_time(),
+    )
+    .await;
+
+    assert_eq!(audit.findings.len(), 1, "a genuine time delay must be confirmed once");
+    assert_eq!(audit.findings[0].name, "SQL injection (time-based)");
+    assert_eq!(audit.findings[0].severity, Severity::High);
+    let rule = audit
+        .rule_results
+        .iter()
+        .find(|r| r.id == "sqli.time")
+        .expect("sqli.time rule should have run");
+    assert!(
+        matches!(rule.outcome, gulpsuite::ui::panels::scanner::RuleOutcome::Issue),
+        "sqli.time should be an Issue against the honest sleep endpoint, got {:?}",
+        rule.outcome
+    );
+}
+
+#[tokio::test]
+async fn a_uniformly_slow_server_produces_no_time_based_finding() {
+    // A server that is slow on every request (baseline included) must not be reported: the
+    // 5-second probe is no slower than the baseline, so the first confirmation step fails fast.
+    let port = start_vulnerable_origin().await;
+    let (proxy, _events) = Proxy::new();
+    let url = format!("http://127.0.0.1:{port}/alwaysslow?id=1");
+
+    let audit = audit_one_rule(
+        &proxy,
+        &url,
+        gulpsuite::scanner::profile::Tier::Balanced,
+        active::sql_injection_time(),
+    )
+    .await;
+
+    assert!(audit.findings.is_empty(), "a uniformly slow server must not be reported");
+    let rule = audit
+        .rule_results
+        .iter()
+        .find(|r| r.id == "sqli.time")
+        .expect("sqli.time rule should have run");
+    assert!(
+        !matches!(rule.outcome, gulpsuite::ui::panels::scanner::RuleOutcome::Issue),
+        "sqli.time must not be an Issue on a uniformly slow server"
+    );
+}
+
+#[tokio::test]
+async fn a_boolean_pair_is_confirmed_against_a_live_server() {
+    let port = start_vulnerable_origin().await;
+    let (proxy, _events) = Proxy::new();
+    let url = format!("http://127.0.0.1:{port}/bool?id=1");
+
+    let audit = audit_one_rule(
+        &proxy,
+        &url,
+        gulpsuite::scanner::profile::Tier::Fast,
+        active::sql_injection_boolean(),
+    )
+    .await;
+
+    assert_eq!(audit.findings.len(), 1, "a true/false difference must be confirmed once");
+    assert_eq!(audit.findings[0].name, "SQL injection (boolean)");
+    assert_eq!(audit.findings[0].severity, Severity::High);
+    let rule = audit
+        .rule_results
+        .iter()
+        .find(|r| r.id == "sqli.boolean")
+        .expect("sqli.boolean rule should have run");
+    assert!(
+        matches!(rule.outcome, gulpsuite::ui::panels::scanner::RuleOutcome::Issue),
+        "sqli.boolean should be an Issue against the honest boolean endpoint, got {:?}",
+        rule.outcome
+    );
+}
+
+#[tokio::test]
+async fn a_page_that_changes_every_request_produces_no_boolean_finding() {
+    // A page whose body changes on every request cannot satisfy the repeated-true step, so no
+    // boolean finding is reported.
+    let port = start_vulnerable_origin().await;
+    let (proxy, _events) = Proxy::new();
+    let url = format!("http://127.0.0.1:{port}/dynamic?id=1");
+
+    let audit = audit_one_rule(
+        &proxy,
+        &url,
+        gulpsuite::scanner::profile::Tier::Fast,
+        active::sql_injection_boolean(),
+    )
+    .await;
+
+    assert!(audit.findings.is_empty(), "a page that changes every request must not be reported");
 }
 
 #[tokio::test]

@@ -496,6 +496,178 @@ pub fn body_similarity(a: &str, b: &str, payload: &str) -> f64 {
     }
 }
 
+/// Confirms a time-based injection with a fast/slow/fast/slow pattern that a merely slow or noisy
+/// server cannot fake.
+///
+/// `send(n)` sends a payload asking the target to delay `n` seconds and returns the elapsed
+/// milliseconds, or `None` when the request failed. All three of the following must hold, in order:
+///
+/// 1. `send(5)`: elapsed ≥ `baseline_ms + 4500` — the long delay actually took effect.
+/// 2. `send(0)`: elapsed < `baseline_ms + 2000` — asking for no delay is fast again, so the server
+///    is not uniformly slow (this is what rejects a randomly/always-slow target).
+/// 3. `send(5)` again: elapsed ≥ `baseline_ms + 4500` — the delay reproduces, not a one-off spike.
+///
+/// Any failed request (`None`) or any step that does not hold means "not confirmed".
+pub async fn confirm_time_delay<F, Fut>(baseline_ms: u64, send: F) -> bool
+where
+    F: Fn(u32) -> Fut,
+    Fut: std::future::Future<Output = Option<u64>>,
+{
+    let slow_threshold = baseline_ms.saturating_add(4_500);
+    let fast_threshold = baseline_ms.saturating_add(2_000);
+
+    // Step 1: a 5-second delay must slow the response down.
+    let Some(first_slow) = send(5).await else {
+        return false;
+    };
+    if first_slow < slow_threshold {
+        return false;
+    }
+    // Step 2: asking for no delay must be fast again — a server that is always slow fails here.
+    let Some(fast) = send(0).await else {
+        return false;
+    };
+    if fast >= fast_threshold {
+        return false;
+    }
+    // Step 3: the delay must reproduce, so a single timing spike is not reported.
+    let Some(second_slow) = send(5).await else {
+        return false;
+    };
+    second_slow >= slow_threshold
+}
+
+/// Confirms a boolean injection by comparing a true-condition response and a false-condition
+/// response against the baseline, rejecting pages that simply change on every request.
+///
+/// `send_true`/`send_false` each return the response body for their condition. The finding is
+/// confirmed only when all three hold:
+///
+/// 1. the true-condition body is ≥ 0.95 similar to `baseline_body` (an always-true condition does
+///    not change the page), measured with [`body_similarity`] so an echoed `payload` is ignored;
+/// 2. the false-condition body is < 0.90 similar (an always-false condition does change it);
+/// 3. a repeated true-condition body is again ≥ 0.95 similar — a dynamic page that differs on every
+///    request cannot satisfy this, so it is rejected.
+pub async fn confirm_boolean<FT, FutT, FF, FutF>(
+    baseline_body: &str,
+    payload: &str,
+    send_true: FT,
+    send_false: FF,
+) -> bool
+where
+    FT: Fn() -> FutT,
+    FutT: std::future::Future<Output = String>,
+    FF: Fn() -> FutF,
+    FutF: std::future::Future<Output = String>,
+{
+    let true_body = send_true().await;
+    if body_similarity(baseline_body, &true_body, payload) < 0.95 {
+        return false;
+    }
+    let false_body = send_false().await;
+    if body_similarity(baseline_body, &false_body, payload) >= 0.90 {
+        return false;
+    }
+    // Re-request the true condition: a page that is simply dynamic will not reproduce the match.
+    let repeat_true = send_true().await;
+    body_similarity(baseline_body, &repeat_true, payload) >= 0.95
+}
+
+/// Builds the SQL time-based payloads for a `n`-second delay, one per database family. A delay of
+/// `n = 0` yields the instant form of each (so the confirmation's fast step is honest). No
+/// destructive statements are used.
+fn sqli_time_payloads(n: u32) -> Vec<String> {
+    vec![
+        format!("1' AND SLEEP({n})-- -"),                       // MySQL / MariaDB
+        format!("1\" AND SLEEP({n})-- -"),                      // MySQL, double-quoted context
+        format!("1'||pg_sleep({n})--"),                         // PostgreSQL
+        format!("1' AND 1=(SELECT 1 FROM PG_SLEEP({n}))-- -"),  // PostgreSQL, subquery form
+        format!("1'; WAITFOR DELAY '0:0:{n}'--"),               // Microsoft SQL Server
+        // SQLite has no sleep; a heavy RANDOMBLOB hash scales with n and is instant at n = 0.
+        format!(
+            "1' AND 1=LIKE('A',UPPER(HEX(RANDOMBLOB({}))))-- -",
+            (n as u64) * 20_000_000
+        ),
+    ]
+}
+
+/// Builds the OS-command time-based payloads for a `n`-second delay. `sleep` on POSIX shells and
+/// `ping -n` on Windows (one extra echo ≈ one second). No destructive commands are used.
+fn cmdi_time_payloads(n: u32) -> Vec<String> {
+    vec![
+        format!("; sleep {n}"),
+        format!("| sleep {n}"),
+        format!("|| sleep {n}"),
+        format!("& sleep {n}"),
+        format!("`sleep {n}`"),
+        format!("$(sleep {n})"),
+        format!("& ping -n {} 127.0.0.1 &", n + 1), // Windows
+        format!("| ping -n {} 127.0.0.1", n + 1),
+    ]
+}
+
+/// SQL injection confirmed by a true/false boolean pair: an always-true condition leaves the page
+/// unchanged, an always-false condition changes it, and the true page reproduces.
+pub fn sql_injection_boolean() -> Check {
+    Check {
+        id: "sqli.boolean",
+        name: "SQL injection (boolean)",
+        severity: Severity::High,
+        min_tier: Tier::Fast,
+        payloads: Payloads {
+            low: &["' AND '1'='1", "' AND '1'='2"],
+            medium: &["1 AND 1=1", "1 AND 1=2"],
+            high: &["' AND '1'='1'-- -", "' AND '1'='2'-- -"],
+            insane: &["\" AND \"1\"=\"1", "\" AND \"1\"=\"2"],
+        },
+        detection: Detection::BooleanPair {
+            pairs: &[
+                ("' AND '1'='1", "' AND '1'='2"),
+                ("1 AND 1=1", "1 AND 1=2"),
+                ("' AND '1'='1'-- -", "' AND '1'='2'-- -"),
+                ("\" AND \"1\"=\"1", "\" AND \"1\"=\"2"),
+            ],
+        },
+        explain: "An always-true condition left the page unchanged while an always-false one changed it, proving the value reaches the SQL query.",
+    }
+}
+
+/// SQL injection confirmed by a reproducible time delay, named per database family.
+pub fn sql_injection_time() -> Check {
+    Check {
+        id: "sqli.time",
+        name: "SQL injection (time-based)",
+        severity: Severity::High,
+        min_tier: Tier::Balanced,
+        payloads: Payloads {
+            low: &["1' AND SLEEP(5)-- -"],
+            medium: &["1'||pg_sleep(5)--"],
+            high: &["1'; WAITFOR DELAY '0:0:5'--"],
+            insane: &["1' AND 1=LIKE('A',UPPER(HEX(RANDOMBLOB(100000000))))-- -"],
+        },
+        detection: Detection::TimeDelay { build: sqli_time_payloads },
+        explain: "A sleep injected into the query delayed the response by the requested time, reproducibly, and only when a non-zero delay was asked for.",
+    }
+}
+
+/// OS command injection confirmed by a reproducible time delay.
+pub fn command_injection_time() -> Check {
+    Check {
+        id: "cmdi.time",
+        name: "OS command injection (time-based)",
+        severity: Severity::High,
+        min_tier: Tier::Balanced,
+        payloads: Payloads {
+            low: &["; sleep 5"],
+            medium: &["| sleep 5", "& sleep 5"],
+            high: &["`sleep 5`", "$(sleep 5)"],
+            insane: &["& ping -n 6 127.0.0.1 &"],
+        },
+        detection: Detection::TimeDelay { build: cmdi_time_payloads },
+        explain: "A shell sleep injected into the command delayed the response by the requested time, reproducibly, and only when a non-zero delay was asked for.",
+    }
+}
+
 /// Path traversal, one payload per encoding the filter might expect.
 pub fn path_traversal() -> Check {
     Check {
@@ -834,9 +1006,12 @@ pub fn nosql_injection() -> Check {
 pub fn all_checks() -> Vec<Check> {
     vec![
         sql_injection(),
+        sql_injection_boolean(),
+        sql_injection_time(),
         cross_site_scripting(),
         template_injection(),
         command_injection(),
+        command_injection_time(),
         path_traversal(),
         local_file_inclusion(),
         ssrf(),
@@ -1324,7 +1499,17 @@ mod tests {
         assert!(checks.iter().any(|c| c.id == "sqli.error"));
         for c in &checks {
             assert!(!c.payloads.all().is_empty(), "{} has no payloads", c.id);
-            assert_eq!(c.min_tier, Tier::Lightweight, "{} min_tier", c.id);
+        }
+        // The confirmed time-based and boolean rules only run on deeper tiers; the rest stay
+        // Lightweight.
+        assert_eq!(sql_injection().min_tier, Tier::Lightweight);
+        assert_eq!(sql_injection_boolean().min_tier, Tier::Fast);
+        assert_eq!(sql_injection_time().min_tier, Tier::Balanced);
+        assert_eq!(command_injection_time().min_tier, Tier::Balanced);
+        for c in &checks {
+            if !matches!(c.id, "sqli.boolean" | "sqli.time" | "cmdi.time") {
+                assert_eq!(c.min_tier, Tier::Lightweight, "{} min_tier", c.id);
+            }
         }
     }
 
@@ -1564,6 +1749,32 @@ mod tests {
         assert!(s > 0.2 && s < 0.5, "got {s}");
 
         assert!((body_similarity("", "", "x") - 1.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn time_confirmation_requires_the_full_fast_slow_pattern() {
+        // Honest target: 5s slow, 0s fast, 5s slow.
+        let good = confirm_time_delay(100, |n| async move {
+            Some(if n >= 5 { 100 + 5000 } else { 100 })
+        }).await;
+        assert!(good);
+
+        // Randomly slow target: always slow regardless of delay -> rejected.
+        let noisy = confirm_time_delay(100, |_n| async move { Some(100 + 6000) }).await;
+        assert!(!noisy, "a uniformly slow server must not be reported");
+    }
+
+    #[tokio::test]
+    async fn boolean_confirmation_rejects_a_dynamic_page() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let base = "a\nb\nc\nd";
+        let counter = AtomicU32::new(0);
+        // Every call returns a different body -> dynamic -> rejected.
+        let dynamic = confirm_boolean(base, "p",
+            || async { let n = counter.fetch_add(1, Ordering::SeqCst); format!("a\nb\nc\n{n}") },
+            || async { "z\nz\nz\nz".to_string() },
+        ).await;
+        assert!(!dynamic);
     }
 
     #[test]
