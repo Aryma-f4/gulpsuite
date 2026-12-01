@@ -37,6 +37,7 @@ Designed for bug bounty hunters, penetration testers, red teams, and AppSec engi
 
 ## ✨ What's New in `v0.2.7`
 
+- **Real scan tiers and a live audit view:** Lightweight, Fast, Balanced and Deep now change attack strength, report threshold, insertion points and page caps, with confirmed time-based and true/false detection. **Dashboard → Audit items** shows each address's rules, requests and issues live. See [Scan tiers and rules](docs/vulnerability-classes.md).
 - **Choose vulnerability classes** ([#3](https://github.com/Aryma-f4/gulpsuite/issues/3)): Limit a scan's active phase to selected built-in classes, such as SQL injection or XSS. See [Choosing vulnerability classes](docs/vulnerability-classes.md).
 - **Safer updates and installers:** Windows in-app updates now replace the running copy in its own folder. Linux packages are owned by root and update with their own package type. Each macOS package installs only on its own architecture. See [Updates and installers](docs/updates-and-installers.md).
 

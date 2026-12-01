@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Scanner
+- **Real scan tiers.** Lightweight, Fast, Balanced and Deep now change the attack strength (Low, Medium, High, Insane), the report threshold, which insertion points are tested, and the audited-page and insertion-point caps. Previously they changed only crawl depth and page count. See [Scan tiers and rules](docs/vulnerability-classes.md).
+- **Insertion points:** query, form and JSON, plus header and path at the higher tiers.
+- **Confirmed time-based detection.** A delay is reported only after a baseline, a slow request, a fast zero-delay control and a second slow request. A server that is merely slow is not reported.
+- **Confirmed true/false detection.** Boolean findings require a stable repeat. A page whose body changes on every request is not reported.
+- **Database-named SQL injection.** Error-based findings are named MySQL, PostgreSQL, MSSQL, Oracle or SQLite when the error identifies the database.
+- **MongoDB NoSQL injection** variants: JSON-body `$ne`/`$eq` operator and `$where`-based checks, in addition to error detection. They exercise endpoints that parse the value as JSON.
+- **Context-aware XSS payloads** and **persistent (stored) XSS** at the Deep tier. A unique marker is injected and crawled pages are fetched again. Only the active (executable) payload form is reported, so safely escaped storage is not flagged.
+- **Scan rules table and saved configurations.** Enable or disable rules, set a scan-wide threshold, and save Custom configurations to disk. This replaces the vulnerability class picker.
+- Balanced maps to High strength, which runs a subset of the time-based and true/false templates. The full payload set runs at the Deep (Insane) tier.
+
+### Dashboard
+- **Audit items** shows each audited address with rules run out of total, requests, network errors, issues and status, updated live. Selecting an address lists each rule's requests and outcome.
+- **Pause** stops all scan traffic, crawl and audit. A paused scan sends nothing.
+
+### Known limitations
+- Cookie insertion points are not yet supported.
+- A Custom configuration edits strength and threshold only. The other tier settings are carried over from the tier and are not yet editable.
+
 ## 0.2.7
 
 ### Scanner
