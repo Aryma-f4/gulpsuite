@@ -1023,7 +1023,32 @@ pub async fn run_audit_with_pause_for_test(
     }
 }
 
-#[cfg(test)]
+/// A named custom scan configuration saved to the per-user data dir (`scan-configs.json`).
+/// `tier` is the launcher preset index, `strength` 0..=3 (Low..Insane), `threshold` 0..=2 (Low..High).
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug, Clone)]
+pub struct SavedProfile {
+    pub name: String,
+    pub tier: usize,
+    pub strength: usize,
+    pub threshold: usize,
+}
+
+const SCAN_CONFIGS_FILE: &str = "scan-configs.json";
+
+pub fn save_scan_configs(dir: &std::path::Path, cfgs: &[SavedProfile]) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(cfgs)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(dir.join(SCAN_CONFIGS_FILE), json)
+}
+
+/// Missing or malformed file yields an empty list.
+pub fn load_scan_configs(dir: &std::path::Path) -> Vec<SavedProfile> {
+    std::fs::read_to_string(dir.join(SCAN_CONFIGS_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod scope_tests {
     use super::Scope;
@@ -1091,6 +1116,19 @@ mod scope_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_scan_configs_round_trip_on_disk() {
+        let dir = std::env::temp_dir().join(format!("gulp-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfgs = vec![SavedProfile { name: "My deep".into(), tier: 3, strength: 3, threshold: 0 }];
+        save_scan_configs(&dir, &cfgs).unwrap();
+        let back = load_scan_configs(&dir);
+        assert_eq!(back, cfgs);
+        std::fs::write(dir.join("scan-configs.json"), "not json").unwrap();
+        assert!(load_scan_configs(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn scope_defaults_to_everything_up_to_the_page_cap() {

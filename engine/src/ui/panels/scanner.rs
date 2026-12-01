@@ -851,7 +851,11 @@ pub struct ScannerPanel {
     pub config_preset: usize,
     pub remember_choice: bool,
     pub selected_library_config: String,
-    pub custom_library_configs: Vec<String>,
+    /// Custom configs persisted to `scan-configs.json` in the data dir (loaded lazily).
+    pub saved_profiles: Vec<crate::scanner::SavedProfile>,
+    pub saved_profiles_loaded: bool,
+    /// Profile knobs for the chosen preset; editable when the preset is Custom.
+    pub profile: crate::scanner::profile::ScanProfile,
     pub save_config_name: String,
     pub use_browser_for_crawl: bool,
     pub use_login_credentials: bool,
@@ -991,7 +995,11 @@ impl Default for ScannerPanel {
             config_preset: 2, // Balanced
             remember_choice: false,
             selected_library_config: "Audit checks - medium active".into(),
-            custom_library_configs: Vec::new(),
+            saved_profiles: Vec::new(),
+            saved_profiles_loaded: false,
+            profile: crate::scanner::profile::ScanProfile::for_tier(
+                crate::scanner::profile::Tier::Balanced,
+            ),
             save_config_name: String::new(),
             use_browser_for_crawl: true,
             use_login_credentials: false,
@@ -1095,7 +1103,72 @@ impl ScannerPanel {
             }
             _ => {}
         }
+        // Record the tier's profile knobs so Custom can expose and edit them. Custom keeps the
+        // knobs already on the panel.
+        let tier = crate::scanner::profile::tier_from_preset(preset);
+        if tier != crate::scanner::profile::Tier::Custom {
+            self.profile = crate::scanner::profile::ScanProfile::for_tier(tier);
+        } else {
+            self.profile.tier = tier;
+        }
     }
+
+    /// The effective scan profile: the tier's fixed values, or the edited knobs for Custom.
+    pub fn effective_profile(&self) -> crate::scanner::profile::ScanProfile {
+        let tier = crate::scanner::profile::tier_from_preset(self.config_preset);
+        if tier == crate::scanner::profile::Tier::Custom {
+            let mut p = self.profile.clone();
+            p.tier = tier;
+            p
+        } else {
+            crate::scanner::profile::ScanProfile::for_tier(tier)
+        }
+    }
+
+    fn ensure_saved_profiles_loaded(&mut self) {
+        if !self.saved_profiles_loaded {
+            self.saved_profiles_loaded = true;
+            if let Ok(dir) = crate::platform_paths::data_dir() {
+                self.saved_profiles = crate::scanner::load_scan_configs(&dir);
+            }
+        }
+    }
+}
+
+fn strength_index(s: crate::scanner::profile::Strength) -> usize {
+    use crate::scanner::profile::Strength::*;
+    match s { Low => 0, Medium => 1, High => 2, Insane => 3 }
+}
+fn strength_from_index(i: usize) -> crate::scanner::profile::Strength {
+    use crate::scanner::profile::Strength::*;
+    match i { 0 => Low, 1 => Medium, 2 => High, _ => Insane }
+}
+fn threshold_index(t: crate::scanner::profile::Threshold) -> usize {
+    use crate::scanner::profile::Threshold::*;
+    match t { Low => 0, Medium => 1, High => 2 }
+}
+fn threshold_from_index(i: usize) -> crate::scanner::profile::Threshold {
+    use crate::scanner::profile::Threshold::*;
+    match i { 0 => Low, 1 => Medium, _ => High }
+}
+
+/// The real limits of a launcher preset, from its `ScanProfile`; Deep carries a request-volume warning.
+pub fn tier_limits_text(preset: usize) -> String {
+    use crate::scanner::profile::{ScanProfile, Tier};
+    let tier = crate::scanner::profile::tier_from_preset(preset);
+    let p = ScanProfile::for_tier(tier);
+    let points = match p.max_points_per_page {
+        Some(n) => format!("{n} insertion points/page"),
+        None => "unlimited insertion points/page".to_string(),
+    };
+    let mut s = format!(
+        "Audits up to {} pages, {}. Strength {:?}, threshold {:?}.",
+        p.max_audit_pages, points, p.strength, p.threshold
+    );
+    if tier == Tier::Deep {
+        s.push_str(" Warning: a single site can take tens of thousands of requests.");
+    }
+    s
 }
 
 /// Renders Gulpsuite Professional's "New scan" Scan Launcher, matching
@@ -1913,6 +1986,7 @@ fn draw_launcher_step_configuration(app: &mut App, ui: &mut Ui) {
             "Remember my choice for future scans",
         );
     } else {
+        app.panels.scanner.ensure_saved_profiles_loaded();
         ui.label(RichText::new("Select from configuration library").strong());
         egui::ComboBox::from_id_salt("scanner-config-library-combo")
             .selected_text(&app.panels.scanner.selected_library_config)
@@ -1930,12 +2004,20 @@ fn draw_launcher_step_configuration(app: &mut App, ui: &mut Ui) {
                         app.panels.scanner.active_checks = !item.contains("passive");
                     }
                 }
-                for custom in app.panels.scanner.custom_library_configs.clone() {
-                    ui.selectable_value(
-                        &mut app.panels.scanner.selected_library_config,
-                        custom.clone(),
-                        custom,
-                    );
+                for custom in app.panels.scanner.saved_profiles.clone() {
+                    if ui
+                        .selectable_value(
+                            &mut app.panels.scanner.selected_library_config,
+                            custom.name.clone(),
+                            custom.name.clone(),
+                        )
+                        .clicked()
+                    {
+                        let panel = &mut app.panels.scanner;
+                        panel.apply_preset(custom.tier);
+                        panel.profile.strength = strength_from_index(custom.strength);
+                        panel.profile.threshold = threshold_from_index(custom.threshold);
+                    }
                 }
             });
         ui.add_space(8.0);
@@ -1971,10 +2053,28 @@ fn draw_launcher_step_configuration(app: &mut App, ui: &mut Ui) {
             if ui.button("Save").clicked() && !app.panels.scanner.save_config_name.trim().is_empty()
             {
                 let name = app.panels.scanner.save_config_name.trim().to_string();
-                app.panels.scanner.custom_library_configs.push(name.clone());
-                app.panels.scanner.selected_library_config = name.clone();
-                app.panels.scanner.save_config_name.clear();
-                app.status = format!("Saved scan configuration '{name}' to library");
+                let panel = &mut app.panels.scanner;
+                let entry = crate::scanner::SavedProfile {
+                    name: name.clone(),
+                    tier: panel.config_preset,
+                    strength: strength_index(panel.effective_profile().strength),
+                    threshold: threshold_index(panel.effective_profile().threshold),
+                };
+                panel.saved_profiles.retain(|p| p.name != name);
+                panel.saved_profiles.push(entry);
+                panel.selected_library_config = name.clone();
+                panel.save_config_name.clear();
+                let saved = crate::platform_paths::data_dir()
+                    .map_err(|e| e.to_string())
+                    .and_then(|dir| {
+                        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                        crate::scanner::save_scan_configs(&dir, &app.panels.scanner.saved_profiles)
+                            .map_err(|e| e.to_string())
+                    });
+                app.status = match saved {
+                    Ok(()) => format!("Saved scan configuration '{name}' to library"),
+                    Err(e) => format!("Saved '{name}' for this session only: {e}"),
+                };
             }
         });
         ui.add_space(8.0);
@@ -2126,12 +2226,14 @@ fn draw_bchecks_section(app: &mut App, ui: &mut Ui) {
     let _ = theme;
 }
 
-/// Lets the operator choose which active vulnerability classes the scan runs (GitHub issue #3):
-/// pick specific classes like SQL injection or XSS instead of always running all of them.
+/// Rules table over every active check (GitHub issue #3): enable or disable individual rules, see
+/// each rule's minimum tier, and set the scan's confidence threshold and payload strength.
+/// The enabled set is stored by rule name in `enabled_vuln_checks`, which the scan reads.
 fn vulnerability_class_picker(app: &mut App, ui: &mut Ui) {
+    let checks = crate::scanner::active::all_checks();
     let selected = app.panels.scanner.enabled_vuln_checks.len();
-    let total = crate::scanner::active::all_check_names().len();
-    egui::CollapsingHeader::new(format!("Vulnerability classes to scan ({selected}/{total})"))
+    let total = checks.len();
+    egui::CollapsingHeader::new(format!("Scan rules ({selected}/{total})"))
         .id_salt("scanner-vuln-class-picker")
         .default_open(false)
         .show(ui, |ui| {
@@ -2144,19 +2246,65 @@ fn vulnerability_class_picker(app: &mut App, ui: &mut Ui) {
                     app.panels.scanner.enabled_vuln_checks.clear();
                 }
             });
-            ui.add_space(2.0);
-            for name in crate::scanner::active::all_check_names() {
-                let mut on = app.panels.scanner.enabled_vuln_checks.contains(name);
-                if ui.checkbox(&mut on, name).changed() {
-                    if on {
-                        app.panels.scanner.enabled_vuln_checks.insert(name.to_string());
-                    } else {
-                        app.panels.scanner.enabled_vuln_checks.remove(name);
-                    }
-                }
+            // Profile knobs: editing either switches the scan to Custom.
+            let mut strength = strength_index(app.panels.scanner.effective_profile().strength);
+            let mut threshold = threshold_index(app.panels.scanner.effective_profile().threshold);
+            let (s0, t0) = (strength, threshold);
+            ui.horizontal(|ui| {
+                ui.label("Strength:");
+                egui::ComboBox::from_id_salt("scanner-rules-strength")
+                    .selected_text(["Low", "Medium", "High", "Insane"][strength])
+                    .show_ui(ui, |ui| {
+                        for (i, n) in ["Low", "Medium", "High", "Insane"].iter().enumerate() {
+                            ui.selectable_value(&mut strength, i, *n);
+                        }
+                    });
+                ui.label("Threshold:");
+                egui::ComboBox::from_id_salt("scanner-rules-threshold")
+                    .selected_text(["Low", "Medium", "High"][threshold])
+                    .show_ui(ui, |ui| {
+                        for (i, n) in ["Low", "Medium", "High"].iter().enumerate() {
+                            ui.selectable_value(&mut threshold, i, *n);
+                        }
+                    });
+            });
+            if (strength, threshold) != (s0, t0) {
+                let panel = &mut app.panels.scanner;
+                let mut p = panel.effective_profile();
+                p.strength = strength_from_index(strength);
+                p.threshold = threshold_from_index(threshold);
+                panel.profile = p;
+                panel.config_preset = 4; // Custom
             }
+            let threshold_label = ["Low", "Medium", "High"][threshold];
+            ui.add_space(2.0);
+            egui::Grid::new("scanner-rules-table")
+                .striped(true)
+                .num_columns(5)
+                .show(ui, |ui| {
+                    for h in ["On", "Rule", "Severity", "Min tier", "Threshold"] {
+                        ui.label(RichText::new(h).strong());
+                    }
+                    ui.end_row();
+                    for check in &checks {
+                        let name = check.name;
+                        let mut on = app.panels.scanner.enabled_vuln_checks.contains(name);
+                        if ui.checkbox(&mut on, "").changed() {
+                            if on {
+                                app.panels.scanner.enabled_vuln_checks.insert(name.to_string());
+                            } else {
+                                app.panels.scanner.enabled_vuln_checks.remove(name);
+                            }
+                        }
+                        ui.label(name);
+                        ui.label(format!("{:?}", check.severity));
+                        ui.label(format!("{:?}", check.min_tier));
+                        ui.label(threshold_label);
+                        ui.end_row();
+                    }
+                });
             if app.panels.scanner.enabled_vuln_checks.is_empty() {
-                muted(ui, &app.theme, "No class selected — the active phase will run no injection checks.");
+                muted(ui, &app.theme, "No rule selected — the active phase will run no injection checks.");
             }
         });
 }
@@ -2284,7 +2432,7 @@ fn draw_preset_mode_card(
                     ui.add_space(6.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(desc)
+                            RichText::new(format!("{desc}\n{}", tier_limits_text(idx)))
                                 .size(12.0)
                                 .color(theme.color("ui.text.body")),
                         )
@@ -3634,9 +3782,7 @@ pub(crate) fn start(app: &mut App) {
     let audit_preset = app.panels.scanner.config_preset;
     // The scan profile for the chosen tier drives how many pages to audit, how many insertion
     // points per page, and which insertion kinds to build (Task 5).
-    let profile = crate::scanner::profile::ScanProfile::for_tier(
-        crate::scanner::profile::tier_from_preset(audit_preset),
-    );
+    let profile = app.panels.scanner.effective_profile();
     // The gate every request of this scan (crawl, login, origin/nuclei probes, audit) waits on;
     // the Dashboard Pause/Resume commands toggle it.
     let pause_gate = app.panels.scanner.pause_gate.clone();

@@ -2049,3 +2049,19 @@ fn a_scan_summary_shows_live_request_and_error_counts() {
     assert!(h.query_by_label("4321").is_some(), "live request count in Summary");
     assert!(h.query_by_label("987").is_some(), "live network error count in Summary");
 }
+
+#[test]
+fn deep_card_shows_its_real_limits_and_warns() {
+    let mut h = harness(false, 1440.0);
+    h.get_by_label("New scan").click();
+    h.state_mut().panels.scanner.launcher_tab = 1;
+    h.run();
+    assert!(h.state().panels.scanner.preset_name() == "Balanced"); // default
+    h.state_mut().panels.scanner.apply_preset(3);
+    assert_eq!(h.state().panels.scanner.preset_name(), "Deep");
+    let text = gulpsuite::ui::panels::scanner::tier_limits_text(3);
+    assert!(text.contains("500"), "{text}");
+    assert!(text.to_lowercase().contains("warning"), "{text}");
+    assert!(text.contains("unlimited"), "{text}");
+    assert!(!gulpsuite::ui::panels::scanner::tier_limits_text(2).to_lowercase().contains("warning"));
+}
