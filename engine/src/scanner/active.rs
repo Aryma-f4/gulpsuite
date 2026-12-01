@@ -462,6 +462,11 @@ pub fn body_similarity(a: &str, b: &str, payload: &str) -> f64 {
         }
         let mut counts = HashMap::new();
         for line in text.lines() {
+            // Blank and whitespace-only lines carry no signal; payload removal
+            // can leave them behind, so they are dropped before counting.
+            if line.trim().is_empty() {
+                continue;
+            }
             *counts.entry(line.to_string()).or_insert(0usize) += 1;
         }
         counts
@@ -1553,10 +1558,22 @@ mod tests {
 
         let c = "line one\nTOKEN\nline three";
         let d = "line one\nTOKEN\nline four";
-        // Removing TOKEN leaves 2 shared of 3 union ~ 0.5.
+        // Removing TOKEN leaves {"line one","line three"} vs {"line one","line four"}
+        // (the blank line is skipped): 1 shared / 3 union = 0.333.
         let s = body_similarity(c, d, "TOKEN");
-        assert!(s > 0.4 && s < 0.7, "got {s}");
+        assert!(s > 0.2 && s < 0.5, "got {s}");
 
-        assert!(body_similarity("", "", "x").is_finite());
+        assert!((body_similarity("", "", "x") - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn body_similarity_removes_the_url_encoded_payload_too() {
+        let payload = "a b";
+        let encoded = crate::scanner::http::encode(payload);
+        assert_ne!(encoded, payload, "payload must differ from its encoded form");
+        // Only the encoded form appears in `a`; with it removed, the bodies match.
+        let a = format!("one\n{encoded}\ntwo");
+        let b = "one\ntwo";
+        assert!((body_similarity(&a, b, payload) - 1.0).abs() < 1e-9);
     }
 }
