@@ -6,6 +6,7 @@
 
 use super::{Finding, Severity};
 use crate::scanner::http::Response;
+use crate::scanner::profile::{Strength, Tier};
 
 /// What one probe concluded.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -283,15 +284,61 @@ fn host_header(host: &str, port: u16, tls: bool) -> String {
     }
 }
 
+/// Payloads grouped by the strength at which they start to apply.
+#[derive(Clone, Copy, Debug)]
+pub struct Payloads {
+    pub low: &'static [&'static str],
+    pub medium: &'static [&'static str],
+    pub high: &'static [&'static str],
+    pub insane: &'static [&'static str],
+}
+
+impl Payloads {
+    /// Cumulative payloads for `s`: Low is `low`, Medium adds `medium`, and so on.
+    pub fn up_to(&self, s: Strength) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = self.low.to_vec();
+        if s >= Strength::Medium {
+            out.extend_from_slice(self.medium);
+        }
+        if s >= Strength::High {
+            out.extend_from_slice(self.high);
+        }
+        if s >= Strength::Insane {
+            out.extend_from_slice(self.insane);
+        }
+        out
+    }
+
+    /// Every payload regardless of strength.
+    pub fn all(&self) -> Vec<&'static str> {
+        self.up_to(Strength::Insane)
+    }
+}
+
+/// How a rule decides a response shows the vulnerability.
+#[derive(Clone, Copy, Debug)]
+pub enum Detection {
+    /// Inspect a single response.
+    Signal(fn(&Response, &str) -> Signal),
+    /// Compare response time against a baseline (not yet implemented).
+    TimeDelay { build: fn(u32) -> Vec<String> },
+    /// Compare a true/false payload pair (not yet implemented).
+    BooleanPair { pairs: &'static [(&'static str, &'static str)] },
+}
+
 /// A single named check.
 #[derive(Clone, Debug)]
 pub struct Check {
+    /// Stable dotted identifier, e.g. `sqli.error`.
+    pub id: &'static str,
     pub name: &'static str,
     pub severity: Severity,
-    /// What to inject.
-    pub payloads: &'static [&'static str],
-    /// Decides whether a response shows the vulnerability.
-    pub detect: fn(&Response, &str) -> Signal,
+    /// Lowest scan tier that runs this rule.
+    pub min_tier: Tier,
+    /// What to inject, grouped by strength.
+    pub payloads: Payloads,
+    /// How the rule decides a response shows the vulnerability.
+    pub detection: Detection,
     /// Explains why the signal is a finding.
     pub explain: &'static str,
 }
@@ -401,21 +448,28 @@ fn file_disclosure(body: &str) -> bool {
 /// Path traversal, one payload per encoding the filter might expect.
 pub fn path_traversal() -> Check {
     Check {
+        id: "path.traversal",
         name: "Path traversal",
         severity: Severity::High,
-        payloads: &[
+        min_tier: Tier::Lightweight,
+        payloads: Payloads {
+            low: &[
             "../../../../../../etc/passwd",
             "..%2f..%2f..%2f..%2f..%2f..%2fetc%2fpasswd",
             "....//....//....//....//etc/passwd",
             "..%252f..%252f..%252f..%252fetc%252fpasswd",
         ],
-        detect: |response, _| {
+            medium: &[],
+            high: &[],
+            insane: &[],
+        },
+        detection: Detection::Signal(|response, _| {
             if file_disclosure(&response.body) {
                 Signal::Evaluated
             } else {
                 Signal::Nothing
             }
-        },
+        }),
         explain: "A file outside the web root came back with recognisable contents.",
     }
 }
@@ -423,20 +477,27 @@ pub fn path_traversal() -> Check {
 /// Local file inclusion via wrapper schemes.
 pub fn local_file_inclusion() -> Check {
     Check {
+        id: "lfi",
         name: "Local file inclusion",
         severity: Severity::High,
-        payloads: &[
+        min_tier: Tier::Lightweight,
+        payloads: Payloads {
+            low: &[
             "php://filter/convert.base64-encode/resource=index.php",
             "file:///etc/passwd",
             "/etc/passwd",
         ],
-        detect: |response, _| {
+            medium: &[],
+            high: &[],
+            insane: &[],
+        },
+        detection: Detection::Signal(|response, _| {
             if file_disclosure(&response.body) {
                 Signal::Evaluated
             } else {
                 Signal::Nothing
             }
-        },
+        }),
         explain: "A local file was included and its contents returned.",
     }
 }
@@ -444,9 +505,12 @@ pub fn local_file_inclusion() -> Check {
 /// SQL injection, detected by error text or multi-token SQL payload reflection.
 pub fn sql_injection() -> Check {
     Check {
+        id: "sqli.error",
         name: "SQL injection",
         severity: Severity::High,
-        payloads: &[
+        min_tier: Tier::Lightweight,
+        payloads: Payloads {
+            low: &[
             "'",
             "\"",
             "' OR '1'='1",
@@ -455,7 +519,11 @@ pub fn sql_injection() -> Check {
             "admin'--",
             "1; SELECT 1--",
         ],
-        detect: |response, payload| {
+            medium: &[],
+            high: &[],
+            insane: &[],
+        },
+        detection: Detection::Signal(|response, payload| {
             if database_error(&response.body) {
                 Signal::Error
             } else if payload.len() >= 4 {
@@ -467,7 +535,7 @@ pub fn sql_injection() -> Check {
             } else {
                 Signal::Nothing
             }
-        },
+        }),
         explain: "The response carries a database error or echoes an injected SQL fragment.",
     }
 }
@@ -475,19 +543,26 @@ pub fn sql_injection() -> Check {
 /// Cross-site scripting by reflection.
 pub fn cross_site_scripting() -> Check {
     Check {
+        id: "xss.reflected",
         name: "Cross-site scripting (reflected)",
         severity: Severity::Medium,
-        payloads: &[
+        min_tier: Tier::Lightweight,
+        payloads: Payloads {
+            low: &[
             "<script>alert(1)</script>",
             "\"><script>alert(1)</script>",
             "'><img src=x onerror=alert(1)>",
             "<svg/onload=alert(1)>",
         ],
-        detect: |response, payload| match reflection(&response.body, payload) {
+            medium: &[],
+            high: &[],
+            insane: &[],
+        },
+        detection: Detection::Signal(|response, payload| match reflection(&response.body, payload) {
             Reflection::Verbatim => Signal::Reflected,
             Reflection::Encoded => Signal::Inert,
             Reflection::None => Signal::Nothing,
-        },
+        }),
         explain: "An injected element came back in the response without escaping.",
     }
 }
@@ -495,10 +570,17 @@ pub fn cross_site_scripting() -> Check {
 /// Server-side template injection, seen when the expression is evaluated.
 pub fn template_injection() -> Check {
     Check {
+        id: "ssti",
         name: "Server-side template injection",
         severity: Severity::High,
-        payloads: &["{{7*'7'}}", "{{7*7}}", "${7*7}", "<%= 7*7 %>"],
-        detect: |response, payload| {
+        min_tier: Tier::Lightweight,
+        payloads: Payloads {
+            low: &["{{7*'7'}}", "{{7*7}}", "${7*7}", "<%= 7*7 %>"],
+            medium: &[],
+            high: &[],
+            insane: &[],
+        },
+        detection: Detection::Signal(|response, payload| {
             if template_evaluated(&response.body, payload) {
                 Signal::Evaluated
             } else {
@@ -508,7 +590,7 @@ pub fn template_injection() -> Check {
                     Reflection::None => Signal::Nothing,
                 }
             }
-        },
+        }),
         explain: "A template expression was evaluated server-side rather than printed.",
     }
 }
@@ -516,10 +598,17 @@ pub fn template_injection() -> Check {
 /// Command injection, seen when a command's output comes back.
 pub fn command_injection() -> Check {
     Check {
+        id: "cmdi",
         name: "OS command injection",
         severity: Severity::High,
-        payloads: &[";id", "|id", "`id`", "$(id)", "\nid", "||id"],
-        detect: |response, payload| {
+        min_tier: Tier::Lightweight,
+        payloads: Payloads {
+            low: &[";id", "|id", "`id`", "$(id)", "\nid", "||id"],
+            medium: &[],
+            high: &[],
+            insane: &[],
+        },
+        detection: Detection::Signal(|response, payload| {
             if command_output(&response.body) {
                 Signal::Evaluated
             } else {
@@ -529,7 +618,7 @@ pub fn command_injection() -> Check {
                     Reflection::None => Signal::Nothing,
                 }
             }
-        },
+        }),
         explain: "A shell command's output appeared in the response.",
     }
 }
@@ -537,16 +626,23 @@ pub fn command_injection() -> Check {
 /// Header and CRLF injection.
 pub fn crlf_injection() -> Check {
     Check {
+        id: "crlf",
         name: "CRLF header injection",
         severity: Severity::Medium,
-        payloads: &["%0d%0aX-Injected: yes", "\r\nX-Injected: yes", "%0d%0a%0d%0a<html>x"],
-        detect: |response, _| {
+        min_tier: Tier::Lightweight,
+        payloads: Payloads {
+            low: &["%0d%0aX-Injected: yes", "\r\nX-Injected: yes", "%0d%0a%0d%0a<html>x"],
+            medium: &[],
+            high: &[],
+            insane: &[],
+        },
+        detection: Detection::Signal(|response, _| {
             if response.header("x-injected").is_some() {
                 Signal::Evaluated
             } else {
                 Signal::Nothing
             }
-        },
+        }),
         explain: "An injected header reached the response, so the value reaches the request head.",
     }
 }
@@ -554,16 +650,23 @@ pub fn crlf_injection() -> Check {
 /// Log injection: a newline in the value that lands in a log-shaped body.
 pub fn log_injection() -> Check {
     Check {
+        id: "log.injection",
         name: "Log injection",
         severity: Severity::Low,
-        payloads: &["a%0d%0aERROR: forged", "a\nERROR: forged"],
-        detect: |response, _| {
+        min_tier: Tier::Lightweight,
+        payloads: Payloads {
+            low: &["a%0d%0aERROR: forged", "a\nERROR: forged"],
+            medium: &[],
+            high: &[],
+            insane: &[],
+        },
+        detection: Detection::Signal(|response, _| {
             if response.body.contains("ERROR: forged") {
                 Signal::Evaluated
             } else {
                 Signal::Nothing
             }
-        },
+        }),
         explain: "A newline in the value produced a second record in the output.",
     }
 }
@@ -571,18 +674,25 @@ pub fn log_injection() -> Check {
 /// Open redirect through a `next`, `url`, or `return` style parameter.
 pub fn open_redirect() -> Check {
     Check {
+        id: "open.redirect",
         name: "Open redirect",
         severity: Severity::Medium,
-        payloads: &[
+        min_tier: Tier::Lightweight,
+        payloads: Payloads {
+            low: &[
             "https://example.invalid/",
             "//example.invalid/",
             "/\\example.invalid",
             "https:example.invalid",
         ],
-        detect: |response, _| match response.header("location") {
+            medium: &[],
+            high: &[],
+            insane: &[],
+        },
+        detection: Detection::Signal(|response, _| match response.header("location") {
             Some(location) if location.contains("example.invalid") => Signal::Evaluated,
             _ => Signal::Nothing,
-        },
+        }),
         explain: "The response redirects to a host the site does not control.",
     }
 }
@@ -590,20 +700,27 @@ pub fn open_redirect() -> Check {
 /// Server-side request forgery (SSRF) against cloud metadata / local services.
 pub fn ssrf() -> Check {
     Check {
+        id: "ssrf",
         name: "Server-side request forgery (SSRF)",
         severity: Severity::High,
-        payloads: &[
+        min_tier: Tier::Lightweight,
+        payloads: Payloads {
+            low: &[
             "http://169.254.169.254/latest/meta-data/",
             "http://127.0.0.1:22/",
         ],
-        detect: |response, _| {
+            medium: &[],
+            high: &[],
+            insane: &[],
+        },
+        detection: Detection::Signal(|response, _| {
             let b = &response.body;
             if b.contains("ami-id") || b.contains("instance-id") || b.contains("SSH-2.0-") {
                 Signal::Evaluated
             } else {
                 Signal::Nothing
             }
-        },
+        }),
         explain: "The server fetched an internal or metadata URL supplied in the parameter.",
     }
 }
@@ -611,18 +728,25 @@ pub fn ssrf() -> Check {
 /// XML external entity (XXE) injection.
 pub fn xxe_injection() -> Check {
     Check {
+        id: "xxe",
         name: "XML external entity (XXE) injection",
         severity: Severity::High,
-        payloads: &[
+        min_tier: Tier::Lightweight,
+        payloads: Payloads {
+            low: &[
             "<?xml version=\"1.0\"?><!DOCTYPE r [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><r>&xxe;</r>",
         ],
-        detect: |response, _| {
+            medium: &[],
+            high: &[],
+            insane: &[],
+        },
+        detection: Detection::Signal(|response, _| {
             if file_disclosure(&response.body) {
                 Signal::Evaluated
             } else {
                 Signal::Nothing
             }
-        },
+        }),
         explain: "An external XML entity resolved a local system file into the response.",
     }
 }
@@ -630,10 +754,17 @@ pub fn xxe_injection() -> Check {
 /// NoSQL operator injection.
 pub fn nosql_injection() -> Check {
     Check {
+        id: "nosqli.mongodb",
         name: "NoSQL injection",
         severity: Severity::High,
-        payloads: &["{\"$gt\":\"\"}", "[$ne]=1"],
-        detect: |response, _| {
+        min_tier: Tier::Lightweight,
+        payloads: Payloads {
+            low: &["{\"$gt\":\"\"}", "[$ne]=1"],
+            medium: &[],
+            high: &[],
+            insane: &[],
+        },
+        detection: Detection::Signal(|response, _| {
             let lower = response.body.to_ascii_lowercase();
             if lower.contains("mongoerror")
                 || lower.contains("mongoservererror")
@@ -643,7 +774,7 @@ pub fn nosql_injection() -> Check {
             } else {
                 Signal::Nothing
             }
-        },
+        }),
         explain: "The response returned a NoSQL driver/query error triggered by an operator payload.",
     }
 }
@@ -684,10 +815,13 @@ pub fn checks_named(enabled: &std::collections::BTreeSet<String>) -> Vec<Check> 
 pub fn evaluate(check: &Check, url: &str, parameter: &str, payload: &str, response: &Response) -> Option<Finding> {
     // A finding must come from one of this check's own payloads; otherwise any echoed value
     // would be reported as a vulnerability.
-    if !check.payloads.contains(&payload) {
+    if !check.payloads.all().contains(&payload) {
         return None;
     }
-    let signal = (check.detect)(response, payload);
+    let Detection::Signal(detect) = check.detection else {
+        return None;
+    };
+    let signal = detect(response, payload);
     if !signal.is_interesting() {
         return None;
     }
@@ -732,16 +866,19 @@ pub fn evaluate_against_baseline(
     baseline: &Response,
     response: &Response,
 ) -> Option<Finding> {
-    if !check.payloads.contains(&payload) {
+    if !check.payloads.all().contains(&payload) {
         return None;
     }
-    let signal = (check.detect)(response, payload);
+    let Detection::Signal(detect) = check.detection else {
+        return None;
+    };
+    let signal = detect(response, payload);
     if !signal.is_exploitable() {
         return None;
     }
     // If the baseline already triggered the exact same detector signal, it is a pre-existing
     // page artifact rather than a vulnerability caused by `payload`.
-    let base_signal = (check.detect)(baseline, payload);
+    let base_signal = detect(baseline, payload);
     if base_signal == signal {
         return None;
     }
@@ -1127,13 +1264,27 @@ mod tests {
     }
 
     #[test]
+    fn every_rule_has_a_stable_id_and_min_tier() {
+        let checks = all_checks();
+        let mut ids: Vec<&str> = checks.iter().map(|c| c.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), checks.len(), "rule ids must be unique");
+        assert!(checks.iter().any(|c| c.id == "sqli.error"));
+        for c in &checks {
+            assert!(!c.payloads.all().is_empty(), "{} has no payloads", c.id);
+            assert!(c.payloads.up_to(Strength::Low).len() <= c.payloads.all().len());
+        }
+    }
+
+    #[test]
     fn every_check_has_payloads_and_a_detector() {
         for check in all_checks() {
-            assert!(!check.payloads.is_empty(), "{} has no payloads", check.name);
+            assert!(!check.payloads.all().is_empty(), "{} has no payloads", check.name);
             assert!(!check.explain.is_empty(), "{} has no explanation", check.name);
             let response = body("");
             // A blank response must never look like a finding.
-            let found = evaluate(&check, "http://a.test/", "p", check.payloads[0], &response);
+            let found = evaluate(&check, "http://a.test/", "p", check.payloads.all()[0], &response);
             assert!(found.is_none(), "{} fired on an empty response", check.name);
         }
     }

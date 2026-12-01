@@ -3902,7 +3902,7 @@ pub(crate) fn start(app: &mut App) {
                         .take(6)
                     {
                         for check_idx in 0..checks.len() {
-                            for &payload in checks[check_idx].payloads {
+                            for payload in checks[check_idx].payloads.all() {
                                 let Some((h, p, tls, request)) = point.request(payload) else {
                                     continue;
                                 };

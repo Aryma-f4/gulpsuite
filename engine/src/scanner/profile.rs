@@ -16,7 +16,7 @@ pub enum Tier {
 }
 
 /// Payload strength used by active checks.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Strength {
     Low,
     Medium,
