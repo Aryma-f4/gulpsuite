@@ -400,8 +400,10 @@ pub async fn audit_address_insertion_points(
             // Single-response signal rules: the existing concurrent probe-and-diff path.
             crate::scanner::active::Detection::Signal(_) => {
                 let mut tasks = Vec::new();
+                let tier_skipped = !profile.tier.includes(check.min_tier);
+                let signal_payloads = signal_payloads_for(&check, profile);
                 for point in &points {
-                    for payload in check.payloads.all() {
+                    for &payload in &signal_payloads {
                         let Some((h, p, tls, request)) = point.request(payload) else {
                             continue;
                         };
@@ -467,7 +469,9 @@ pub async fn audit_address_insertion_points(
                     }
                 }
 
-                outcome = if rule_findings > 0 {
+                outcome = if tier_skipped {
+                    RuleOutcome::SkippedByThreshold
+                } else if rule_findings > 0 {
                     RuleOutcome::Issue
                 } else if rule_requests > 0 && rule_requests == rule_errors {
                     RuleOutcome::Error
@@ -1113,9 +1117,37 @@ mod scope_tests {
     }
 }
 
+/// The payloads a Signal rule sends under `profile`: none when the scan tier is below the rule's
+/// `min_tier`, otherwise the cumulative payloads up to the profile's strength.
+fn signal_payloads_for(
+    check: &crate::scanner::active::Check,
+    profile: &crate::scanner::profile::ScanProfile,
+) -> Vec<&'static str> {
+    if profile.tier.includes(check.min_tier) {
+        check.payloads.up_to(profile.strength)
+    } else {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_rules_respect_min_tier_and_strength() {
+        use crate::scanner::profile::{ScanProfile, Tier};
+        let mut check = crate::scanner::active::all_checks()
+            .into_iter()
+            .find(|c| matches!(c.detection, crate::scanner::active::Detection::Signal(_)))
+            .expect("a signal rule");
+        let light = ScanProfile::for_tier(Tier::Lightweight);
+        assert!(!signal_payloads_for(&check, &light).is_empty());
+        check.min_tier = Tier::Deep;
+        assert!(signal_payloads_for(&check, &light).is_empty());
+        let deep = ScanProfile::for_tier(Tier::Deep);
+        assert_eq!(signal_payloads_for(&check, &deep), check.payloads.up_to(deep.strength));
+    }
 
     #[test]
     fn saved_scan_configs_round_trip_on_disk() {

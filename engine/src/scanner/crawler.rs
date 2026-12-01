@@ -344,8 +344,6 @@ pub async fn crawl(
         };
         // A paused scan fetches nothing, crawl included.
         gate.wait().await;
-        // A paused scan fetches nothing, crawl included.
-        gate.wait().await;
         let response_text = match proxy.one_shot_secure(&host, port, &raw, tls, 15_000).await {
             Ok((_, text)) => text,
             Err(_) => continue,
