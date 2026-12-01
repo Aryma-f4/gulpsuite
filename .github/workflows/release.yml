@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to upload installers to (e.g. v0.2.7); must match engine/Cargo.toml'
+        description: 'Release tag to upload installers to (e.g. v0.2.8); must match engine/Cargo.toml'
         required: true
 
 concurrency:

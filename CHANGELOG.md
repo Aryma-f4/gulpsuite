@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.8
 
 ### Scanner
 - **Real scan tiers.** Lightweight, Fast, Balanced and Deep now change the attack strength (Low, Medium, High, Insane), the report threshold, which insertion points are tested, and the audited-page and insertion-point caps. Previously they changed only crawl depth and page count. See [Scan tiers and rules](docs/vulnerability-classes.md).

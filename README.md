@@ -2,7 +2,7 @@
 
 <img src="assets/logo.png" alt="Gulpsuite Logo" width="120" height="120" />
 
-# Gulpsuite (`v0.2.7`)
+# Gulpsuite (`v0.2.8`)
 
 > ***"Gulp it before burp"***
 
@@ -19,7 +19,7 @@
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](CONTRIBUTING.md)
 [![Code of Conduct](https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa.svg?style=flat-square)](CODE_OF_CONDUCT.md)
 
-[**Download v0.2.7 Installers**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.2.7) · [**What's New (Unreleased)**](#-whats-new-unreleased) · [**Screenshots**](#-visual-tour--screenshots) · [**Performance Benchmarks**](#why-gulpsuite-performance--memory-benchmarks) · [**Contributing**](CONTRIBUTING.md) · [**Security Policy**](SECURITY.md)
+[**Download v0.2.8 Installers**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.2.8) · [**What's New in v0.2.8**](#-whats-new-in-v028) · [**Screenshots**](#-visual-tour--screenshots) · [**Performance Benchmarks**](#why-gulpsuite-performance--memory-benchmarks) · [**Contributing**](CONTRIBUTING.md) · [**Security Policy**](SECURITY.md)
 
 </div>
 
@@ -35,11 +35,11 @@ Designed for bug bounty hunters, penetration testers, red teams, and AppSec engi
 
 ---
 
-## ✨ What's New (Unreleased)
+## ✨ What's New in `v0.2.8`
 
 - **Real scan tiers and a live audit view:** Lightweight, Fast, Balanced and Deep now change attack strength, report threshold, insertion points and page caps, with confirmed time-based and true/false detection. **Dashboard → Audit items** shows each address's rules, requests and issues live. See [Scan tiers and rules](docs/vulnerability-classes.md).
 
-See the [unreleased changelog](CHANGELOG.md#unreleased).
+See the [v0.2.8 changelog](CHANGELOG.md#028).
 
 ### `v0.2.7`
 
@@ -151,29 +151,29 @@ See the [v0.1.1 release notes](https://github.com/Aryma-f4/gulpsuite/releases/ta
 
 ---
 
-## Cross-Platform Installers (`v0.2.7`)
+## Cross-Platform Installers (`v0.2.8`)
 
-Check available native installers at [**GitHub Releases (`v0.2.7`)**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.2.7):
+Check available native installers at [**GitHub Releases (`v0.2.8`)**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.2.8):
 
 | Platform | Architecture | Installer Packages | Format |
 |---|---|---|---|
-| **macOS (Apple Silicon)** | `arm64` | `Gulpsuite-0.2.7-macos-arm64.dmg` / `Gulpsuite-0.2.7-macos-arm64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
-| **macOS (Intel)** | `x86_64` | `Gulpsuite-0.2.7-macos-x64.dmg` / `Gulpsuite-0.2.7-macos-x64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
-| **Windows** | `x86_64` | `Gulpsuite-0.2.7-windows-x64-setup.exe` | Self-Contained Windows Graphical Setup Wizard + Bundled Chromium (`.exe`) |
-| **Linux (CachyOS / Arch / Universal)** | `x86_64` | `Gulpsuite-0.2.7-x86_64.AppImage` / `gulpsuite-0.2.7-1-x86_64.pkg.tar.gz` | FUSE-free Portable AppImage (`.AppImage`) & Native CachyOS/Arch Package (`.pkg.tar.gz`) |
-| **Linux (Debian / Ubuntu / Setup)** | `x86_64` | `Gulpsuite-0.2.7-linux-x64-setup.run` / `gulpsuite_0.2.7_amd64.deb` | Self-Extracting Setup Installer (`.run`) & Debian/Ubuntu Package (`.deb`) |
+| **macOS (Apple Silicon)** | `arm64` | `Gulpsuite-0.2.8-macos-arm64.dmg` / `Gulpsuite-0.2.8-macos-arm64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
+| **macOS (Intel)** | `x86_64` | `Gulpsuite-0.2.8-macos-x64.dmg` / `Gulpsuite-0.2.8-macos-x64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
+| **Windows** | `x86_64` | `Gulpsuite-0.2.8-windows-x64-setup.exe` | Self-Contained Windows Graphical Setup Wizard + Bundled Chromium (`.exe`) |
+| **Linux (CachyOS / Arch / Universal)** | `x86_64` | `Gulpsuite-0.2.8-x86_64.AppImage` / `gulpsuite-0.2.8-1-x86_64.pkg.tar.gz` | FUSE-free Portable AppImage (`.AppImage`) & Native CachyOS/Arch Package (`.pkg.tar.gz`) |
+| **Linux (Debian / Ubuntu / Setup)** | `x86_64` | `Gulpsuite-0.2.8-linux-x64-setup.run` / `gulpsuite_0.2.8_amd64.deb` | Self-Extracting Setup Installer (`.run`) & Debian/Ubuntu Package (`.deb`) |
 
 ### Quick Start on CachyOS / Arch Linux (`AppImage` or `pacman`)
 ```bash
 # Option 1: Run Portable AppImage directly (FUSE-free — works out of the box on CachyOS)
-chmod +x Gulpsuite-0.2.7-x86_64.AppImage
-./Gulpsuite-0.2.7-x86_64.AppImage
+chmod +x Gulpsuite-0.2.8-x86_64.AppImage
+./Gulpsuite-0.2.8-x86_64.AppImage
 
 # Optional: Integrate AppImage into CachyOS desktop launcher & ~/.local/bin/gulpsuite
-./Gulpsuite-0.2.7-x86_64.AppImage --install
+./Gulpsuite-0.2.8-x86_64.AppImage --install
 
 # Option 2: Install native CachyOS / Arch Linux pacman package
-sudo pacman -U gulpsuite-0.2.7-1-x86_64.pkg.tar.gz
+sudo pacman -U gulpsuite-0.2.8-1-x86_64.pkg.tar.gz
 ```
 
 Each installer has a matching `.sha256` file. Gulpsuite verifies it before installing an in-app update. Each macOS `.pkg` installs only on its own architecture. macOS packages are development-signed and not notarized, so allow the first launch in **System Settings → Privacy & Security**. See [Updates and installers](docs/updates-and-installers.md) for how each platform updates and for known limitations.
