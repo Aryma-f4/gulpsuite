@@ -748,11 +748,14 @@ pub async fn audit_address_insertion_points(
                         match ctx.proxy.one_shot_secure(&h, p, &request, tls, 8_000).await {
                             Ok(_) => {
                                 if let Ok(mut log) = collector.lock() {
+                                    let active = crate::scanner::active::active_marker_form(&payload)
+                                        .to_string();
                                     log.push(crate::scanner::active::StoredMarker {
                                         token,
                                         url: url.to_string(),
                                         parameter: point.name.clone(),
                                         payload,
+                                        active,
                                     });
                                 }
                             }
@@ -892,7 +895,12 @@ pub async fn refetch_for_stored_markers(
     let mut findings: Vec<Finding> = Vec::new();
     let mut seen: std::collections::HashSet<(String, String, String)> =
         std::collections::HashSet::new();
-    for (page_url, _status) in pages {
+    for (page_url, status) in pages {
+        // Skip pages that never loaded or returned a client/server error: re-fetching an
+        // unreachable or not-found page wastes a request and cannot surface a stored marker.
+        if *status == 0 || *status >= 400 {
+            continue;
+        }
         let Some((h, p, tls, raw)) =
             crate::scanner::active::InjectionPoint::baseline_request(page_url)
         else {

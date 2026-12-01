@@ -403,33 +403,55 @@ fn database_error(body: &str) -> bool {
 pub fn sql_error_database(body: &str) -> Option<&'static str> {
     let lower = body.to_ascii_lowercase();
     // Each engine's fingerprints are drawn from the combined `database_error` signature list, split
-    // out so only engine-specific tokens classify (a bare "sql syntax" stays unnamed).
+    // out so only engine-specific tokens classify (a bare "sql syntax" stays unnamed). The
+    // signatures are chosen to be mutually exclusive rather than order-lucky: MSSQL uses
+    // "microsoft sql server" (not a bare "sql server", which "mysql server" contains), and Oracle
+    // uses `ora-` followed by a digit via `oracle_error_code` (so "flora-" does not match).
     const BY_ENGINE: [(&str, &[&str]); 5] = [
         ("MySQL", &["mysql", "mysqli_", "mysql_fetch", "mariadb"]),
         (
             "PostgreSQL",
-            &["postgresql", "psqlexception", "pg_query", "syntax error at or near"],
+            &["postgresql", "psqlexception", "pg_query", "pg_sleep", "syntax error at or near"],
         ),
         (
             "MSSQL",
             &[
                 "microsoft ole db provider for sql server",
-                "odbc sql",
-                "unclosed quotation mark",
+                "microsoft sql server",
+                "odbc sql server",
+                "unclosed quotation mark after the character string",
                 "incorrect syntax near",
-                "sql server",
             ],
         ),
         (
             "Oracle",
-            &["ora-00933", "ora-01756", "ora-", "quoted string not properly terminated"],
+            &["quoted string not properly terminated", "pls-", "oracle error"],
         ),
         ("SQLite", &["sqlite3::", "sqlite_error", "unrecognized token:"]),
     ];
-    BY_ENGINE
+    if let Some((name, _)) = BY_ENGINE
         .iter()
         .find(|(_, sigs)| sigs.iter().any(|s| lower.contains(s)))
-        .map(|(name, _)| *name)
+    {
+        return Some(name);
+    }
+    // Oracle `ORA-NNNNN` codes: `ora-` must be followed by a digit, so ordinary words ending in
+    // "ora-" (e.g. "flora-") are not misread as Oracle errors.
+    if oracle_error_code(&lower) {
+        return Some("Oracle");
+    }
+    None
+}
+
+/// True when `lower` contains an `ora-` immediately followed by an ASCII digit (an Oracle error
+/// code such as `ora-00933`), as opposed to an incidental `ora-` inside another word.
+fn oracle_error_code(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    lower.match_indices("ora-").any(|(idx, _)| {
+        bytes
+            .get(idx + 4)
+            .is_some_and(|c| c.is_ascii_digit())
+    })
 }
 
 /// The body shows a server-side template expression being evaluated.
@@ -627,7 +649,7 @@ where
 /// One persistent-XSS marker that was injected during the audit, to be hunted for later.
 #[derive(Clone, Debug)]
 pub struct StoredMarker {
-    /// The unique token embedded in the payload and searched for in the re-fetch.
+    /// The unique token embedded in the payload: distinguishes this injection from every other.
     pub token: String,
     /// The address the payload was submitted to.
     pub url: String,
@@ -635,6 +657,19 @@ pub struct StoredMarker {
     pub parameter: String,
     /// The full payload sent, kept as finding evidence.
     pub payload: String,
+    /// The *active* (executable) substring to hunt for: the payload minus any leading breakout, so
+    /// a page that stored the value HTML-escaped or percent-encoded does not match (the markup would
+    /// not appear verbatim). Matching this rather than the bare token is what keeps safely-escaped
+    /// storage from being reported as a stored-XSS finding.
+    pub active: String,
+}
+
+/// The active (executable) form of a marker payload: the payload with a leading `">` attribute
+/// breakout stripped, leaving the markup (`<svg/onload=alert('token')>`) that must appear verbatim
+/// in a page for the payload to execute there. If the stored value was escaped or encoded, this
+/// substring will not be present.
+pub fn active_marker_form(payload: &str) -> &str {
+    payload.strip_prefix("\">").unwrap_or(payload)
 }
 
 /// A shared log of injected markers, written by the aggregator and read by the re-fetch pass.
@@ -660,10 +695,15 @@ pub fn persistent_marker_payload(token: &str) -> String {
     format!("\"><svg/onload=alert('{token}')>")
 }
 
-/// The recorded markers whose token appears verbatim in `body`: the surfaced stored-XSS markers for
-/// a page. The single search routine the re-fetch pass and its unit test share.
+/// The recorded markers whose *active* payload form appears verbatim in `body`: the surfaced
+/// (executable) stored-XSS markers for a page. A marker that was stored HTML-escaped or
+/// percent-encoded does not match, so safe storage is never reported. The single search routine the
+/// re-fetch pass and its unit test share.
 pub fn markers_found_in<'a>(body: &str, markers: &'a [StoredMarker]) -> Vec<&'a StoredMarker> {
-    markers.iter().filter(|m| body.contains(&m.token)).collect()
+    markers
+        .iter()
+        .filter(|m| !m.active.is_empty() && body.contains(&m.active))
+        .collect()
 }
 
 /// Builds the SQL time-based payloads for a `n`-second delay, one per database family. A delay of
@@ -1122,6 +1162,12 @@ pub fn nosql_injection() -> Check {
 
 /// NoSQL injection – MongoDB, confirmed by a boolean `$ne`/`$eq` operator pair: the always-matching
 /// `$ne` condition leaves the page unchanged while the non-matching `$eq` condition changes it.
+///
+/// Only the JSON operator-object form is used. A `[$ne]=…` string placed in a parameter *value*
+/// (`q=[$ne]=…`) is inert — it builds no operator, because the framework substitutes the whole
+/// value rather than injecting a parameter *name* like `q[$ne]=`. Those param-value pairs are
+/// deliberately omitted so the rule does not claim coverage it does not have; the `{"$ne":null}`
+/// form is the one that turns into a real operator when the value reaches a JSON query body.
 pub fn nosql_injection_boolean() -> Check {
     Check {
         id: "nosqli.mongodb.boolean",
@@ -1129,19 +1175,18 @@ pub fn nosql_injection_boolean() -> Check {
         severity: Severity::High,
         min_tier: Tier::Fast,
         payloads: Payloads {
-            low: &["[$ne]=gulpsuite_nomatch", "[$eq]=gulpsuite_nomatch"],
-            medium: &["{\"$ne\":null}", "{\"$eq\":null}"],
-            high: &["[$ne]=1", "[$eq]=1"],
+            low: &["{\"$ne\":null}", "{\"$eq\":null}"],
+            medium: &["{\"$ne\":\"\"}", "{\"$eq\":\"gulpsuite_nomatch\"}"],
+            high: &[],
             insane: &[],
         },
         detection: Detection::BooleanPair {
             pairs: &[
-                ("[$ne]=gulpsuite_nomatch", "[$eq]=gulpsuite_nomatch"),
                 ("{\"$ne\":null}", "{\"$eq\":null}"),
-                ("[$ne]=1", "[$eq]=1"),
+                ("{\"$ne\":\"\"}", "{\"$eq\":\"gulpsuite_nomatch\"}"),
             ],
         },
-        explain: "A MongoDB `$ne` operator matched every row while `$eq` matched none, proving the value reaches the query as an operator.",
+        explain: "A MongoDB `$ne` operator object matched every row while `$eq` matched none, proving the value reaches the query as an operator.",
     }
 }
 
@@ -1780,35 +1825,79 @@ mod tests {
         assert_eq!(finding.name, "SQL injection \u{2013} PostgreSQL");
     }
 
+    fn marker_for(token: &str) -> StoredMarker {
+        let payload = persistent_marker_payload(token);
+        StoredMarker {
+            token: token.to_string(),
+            url: "http://a.test/post?comment=1".into(),
+            parameter: "comment".into(),
+            active: active_marker_form(&payload).to_string(),
+            payload,
+        }
+    }
+
     #[test]
-    fn stored_markers_are_found_by_token_in_a_page_body() {
+    fn stored_markers_match_only_the_active_payload_form() {
         let token = new_marker_token();
         let other = new_marker_token();
         assert_ne!(token, other, "each marker token must be unique");
+        let markers = vec![marker_for(&token), marker_for(&other)];
 
-        let markers = vec![
-            StoredMarker {
-                token: token.clone(),
-                url: "http://a.test/post?comment=1".into(),
-                parameter: "comment".into(),
-                payload: persistent_marker_payload(&token),
-            },
-            StoredMarker {
-                token: other.clone(),
-                url: "http://a.test/post?comment=1".into(),
-                parameter: "comment".into(),
-                payload: persistent_marker_payload(&other),
-            },
-        ];
-
-        // The first token surfaces on this page; the second does not.
-        let page = format!("<div class=\"comment\">{}</div>", persistent_marker_payload(&token));
-        let hits = markers_found_in(&page, &markers);
+        // Raw, unescaped storage: the executable markup is present -> a finding (only the first).
+        let raw = format!("<div class=\"comment\">{}</div>", persistent_marker_payload(&token));
+        let hits = markers_found_in(&raw, &markers);
         assert_eq!(hits.len(), 1, "only the surfaced marker should be reported");
         assert_eq!(hits[0].token, token);
         assert_eq!(hits[0].parameter, "comment");
 
         assert!(markers_found_in("<p>nothing here</p>", &markers).is_empty());
+    }
+
+    #[test]
+    fn escaped_or_encoded_storage_is_not_a_persistent_finding() {
+        let token = new_marker_token();
+        let markers = vec![marker_for(&token)];
+        let active = active_marker_form(&persistent_marker_payload(&token)).to_string();
+
+        // HTML-escaped storage: the bare token still appears, but the executable markup does not, so
+        // matching on the active form (not the token) must NOT report it.
+        let escaped = active.replace('<', "&lt;").replace('>', "&gt;");
+        assert!(escaped.contains(&token), "the token itself survives HTML-escaping");
+        assert!(
+            markers_found_in(&format!("<div>{escaped}</div>"), &markers).is_empty(),
+            "HTML-escaped (safe) storage must not be reported as stored XSS"
+        );
+
+        // Percent-encoded storage is likewise inert.
+        let encoded = crate::scanner::http::encode(&active);
+        assert!(
+            markers_found_in(&format!("<div>{encoded}</div>"), &markers).is_empty(),
+            "percent-encoded (safe) storage must not be reported as stored XSS"
+        );
+
+        // The raw, executable form IS reported.
+        assert_eq!(
+            markers_found_in(&format!("<div>{active}</div>"), &markers).len(),
+            1,
+            "the raw executable markup must be reported"
+        );
+    }
+
+    #[test]
+    fn oracle_error_codes_do_not_match_incidental_words() {
+        assert_eq!(sql_error_database("ORA-00933: SQL command not properly ended"), Some("Oracle"));
+        assert_eq!(sql_error_database("ORA-01756 quoted string"), Some("Oracle"));
+        // A word that merely ends in "ora-" must not be read as an Oracle error.
+        assert_eq!(sql_error_database("the flora- and fauna- of the region"), None);
+        // MySQL's "server" phrase must not be captured by MSSQL's signatures.
+        assert_eq!(
+            sql_error_database("Warning: supplied argument is not a valid MySQL server handle"),
+            Some("MySQL")
+        );
+        assert_eq!(
+            sql_error_database("[Microsoft][ODBC SQL Server Driver] Unclosed quotation mark"),
+            Some("MSSQL")
+        );
     }
 
     #[test]

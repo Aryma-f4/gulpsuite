@@ -144,6 +144,11 @@ async fn start_stored_xss_origin() -> u16 {
                     // Render every stored comment back unescaped: the stored-XSS sink.
                     let joined = store.lock().unwrap().join("\n");
                     http(200, "text/html", &format!("<div id=board>{joined}</div>"))
+                } else if target.starts_with("/safeboard") {
+                    // Render every stored comment, but HTML-escaped: safe storage, no stored XSS.
+                    let joined = store.lock().unwrap().join("\n");
+                    let escaped = joined.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+                    http(200, "text/html", &format!("<div id=safeboard>{escaped}</div>"))
                 } else {
                     http(404, "text/html", "<h1>404</h1>")
                 };
@@ -636,5 +641,40 @@ async fn persistent_xss_is_found_when_a_marker_surfaces_on_another_page() {
         finding.confidence.contains("/post"),
         "the finding should note the submitting address, got {}",
         finding.confidence
+    );
+}
+
+#[tokio::test]
+async fn escaped_storage_produces_no_persistent_xss_finding() {
+    // The marker is stored, but /safeboard renders it HTML-escaped, so the payload cannot execute
+    // and must NOT be reported — the regression guard for the escaped-storage false positive.
+    let port = start_stored_xss_origin().await;
+    let (proxy, _events) = Proxy::new();
+    let submit = format!("http://127.0.0.1:{port}/post?comment=1");
+    let safeboard = format!("http://127.0.0.1:{port}/safeboard");
+    let profile =
+        gulpsuite::scanner::profile::ScanProfile::for_tier(gulpsuite::scanner::profile::Tier::Deep);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    gulpsuite::scanner::run_audit_for_test(
+        &proxy,
+        &[submit.clone(), safeboard.clone()],
+        &profile,
+        tx,
+    )
+    .await;
+
+    let mut persistent = Vec::new();
+    while let Ok(u) = rx.try_recv() {
+        if let gulpsuite::ui::panels::scanner::ScanUpdate::Live { findings, .. } = u {
+            persistent.extend(findings);
+        }
+    }
+    assert!(
+        persistent
+            .iter()
+            .all(|f| f.name != "Cross-site scripting (persistent)"),
+        "escaped storage must not be reported as stored XSS, got {:?}",
+        persistent.iter().map(|f| &f.name).collect::<Vec<_>>()
     );
 }
