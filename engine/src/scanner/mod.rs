@@ -13,6 +13,7 @@ pub mod crawler;
 pub mod http;
 pub mod nuclei;
 pub mod passive;
+pub mod profile;
 pub mod retirejs_data;
 
 use std::collections::BTreeMap;
