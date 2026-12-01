@@ -445,6 +445,52 @@ fn file_disclosure(body: &str) -> bool {
         || (body.contains("<?php") && body.contains("?>") && body.contains("require"))
 }
 
+/// Jaccard similarity of two response bodies' line multisets, with every
+/// occurrence of `payload` (raw and URL-encoded) removed first so that an
+/// echoed payload does not count as a difference. 1.0 means identical,
+/// 0.0 disjoint; two empty bodies score 1.0. Always finite.
+pub fn body_similarity(a: &str, b: &str, payload: &str) -> f64 {
+    use std::collections::HashMap;
+
+    fn line_counts(body: &str, payload: &str, encoded: &str) -> HashMap<String, usize> {
+        let mut text = body.to_string();
+        if !payload.is_empty() {
+            text = text.replace(payload, "");
+        }
+        if !encoded.is_empty() {
+            text = text.replace(encoded, "");
+        }
+        let mut counts = HashMap::new();
+        for line in text.lines() {
+            *counts.entry(line.to_string()).or_insert(0usize) += 1;
+        }
+        counts
+    }
+
+    let encoded = super::http::encode(payload);
+    let ca = line_counts(a, payload, &encoded);
+    let cb = line_counts(b, payload, &encoded);
+
+    let mut intersection = 0usize;
+    let mut union = 0usize;
+    for (line, &na) in &ca {
+        let nb = cb.get(line).copied().unwrap_or(0);
+        intersection += na.min(nb);
+        union += na.max(nb);
+    }
+    for (line, &nb) in &cb {
+        if !ca.contains_key(line) {
+            union += nb;
+        }
+    }
+
+    if union == 0 {
+        1.0
+    } else {
+        intersection as f64 / union as f64
+    }
+}
+
 /// Path traversal, one payload per encoding the filter might expect.
 pub fn path_traversal() -> Check {
     Check {
@@ -1497,5 +1543,20 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn body_similarity_ignores_the_payload_and_scores_overlap() {
+        let a = "line one\nline two\nline three";
+        let b = "line one\nline two\nline three";
+        assert!((body_similarity(a, b, "x") - 1.0).abs() < 1e-9);
+
+        let c = "line one\nTOKEN\nline three";
+        let d = "line one\nTOKEN\nline four";
+        // Removing TOKEN leaves 2 shared of 3 union ~ 0.5.
+        let s = body_similarity(c, d, "TOKEN");
+        assert!(s > 0.4 && s < 0.7, "got {s}");
+
+        assert!(body_similarity("", "", "x").is_finite());
     }
 }
