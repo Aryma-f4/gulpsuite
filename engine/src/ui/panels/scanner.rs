@@ -3458,6 +3458,8 @@ pub fn parse_api_definition(content: &str, default_host: &str) -> Vec<ApiEndpoin
 }
 
 pub(crate) fn start(app: &mut App) {
+    // A fresh scan never starts blocked by an earlier pause.
+    app.panels.scanner.pause_gate.resume();
     if app.panels.scanner.seed == "http://127.0.0.1:8080/" {
         if let Some(latest) = app
             .log

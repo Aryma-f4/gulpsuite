@@ -678,3 +678,51 @@ async fn escaped_storage_produces_no_persistent_xss_finding() {
         persistent.iter().map(|f| &f.name).collect::<Vec<_>>()
     );
 }
+/// An origin that counts every request it receives.
+async fn start_counting_origin() -> (u16, Arc<std::sync::atomic::AtomicU64>) {
+    let hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let counter = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 16384];
+                let Ok(n) = socket.read(&mut buf).await else { return };
+                if n == 0 {
+                    return;
+                }
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = socket.write_all(http(200, "text/html", "<p>ok</p>").as_bytes()).await;
+            });
+        }
+    });
+    (port, hits)
+}
+
+#[tokio::test]
+async fn a_paused_scan_sends_no_requests() {
+    use std::sync::atomic::Ordering;
+    let (port, hits) = start_counting_origin().await;
+    let (proxy, _e) = Proxy::new();
+    let gate = gulpsuite::scanner::pause::PauseGate::new();
+    gate.pause();
+    let url = format!("http://127.0.0.1:{port}/search?q=x");
+    let profile = gulpsuite::scanner::profile::ScanProfile::for_tier(
+        gulpsuite::scanner::profile::Tier::Fast,
+    );
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let g = gate.clone();
+    let task = tokio::spawn(async move {
+        gulpsuite::scanner::run_audit_with_pause_for_test(&proxy, &[url], &profile, g, tx).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "a paused scan must send nothing");
+    gate.resume();
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(20), task).await;
+    assert!(finished.is_ok(), "the scan finishes once resumed");
+    assert!(hits.load(Ordering::SeqCst) > 0, "resuming lets probes through");
+}

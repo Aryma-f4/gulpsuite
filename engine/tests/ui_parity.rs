@@ -2034,3 +2034,18 @@ fn audit_items_show_live_rule_progress() {
         assert!(h.query_by_label(cell).is_some(), "missing rule cell: {cell}");
     }
 }
+
+#[test]
+fn a_scan_summary_shows_live_request_and_error_counts() {
+    let mut h = harness(false, 1440.0);
+    let scan = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan).unwrap().id;
+    h.state_mut().workspace.tasks.select(scan).unwrap();
+    h.state_mut().panels.scanner.live_counters = gulpsuite::ui::panels::scanner::Counters {
+        requests: 4321,
+        network_errors: 987,
+        findings: 0,
+    };
+    h.run();
+    assert!(h.query_by_label("4321").is_some(), "live request count in Summary");
+    assert!(h.query_by_label("987").is_some(), "live network error count in Summary");
+}

@@ -847,6 +847,8 @@ pub async fn audit_one_address(
             rule_results: Vec::new(),
         };
     };
+    // The baseline is a probe too: a paused scan sends nothing, not even this.
+    ctx.pause_gate.wait().await;
     let baseline = match ctx
         .proxy
         .one_shot_secure(&b_host, b_port, &b_raw, b_tls, 8_000)
@@ -952,7 +954,25 @@ pub async fn run_audit_for_test(
     profile: &crate::scanner::profile::ScanProfile,
     tx: std::sync::mpsc::Sender<crate::ui::panels::scanner::ScanUpdate>,
 ) {
-    let gate = crate::scanner::pause::PauseGate::new();
+    run_audit_with_pause_for_test(
+        proxy,
+        urls,
+        profile,
+        crate::scanner::pause::PauseGate::new(),
+        tx,
+    )
+    .await;
+}
+
+/// Like [`run_audit_for_test`], but every probe first awaits the supplied [`PauseGate`], so a
+/// paused gate sends nothing until it is resumed. The seam the pause e2e drives.
+pub async fn run_audit_with_pause_for_test(
+    proxy: &crate::proxy::Proxy,
+    urls: &[String],
+    profile: &crate::scanner::profile::ScanProfile,
+    gate: crate::scanner::pause::PauseGate,
+    tx: std::sync::mpsc::Sender<crate::ui::panels::scanner::ScanUpdate>,
+) {
     let checks = crate::scanner::active::all_checks();
     let markers: crate::scanner::active::MarkerLog =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

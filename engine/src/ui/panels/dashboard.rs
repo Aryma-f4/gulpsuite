@@ -1010,7 +1010,7 @@ fn summary(app: &mut App, ui: &mut Ui, task: &Task) {
                             .unwrap_or(task.progress.completed)
                             .to_string(),
                     );
-                    let counters = task_counters(task, &app.log, app.panels.scanner.running);
+                    let counters = task_counters(task, &app.log, app.panels.scanner.running, app.panels.scanner.live_counters);
                     let shown = |value: Option<u64>| value.map_or_else(|| "—".to_owned(), |n| n.to_string());
                     ui.label(egui::RichText::new("Requests:").strong());
                     ui.label(shown(counters.requests));
@@ -2132,8 +2132,8 @@ fn apply_command(app: &mut App, command: DashboardCommand) {
                         }
                     }
                     if is_scan {
-                        app.panels.scanner.running = false;
-                        app.scanner_updates = None;
+                        // Block the live scan before its next probe; it stays alive so its rows persist.
+                        app.panels.scanner.pause_gate.pause();
                     }
                     app.status = "Task paused".into();
                 }
@@ -2177,7 +2177,10 @@ fn apply_command(app: &mut App, command: DashboardCommand) {
                             app.panels.scanner.seed = scope.clone();
                             app.panels.scanner.urls_to_scan = scope;
                         }
-                        if !app.panels.scanner.running {
+                        app.panels.scanner.pause_gate.resume();
+                        // A live scan that was merely paused is unblocked above; only restart when
+                        // there is no live scan left to resume.
+                        if !(app.panels.scanner.running && app.scanner_updates.is_some()) {
                             super::scanner::start(app);
                         }
                     }
@@ -2210,6 +2213,8 @@ fn apply_command(app: &mut App, command: DashboardCommand) {
                     .is_some_and(|task| task.kind == TaskKind::Scan)
                 {
                     app.panels.scanner.running = false;
+                    // A paused scan is blocked on the gate; release it so the thread can wind down.
+                    app.panels.scanner.pause_gate.resume();
                 }
                 app.status = "Task cancelled".into();
             }
@@ -2361,6 +2366,7 @@ pub fn task_counters(
     task: &Task,
     log: &std::collections::VecDeque<crate::ui::app::Transaction>,
     scanner_running: bool,
+    live: crate::ui::panels::scanner::Counters,
 ) -> TaskCounters {
     match task.kind {
         // A live task works on what the proxy captured: every transaction is one request, and an
@@ -2371,8 +2377,9 @@ pub fn task_counters(
             in_progress: Some(0),
         },
         TaskKind::Scan => TaskCounters {
+            requests: Some(live.requests),
+            network_errors: Some(live.network_errors),
             in_progress: Some(u64::from(scanner_running && task.state == TaskState::Running)),
-            ..Default::default()
         },
         _ => TaskCounters::default(),
     }
@@ -2455,18 +2462,23 @@ mod tests {
         }
         let live = workspace.tasks.iter().find(|task| task.kind == TaskKind::LiveAudit).unwrap();
         assert_eq!(
-            task_counters(live, &log, false),
+            task_counters(live, &log, false, Default::default()),
             TaskCounters { requests: Some(3), network_errors: Some(1), in_progress: Some(0) }
         );
         let mut scan = live.clone();
         scan.kind = TaskKind::Scan;
         scan.state = TaskState::Running;
         assert_eq!(
-            task_counters(&scan, &log, true),
-            TaskCounters { requests: None, network_errors: None, in_progress: Some(1) },
-            "a scan's requests are not tracked, so they stay blank rather than invented"
+            task_counters(
+                &scan,
+                &log,
+                true,
+                crate::ui::panels::scanner::Counters { requests: 9, network_errors: 2, findings: 0 }
+            ),
+            TaskCounters { requests: Some(9), network_errors: Some(2), in_progress: Some(1) },
+            "a scan's counters come from its live totals"
         );
-        assert_eq!(task_counters(&scan, &log, false).in_progress, Some(0));
+        assert_eq!(task_counters(&scan, &log, false, Default::default()).in_progress, Some(0));
     }
 
     #[test]
