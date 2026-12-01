@@ -1335,9 +1335,20 @@ impl App {
                         self.scanner_findings = findings.len();
                         done = Some((findings, pages));
                     }
-                    // Per-address audit progress and running counters are surfaced in Task 6.
-                    panels::scanner::ScanUpdate::AuditItem(_) => {}
-                    panels::scanner::ScanUpdate::Counters { .. } => {}
+                    panels::scanner::ScanUpdate::AuditItem(item) => {
+                        self.panels.scanner.upsert_audit_item(item);
+                    }
+                    panels::scanner::ScanUpdate::Counters {
+                        requests,
+                        network_errors,
+                        findings,
+                    } => {
+                        self.panels.scanner.live_counters = panels::scanner::Counters {
+                            requests,
+                            network_errors,
+                            findings,
+                        };
+                    }
                 }
             }
             if let Some((findings, pages)) = done {
@@ -3178,6 +3189,11 @@ impl App {
 
     /// Drops the captured history. The site map is tagged with the history version, so it has to be
     /// invalidated too or it would keep showing rows that no longer exist.
+    /// Upsert a live audit item by URL: replace in place (keeping its position) or append.
+    pub fn apply_audit_item(&mut self, item: panels::scanner::AuditItemUpdate) {
+        self.panels.scanner.upsert_audit_item(item);
+    }
+
     pub fn clear_log(&mut self) {
         let count = self.log.len();
         self.log.clear();

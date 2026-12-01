@@ -915,11 +915,27 @@ pub struct ScannerPanel {
     pub selected_finding: Option<usize>,
     /// Gate every probe waits on, so Pause/Resume can hold a running audit (wired in Task 10).
     pub pause_gate: crate::scanner::pause::PauseGate,
+    /// Live per-address audit state, upserted by URL as `ScanUpdate::AuditItem`s arrive.
+    pub audit_items: Vec<AuditItemUpdate>,
+    /// Latest running totals from `ScanUpdate::Counters`.
+    pub live_counters: Counters,
+}
+
+impl ScannerPanel {
+    /// Upsert a live audit item by URL: replace in place (keeping position) or append.
+    pub fn upsert_audit_item(&mut self, item: AuditItemUpdate) {
+        match self.audit_items.iter_mut().find(|e| e.url == item.url) {
+            Some(existing) => *existing = item,
+            None => self.audit_items.push(item),
+        }
+    }
 }
 
 impl Default for ScannerPanel {
     fn default() -> Self {
         ScannerPanel {
+            audit_items: Vec::new(),
+            live_counters: Counters::default(),
             seed: "http://127.0.0.1:8080/".into(),
             host: "127.0.0.1:8080".into(),
             max_depth: 2,
@@ -4034,6 +4050,14 @@ pub enum ScanUpdate {
         network_errors: u64,
         findings: usize,
     },
+}
+
+/// Running totals across the whole audit.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Counters {
+    pub requests: u64,
+    pub network_errors: u64,
+    pub findings: usize,
 }
 
 /// A snapshot of one address's active audit: how far through its rules it is, how many

@@ -1962,3 +1962,28 @@ fn the_operator_can_pick_which_vulnerability_classes_the_scan_runs() {
         h.render().unwrap().save(std::path::Path::new(&dir).join("vuln-picker.png")).unwrap();
     }
 }
+
+#[test]
+fn the_scanner_panel_tracks_live_audit_items() {
+    let mut h = harness(false, 1440.0);
+    let mk = |url: &str, run: usize| gulpsuite::ui::panels::scanner::AuditItemUpdate {
+        url: url.into(),
+        host: "http://a.test".into(),
+        path: "/".into(),
+        insertion_points: 2,
+        rules_run: run,
+        rules_total: 5,
+        requests: run as u64,
+        network_errors: 0,
+        issues: 0,
+        status: gulpsuite::ui::panels::scanner::AuditStatus::Auditing,
+        rule_results: vec![],
+    };
+    h.state_mut().apply_audit_item(mk("http://a.test/x", 1));
+    h.state_mut().apply_audit_item(mk("http://a.test/x", 3));
+    h.state_mut().apply_audit_item(mk("http://a.test/y", 2));
+    let items = &h.state().panels.scanner.audit_items;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].url, "http://a.test/x");
+    assert_eq!(items.iter().find(|i| i.url.ends_with("/x")).unwrap().rules_run, 3);
+}
