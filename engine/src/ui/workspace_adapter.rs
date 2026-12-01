@@ -203,17 +203,8 @@ impl WorkspaceAdapter {
             }
             // Per-address audit state lives on the scanner panel; the workspace has no per-item view.
             ScanUpdate::AuditItem(_) => {}
-            ScanUpdate::Counters {
-                requests,
-                network_errors,
-                findings,
-            } => {
-                if let Some(task) = workspace.tasks.get_mut(task_id) {
-                    task.progress.status = format!(
-                        "{requests} request(s), {network_errors} network error(s), {findings} issue(s)"
-                    );
-                }
-            }
+            // counters live on panels.scanner.live_counters; Task 10 renders them
+            ScanUpdate::Counters { .. } => {}
         }
     }
 

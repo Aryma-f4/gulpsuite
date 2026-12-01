@@ -1980,10 +1980,11 @@ fn the_scanner_panel_tracks_live_audit_items() {
         rule_results: vec![],
     };
     h.state_mut().apply_audit_item(mk("http://a.test/x", 1));
-    h.state_mut().apply_audit_item(mk("http://a.test/x", 3));
     h.state_mut().apply_audit_item(mk("http://a.test/y", 2));
+    h.state_mut().apply_audit_item(mk("http://a.test/x", 3));
     let items = &h.state().panels.scanner.audit_items;
     assert_eq!(items.len(), 2);
-    assert_eq!(items[0].url, "http://a.test/x");
-    assert_eq!(items.iter().find(|i| i.url.ends_with("/x")).unwrap().rules_run, 3);
+    assert!(items[0].url.ends_with("/x"));
+    assert_eq!(items[0].rules_run, 3);
+    assert!(items[1].url.ends_with("/y"));
 }

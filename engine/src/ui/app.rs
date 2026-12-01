@@ -3187,13 +3187,13 @@ impl App {
         }
     }
 
-    /// Drops the captured history. The site map is tagged with the history version, so it has to be
-    /// invalidated too or it would keep showing rows that no longer exist.
     /// Upsert a live audit item by URL: replace in place (keeping its position) or append.
     pub fn apply_audit_item(&mut self, item: panels::scanner::AuditItemUpdate) {
         self.panels.scanner.upsert_audit_item(item);
     }
 
+    /// Drops the captured history. The site map is tagged with the history version, so it has to be
+    /// invalidated too or it would keep showing rows that no longer exist.
     pub fn clear_log(&mut self) {
         let count = self.log.len();
         self.log.clear();
