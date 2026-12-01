@@ -1125,6 +1125,23 @@ impl ScannerPanel {
         }
     }
 
+    /// Load a saved config. If its strength/threshold differ from the tier's defaults it becomes
+    /// Custom (preset 4) so `effective_profile()` honours the saved knobs; otherwise the plain tier.
+    pub fn apply_saved_profile(&mut self, saved: &crate::scanner::SavedProfile) {
+        self.apply_preset(saved.tier);
+        let tier = crate::scanner::profile::tier_from_preset(saved.tier);
+        let base = crate::scanner::profile::ScanProfile::for_tier(tier);
+        let strength = strength_from_index(saved.strength);
+        let threshold = threshold_from_index(saved.threshold);
+        if strength != base.strength || threshold != base.threshold {
+            let mut p = base;
+            p.strength = strength;
+            p.threshold = threshold;
+            self.profile = p;
+            self.config_preset = 4;
+        }
+    }
+
     fn ensure_saved_profiles_loaded(&mut self) {
         if !self.saved_profiles_loaded {
             self.saved_profiles_loaded = true;
@@ -2013,10 +2030,7 @@ fn draw_launcher_step_configuration(app: &mut App, ui: &mut Ui) {
                         )
                         .clicked()
                     {
-                        let panel = &mut app.panels.scanner;
-                        panel.apply_preset(custom.tier);
-                        panel.profile.strength = strength_from_index(custom.strength);
-                        panel.profile.threshold = threshold_from_index(custom.threshold);
+                        app.panels.scanner.apply_saved_profile(&custom);
                     }
                 }
             });
@@ -2036,7 +2050,7 @@ fn draw_launcher_step_configuration(app: &mut App, ui: &mut Ui) {
             "Enable active vulnerability checks",
         );
         if app.panels.scanner.active_checks {
-            vulnerability_class_picker(app, ui);
+            scan_rules_table(app, ui);
         }
         ui.checkbox(
             &mut app.panels.scanner.only_high,
@@ -2229,7 +2243,7 @@ fn draw_bchecks_section(app: &mut App, ui: &mut Ui) {
 /// Rules table over every active check (GitHub issue #3): enable or disable individual rules, see
 /// each rule's minimum tier, and set the scan's confidence threshold and payload strength.
 /// The enabled set is stored by rule name in `enabled_vuln_checks`, which the scan reads.
-fn vulnerability_class_picker(app: &mut App, ui: &mut Ui) {
+fn scan_rules_table(app: &mut App, ui: &mut Ui) {
     let checks = crate::scanner::active::all_checks();
     let selected = app.panels.scanner.enabled_vuln_checks.len();
     let total = checks.len();
@@ -2259,7 +2273,7 @@ fn vulnerability_class_picker(app: &mut App, ui: &mut Ui) {
                             ui.selectable_value(&mut strength, i, *n);
                         }
                     });
-                ui.label("Threshold:");
+                ui.label("Scan-wide threshold:");
                 egui::ComboBox::from_id_salt("scanner-rules-threshold")
                     .selected_text(["Low", "Medium", "High"][threshold])
                     .show_ui(ui, |ui| {
@@ -2276,13 +2290,12 @@ fn vulnerability_class_picker(app: &mut App, ui: &mut Ui) {
                 panel.profile = p;
                 panel.config_preset = 4; // Custom
             }
-            let threshold_label = ["Low", "Medium", "High"][threshold];
             ui.add_space(2.0);
             egui::Grid::new("scanner-rules-table")
                 .striped(true)
-                .num_columns(5)
+                .num_columns(3)
                 .show(ui, |ui| {
-                    for h in ["On", "Rule", "Severity", "Min tier", "Threshold"] {
+                    for h in ["On", "Rule", "Min tier"] {
                         ui.label(RichText::new(h).strong());
                     }
                     ui.end_row();
@@ -2297,9 +2310,7 @@ fn vulnerability_class_picker(app: &mut App, ui: &mut Ui) {
                             }
                         }
                         ui.label(name);
-                        ui.label(format!("{:?}", check.severity));
                         ui.label(format!("{:?}", check.min_tier));
-                        ui.label(threshold_label);
                         ui.end_row();
                     }
                 });

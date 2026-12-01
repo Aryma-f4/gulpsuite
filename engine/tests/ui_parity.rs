@@ -2056,7 +2056,7 @@ fn deep_card_shows_its_real_limits_and_warns() {
     h.get_by_label("New scan").click();
     h.state_mut().panels.scanner.launcher_tab = 1;
     h.run();
-    assert!(h.state().panels.scanner.preset_name() == "Balanced"); // default
+    assert_eq!(h.state().panels.scanner.preset_name(), "Balanced"); // default
     h.state_mut().panels.scanner.apply_preset(3);
     assert_eq!(h.state().panels.scanner.preset_name(), "Deep");
     let text = gulpsuite::ui::panels::scanner::tier_limits_text(3);
@@ -2064,4 +2064,19 @@ fn deep_card_shows_its_real_limits_and_warns() {
     assert!(text.to_lowercase().contains("warning"), "{text}");
     assert!(text.contains("unlimited"), "{text}");
     assert!(!gulpsuite::ui::panels::scanner::tier_limits_text(2).to_lowercase().contains("warning"));
+}
+
+#[test]
+fn loading_a_saved_config_with_edited_knobs_honours_them() {
+    use gulpsuite::scanner::profile::Strength;
+    use gulpsuite::scanner::SavedProfile;
+    let mut h = harness(false, 1440.0);
+    let p = &mut h.state_mut().panels.scanner;
+    // Balanced default strength is High (2); saved Insane (3).
+    p.apply_saved_profile(&SavedProfile { name: "x".into(), tier: 2, strength: 3, threshold: 1 });
+    assert_eq!(p.preset_name(), "Custom");
+    assert_eq!(p.effective_profile().strength, Strength::Insane);
+    // Matching the tier default keeps the plain tier.
+    p.apply_saved_profile(&SavedProfile { name: "y".into(), tier: 2, strength: 2, threshold: 1 });
+    assert_eq!(p.preset_name(), "Balanced");
 }
