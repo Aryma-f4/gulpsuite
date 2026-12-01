@@ -1273,8 +1273,18 @@ mod tests {
         assert!(checks.iter().any(|c| c.id == "sqli.error"));
         for c in &checks {
             assert!(!c.payloads.all().is_empty(), "{} has no payloads", c.id);
-            assert!(c.payloads.up_to(Strength::Low).len() <= c.payloads.all().len());
+            assert_eq!(c.min_tier, Tier::Lightweight, "{} min_tier", c.id);
         }
+    }
+
+    #[test]
+    fn payloads_accumulate_by_strength() {
+        let p = Payloads { low: &["a"], medium: &["b"], high: &["c"], insane: &["d"] };
+        assert_eq!(p.up_to(Strength::Low), ["a"]);
+        assert_eq!(p.up_to(Strength::Medium), ["a", "b"]);
+        assert_eq!(p.up_to(Strength::High), ["a", "b", "c"]);
+        assert_eq!(p.up_to(Strength::Insane), ["a", "b", "c", "d"]);
+        assert_eq!(p.all(), p.up_to(Strength::Insane));
     }
 
     #[test]
