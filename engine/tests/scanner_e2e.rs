@@ -248,18 +248,46 @@ async fn an_audit_emits_per_address_rule_progress() {
     let (tx, rx) = std::sync::mpsc::channel();
     gulpsuite::scanner::run_audit_for_test(&proxy, &[url.clone()], &profile, tx).await;
     let mut saw_done = false;
+    let mut saw_counters = false;
     while let Ok(u) = rx.try_recv() {
-        if let gulpsuite::ui::panels::scanner::ScanUpdate::AuditItem(item) = u {
-            if item.url == url
-                && matches!(item.status, gulpsuite::ui::panels::scanner::AuditStatus::Done)
-            {
-                assert_eq!(item.rules_run, item.rules_total);
-                assert!(item.requests > 0);
-                saw_done = true;
+        match u {
+            gulpsuite::ui::panels::scanner::ScanUpdate::AuditItem(item) => {
+                if item.url == url
+                    && matches!(item.status, gulpsuite::ui::panels::scanner::AuditStatus::Done)
+                {
+                    assert_eq!(item.rules_run, item.rules_total);
+                    assert!(item.requests > 0);
+                    // Task 9 renders the per-rule detail list, so the Done item must carry one
+                    // RuleResult per rule that ran.
+                    assert_eq!(
+                        item.rule_results.len(),
+                        item.rules_total,
+                        "a Done AuditItem must carry one RuleResult per rule"
+                    );
+                    assert!(!item.rule_results.is_empty(), "rule_results must not be empty");
+                    // The origin errors on a quote, so SQL injection is a confirmed Issue here.
+                    let sqli = item
+                        .rule_results
+                        .iter()
+                        .find(|r| r.name == "SQL injection")
+                        .expect("SQL injection rule should be present");
+                    assert!(
+                        matches!(sqli.outcome, gulpsuite::ui::panels::scanner::RuleOutcome::Issue),
+                        "SQL injection should be an Issue against this vulnerable origin, got {:?}",
+                        sqli.outcome
+                    );
+                    saw_done = true;
+                }
             }
+            gulpsuite::ui::panels::scanner::ScanUpdate::Counters { requests, .. } => {
+                assert!(requests > 0);
+                saw_counters = true;
+            }
+            _ => {}
         }
     }
     assert!(saw_done, "no Done AuditItem for the audited address");
+    assert!(saw_counters, "no Counters update was emitted");
 }
 
 #[tokio::test]

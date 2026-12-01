@@ -263,6 +263,7 @@ pub struct AddressAudit {
     pub requests: u64,
     pub network_errors: u64,
     pub issues: usize,
+    pub rule_results: Vec<crate::ui::panels::scanner::RuleResult>,
 }
 
 /// What one probe task concluded.
@@ -271,94 +272,70 @@ struct ProbeOut {
     finding: Option<Finding>,
 }
 
-/// Audit one address with the given profile and report live per-address progress on `tx`.
-///
-/// Builds a baseline, derives the insertion points the profile allows (capped by
-/// `max_points_per_page`), then runs every [`active::all_checks`] rule against each point,
-/// counting requests and network errors. Emits an [`AuditItemUpdate`] as the status moves
-/// `Queued -> Auditing -> Done` (intermediate `Auditing` updates are rate-limited to about one
-/// per 250 ms), the final one carrying `rules_run == rules_total` and `status == Done`.
-///
-/// Probes within a rule run concurrently up to `concurrency`; each waits on `pause_gate` before it
-/// is sent, so a paused scan sends nothing until resumed. Returns the findings and counters so the
-/// caller can fold them into the overall scan.
-///
-/// [`AuditItemUpdate`]: crate::ui::panels::scanner::AuditItemUpdate
+/// The shared I/O context an audit needs: where to send probes, the pause gate to honour, how much
+/// concurrency and delay to apply, and the channel to report progress on.
+pub struct AuditCtx<'a> {
+    pub proxy: &'a crate::proxy::Proxy,
+    pub pause_gate: &'a crate::scanner::pause::PauseGate,
+    pub concurrency: usize,
+    pub delay_ms: u64,
+    pub tx: &'a std::sync::mpsc::Sender<crate::ui::panels::scanner::ScanUpdate>,
+}
+
+/// Build an [`AuditItemUpdate`](crate::ui::panels::scanner::AuditItemUpdate), splitting host/path
+/// from `url`. The one place the struct is constructed, shared by the seam and the real scan loop.
 #[allow(clippy::too_many_arguments)]
-pub async fn audit_one_address(
-    proxy: &crate::proxy::Proxy,
+pub fn audit_item_update(
     url: &str,
-    profile: &crate::scanner::profile::ScanProfile,
-    pause_gate: &crate::scanner::pause::PauseGate,
-    concurrency: usize,
-    delay_ms: u64,
-    tx: &std::sync::mpsc::Sender<crate::ui::panels::scanner::ScanUpdate>,
-) -> AddressAudit {
-    use crate::ui::panels::scanner::{
-        AuditItemUpdate, AuditStatus, RuleOutcome, RuleResult, ScanUpdate,
-    };
-
+    insertion_points: usize,
+    rules_run: usize,
+    rules_total: usize,
+    requests: u64,
+    network_errors: u64,
+    issues: usize,
+    status: crate::ui::panels::scanner::AuditStatus,
+    rule_results: Vec<crate::ui::panels::scanner::RuleResult>,
+) -> crate::ui::panels::scanner::AuditItemUpdate {
     let (host, path) = split(url).unwrap_or_else(|| (String::new(), "/".to_string()));
-    let checks = crate::scanner::active::all_checks();
+    crate::ui::panels::scanner::AuditItemUpdate {
+        url: url.to_string(),
+        host,
+        path,
+        insertion_points,
+        rules_run,
+        rules_total,
+        requests,
+        network_errors,
+        issues,
+        status,
+        rule_results,
+    }
+}
+
+/// Audit the profile-gated insertion points of ONE address against `checks`, given its already
+/// fetched `baseline`. This is the single aggregator both the testable seam and the real scan loop
+/// run through, so the path that fills `rule_results` is the one the tests exercise.
+///
+/// Emits an [`AuditItemUpdate`](crate::ui::panels::scanner::AuditItemUpdate) as the address moves
+/// `Auditing -> Done` (intermediate `Auditing` updates rate-limited to about one per 250 ms); the
+/// `Done` item carries `rules_run == checks.len()` and one [`RuleResult`] per check. Probes within a
+/// rule run concurrently up to `ctx.concurrency`, each waiting on `ctx.pause_gate` before it is sent.
+/// `prior_requests`/`prior_errors` fold in the baseline the caller already spent. Returns the
+/// findings and counters so the caller can merge them into the overall scan.
+///
+/// [`RuleResult`]: crate::ui::panels::scanner::RuleResult
+pub async fn audit_address_insertion_points(
+    ctx: &AuditCtx<'_>,
+    url: &str,
+    baseline: &crate::scanner::http::Response,
+    profile: &crate::scanner::profile::ScanProfile,
+    checks: &[crate::scanner::active::Check],
+    prior_requests: u64,
+    prior_errors: u64,
+) -> AddressAudit {
+    use crate::ui::panels::scanner::{AuditStatus, RuleOutcome, RuleResult, ScanUpdate};
+
     let rules_total = checks.len();
-
-    let snapshot = |status: AuditStatus,
-                    insertion_points: usize,
-                    rules_run: usize,
-                    requests: u64,
-                    network_errors: u64,
-                    issues: usize,
-                    rule_results: Vec<RuleResult>| {
-        ScanUpdate::AuditItem(AuditItemUpdate {
-            url: url.to_string(),
-            host: host.clone(),
-            path: path.clone(),
-            insertion_points,
-            rules_run,
-            rules_total,
-            requests,
-            network_errors,
-            issues,
-            status,
-            rule_results,
-        })
-    };
-
-    let _ = tx.send(snapshot(AuditStatus::Queued, 0, 0, 0, 0, 0, Vec::new()));
-
-    let mut requests: u64 = 0;
-    let mut network_errors: u64 = 0;
-
-    // A baseline we can diff every probe against. Without it there is nothing to audit.
-    let Some((b_host, b_port, b_tls, b_raw)) =
-        crate::scanner::active::InjectionPoint::baseline_request(url)
-    else {
-        let _ = tx.send(snapshot(AuditStatus::Skipped, 0, rules_total, 0, 0, 0, Vec::new()));
-        return AddressAudit { findings: Vec::new(), requests, network_errors, issues: 0 };
-    };
-    requests += 1;
-    let baseline = match proxy
-        .one_shot_secure(&b_host, b_port, &b_raw, b_tls, 8_000)
-        .await
-    {
-        Ok((_, text)) => crate::scanner::http::parse_response(&text),
-        Err(_) => {
-            network_errors += 1;
-            // No baseline means no probes, but the address is still accounted for: report every
-            // rule as "run" so rules_run == rules_total holds for the Done item.
-            let _ = tx.send(snapshot(
-                AuditStatus::Done,
-                0,
-                rules_total,
-                requests,
-                network_errors,
-                0,
-                Vec::new(),
-            ));
-            return AddressAudit { findings: Vec::new(), requests, network_errors, issues: 0 };
-        }
-    };
-
     let mut points =
         crate::scanner::crawler::injection_points(url, &baseline.body, &profile.insertion_points);
     if let Some(cap) = profile.max_points_per_page {
@@ -366,24 +343,29 @@ pub async fn audit_one_address(
     }
     let insertion_points = points.len();
 
-    let _ = tx.send(snapshot(
-        AuditStatus::Auditing,
+    let mut requests = prior_requests;
+    let mut network_errors = prior_errors;
+
+    let _ = ctx.tx.send(ScanUpdate::AuditItem(audit_item_update(
+        url,
         insertion_points,
         0,
+        rules_total,
         requests,
         network_errors,
         0,
+        AuditStatus::Auditing,
         Vec::new(),
-    ));
+    )));
 
-    let baseline = std::sync::Arc::new(baseline);
-    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+    let baseline = std::sync::Arc::new(baseline.clone());
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(ctx.concurrency.max(1)));
     let mut rule_results: Vec<RuleResult> = Vec::new();
     let mut findings: Vec<Finding> = Vec::new();
     let mut rules_run = 0usize;
     let mut last_emit = std::time::Instant::now();
 
-    for check in &checks {
+    for check in checks {
         let mut tasks = Vec::new();
         for point in &points {
             for payload in check.payloads.all() {
@@ -393,8 +375,9 @@ pub async fn audit_one_address(
                 let Ok(permit) = sem.clone().acquire_owned().await else {
                     continue;
                 };
-                let proxy = proxy.clone();
-                let pause_gate = pause_gate.clone();
+                let proxy = ctx.proxy.clone();
+                let pause_gate = ctx.pause_gate.clone();
+                let delay_ms = ctx.delay_ms;
                 let check = check.clone();
                 let url = url.to_string();
                 let param = point.name.clone();
@@ -469,37 +452,96 @@ pub async fn audit_one_address(
 
         // Rate-limit the intermediate progress to about one update per 250 ms per address.
         if last_emit.elapsed() >= std::time::Duration::from_millis(250) {
-            let _ = tx.send(snapshot(
-                AuditStatus::Auditing,
+            let _ = ctx.tx.send(ScanUpdate::AuditItem(audit_item_update(
+                url,
                 insertion_points,
                 rules_run,
+                rules_total,
                 requests,
                 network_errors,
                 findings.len(),
+                AuditStatus::Auditing,
                 rule_results.clone(),
-            ));
+            )));
             last_emit = std::time::Instant::now();
         }
     }
 
     let issues = findings.len();
-    let _ = tx.send(snapshot(
-        AuditStatus::Done,
+    let _ = ctx.tx.send(ScanUpdate::AuditItem(audit_item_update(
+        url,
         insertion_points,
         rules_run,
+        rules_total,
         requests,
         network_errors,
         issues,
-        rule_results,
-    ));
+        AuditStatus::Done,
+        rule_results.clone(),
+    )));
 
-    AddressAudit { findings, requests, network_errors, issues }
+    AddressAudit { findings, requests, network_errors, issues, rule_results }
+}
+
+/// Audit one address end to end: fetch its baseline, then run [`audit_address_insertion_points`].
+/// Emits the leading `Queued` item itself; the aggregator emits `Auditing -> Done`.
+pub async fn audit_one_address(
+    ctx: &AuditCtx<'_>,
+    url: &str,
+    profile: &crate::scanner::profile::ScanProfile,
+    checks: &[crate::scanner::active::Check],
+) -> AddressAudit {
+    use crate::ui::panels::scanner::{AuditStatus, ScanUpdate};
+
+    let rules_total = checks.len();
+    let _ = ctx.tx.send(ScanUpdate::AuditItem(audit_item_update(
+        url, 0, 0, rules_total, 0, 0, 0, AuditStatus::Queued, Vec::new(),
+    )));
+
+    // A baseline we can diff every probe against. Without it there is nothing to audit.
+    let Some((b_host, b_port, b_tls, b_raw)) =
+        crate::scanner::active::InjectionPoint::baseline_request(url)
+    else {
+        let _ = ctx.tx.send(ScanUpdate::AuditItem(audit_item_update(
+            url, 0, 0, rules_total, 0, 0, 0, AuditStatus::Skipped, Vec::new(),
+        )));
+        return AddressAudit {
+            findings: Vec::new(),
+            requests: 0,
+            network_errors: 0,
+            issues: 0,
+            rule_results: Vec::new(),
+        };
+    };
+    let baseline = match ctx
+        .proxy
+        .one_shot_secure(&b_host, b_port, &b_raw, b_tls, 8_000)
+        .await
+    {
+        Ok((_, text)) => crate::scanner::http::parse_response(&text),
+        Err(_) => {
+            // No baseline means no probes, but the address is still accounted for.
+            let _ = ctx.tx.send(ScanUpdate::AuditItem(audit_item_update(
+                url, 0, rules_total, rules_total, 1, 1, 0, AuditStatus::Done, Vec::new(),
+            )));
+            return AddressAudit {
+                findings: Vec::new(),
+                requests: 1,
+                network_errors: 1,
+                issues: 0,
+                rule_results: Vec::new(),
+            };
+        }
+    };
+
+    audit_address_insertion_points(ctx, url, &baseline, profile, checks, 1, 0).await
 }
 
 /// Audit a list of addresses with the profile and stream [`ScanUpdate`] events on `tx`.
 ///
-/// The testable seam: the UI scan loop and the end-to-end tests share this per-address audit, so
-/// the engine can be exercised without the UI. Emits per-address
+/// The testable seam: the UI scan loop and the end-to-end tests share the same aggregator
+/// ([`audit_address_insertion_points`]), so the engine can be exercised without the UI. Runs every
+/// [`active::all_checks`](crate::scanner::active::all_checks) rule. Emits per-address
 /// [`AuditItem`](crate::ui::panels::scanner::ScanUpdate::AuditItem) progress plus running
 /// [`Counters`](crate::ui::panels::scanner::ScanUpdate::Counters) as the totals change.
 pub async fn run_audit_for_test(
@@ -509,11 +551,19 @@ pub async fn run_audit_for_test(
     tx: std::sync::mpsc::Sender<crate::ui::panels::scanner::ScanUpdate>,
 ) {
     let gate = crate::scanner::pause::PauseGate::new();
+    let checks = crate::scanner::active::all_checks();
+    let ctx = AuditCtx {
+        proxy,
+        pause_gate: &gate,
+        concurrency: 8,
+        delay_ms: 0,
+        tx: &tx,
+    };
     let mut total_requests: u64 = 0;
     let mut total_errors: u64 = 0;
     let mut total_findings: usize = 0;
     for url in urls {
-        let audit = audit_one_address(proxy, url, profile, &gate, 8, 0, &tx).await;
+        let audit = audit_one_address(&ctx, url, profile, &checks).await;
         total_requests += audit.requests;
         total_errors += audit.network_errors;
         total_findings += audit.findings.len();
