@@ -45,7 +45,15 @@ fn browser_dom(
     let errors = config.profile_dir.join("browser.log");
     let mut command = install.command(&config).unwrap();
     command
-        .args(["--headless", "--disable-gpu", "--dump-dom", "--timeout=10000"])
+        .args([
+            "--headless",
+            "--disable-gpu",
+            "--dump-dom",
+            "--timeout=10000",
+            // Chromium's own log, so a run that exits cleanly with an empty page still says why.
+            "--enable-logging=stderr",
+            "--v=1",
+        ])
         .stdout(Stdio::from(std::fs::File::create(&output).unwrap()))
         .stderr(Stdio::from(std::fs::File::create(&errors).unwrap()));
     let mut child = command.spawn().unwrap();
@@ -139,6 +147,13 @@ async fn bundled_chromium_http_https_and_upstream_validation() {
             .await
             .unwrap();
         if !dom.contains("gulp-browser-proof") {
+            let log = std::fs::read_to_string(root.join(scheme).join("browser.log")).unwrap_or_default();
+            let tail: Vec<&str> = log.lines().rev().take(60).collect();
+            eprintln!(
+                "browser smoke {scheme}: page was {} bytes; last Chromium log lines:\n{}",
+                dom.len(),
+                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+            );
             while let Ok(event) = events.try_recv() {
                 match event {
                     gulpsuite::proxy::Event::Error(error) => {
