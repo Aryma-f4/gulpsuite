@@ -148,11 +148,29 @@ async fn bundled_chromium_http_https_and_upstream_validation() {
             .unwrap();
         if !dom.contains("gulp-browser-proof") {
             let log = std::fs::read_to_string(root.join(scheme).join("browser.log")).unwrap_or_default();
-            let tail: Vec<&str> = log.lines().rev().take(60).collect();
+            // Chromium's exit dumps histograms; keep only lines that can explain an empty page.
+            let port_text = port.to_string();
+            let relevant: Vec<&str> = log
+                .lines()
+                .filter(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    !lower.starts_with("histogram")
+                        && (lower.contains("error")
+                            || lower.contains("warning")
+                            || lower.contains("net::")
+                            || lower.contains("ssl")
+                            || lower.contains("cert")
+                            || lower.contains("proxy")
+                            || lower.contains("tunnel")
+                            || line.contains(&port_text))
+                })
+                .collect();
             eprintln!(
-                "browser smoke {scheme}: page was {} bytes; last Chromium log lines:\n{}",
+                "browser smoke {scheme}: page was {} bytes; {} of {} Chromium log lines look relevant:\n{}",
                 dom.len(),
-                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+                relevant.len(),
+                log.lines().count(),
+                relevant.iter().rev().take(80).rev().copied().collect::<Vec<_>>().join("\n")
             );
             while let Ok(event) = events.try_recv() {
                 match event {
