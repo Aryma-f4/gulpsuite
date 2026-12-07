@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+### Changed
+- Fewer false positives from missing security headers ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)). Severities now follow Burp rather than ZAP: a missing Strict-Transport-Security header is Low, and missing Content-Security-Policy, X-Frame-Options, X-Content-Type-Options, Referrer-Policy and Permissions-Policy headers are informational. HSTS is reported only on HTTPS pages, since browsers ignore it over HTTP, and X-Frame-Options is not reported when the Content-Security-Policy sets `frame-ancestors`.
+- Cookie flags (`Secure`, `HttpOnly`, `SameSite`) are read from the cookie's attributes. A cookie whose name or value contains one of those words no longer hides a missing flag.
+- A manual **Do passive scan** reports host-wide issues once per site, like Live audit, instead of once per page.
+
 ### Fixed
+- The built-in browser starts on Ubuntu 23.10 and later ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)). These systems restrict the unprivileged user namespaces that Chromium's sandbox needs (`kernel.apparmor_restrict_unprivileged_userns=1`), so the bundled browser exited at startup. The `.deb` package, and the setup installer when run as root, now add an AppArmor profile that lets the bundled Chromium start with its sandbox on. If the bundled browser still cannot start, Gulpsuite tries an installed Chrome or Chromium and otherwise explains how to fix it. It never turns the browser sandbox off.
 - Live audit no longer crashes Gulpsuite on responses that contain multibyte UTF-8 text ([#4](https://github.com/Aryma-f4/gulpsuite/issues/4)). Four passive checks (meta generator version, DOM-based XSS, sensitive values in the body, and filesystem paths) cut the response at byte offsets around a match, and the CDN package detector stepped one byte past a marker. When an offset landed inside a character such as `é`, the slice panicked and the app exited. These checks now cut on character boundaries and still report the same findings.
 
 ## 0.2.8

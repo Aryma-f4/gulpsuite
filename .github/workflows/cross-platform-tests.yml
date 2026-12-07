@@ -1,0 +1,50 @@
+name: Cross-platform tests
+
+# Runs the engine's unit tests and the scanner, browser-launch and TLS end-to-end tests on Linux,
+# macOS and Windows, so a change is proven on every platform Gulpsuite ships for, not only on the
+# developer's machine.
+
+on:
+  push:
+    paths:
+      - engine/**
+      - .github/workflows/cross-platform-tests.yml
+  pull_request:
+    paths:
+      - engine/**
+      - .github/workflows/cross-platform-tests.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cross-platform-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-3-dev libxkbcommon-dev libudev-dev libx11-dev libxcb1-dev libasound2-dev
+      - name: Unit tests
+        run: cargo test --locked --manifest-path engine/Cargo.toml --lib
+      - name: Scanner, browser-launch and TLS end-to-end tests
+        run: cargo test --locked --manifest-path engine/Cargo.toml --test scanner_e2e --test browser_launch --test tls_e2e
