@@ -5,9 +5,9 @@ Status: approved design, awaiting spec review
 
 ## Background
 
-Open Suite (formerly OpenTRAP, https://github.com/scottsturrock/open-suite) offers Lightweight, Fast, Balanced and Deep scan configurations, a live audit view, logged-in scans with a session guard, and a JavaScript crawl. Its detection comes from the embedded OWASP ZAP engine.
+Other Burp-style suites built on the OWASP ZAP engine offer Lightweight, Fast, Balanced and Deep scan configurations, a live audit view, logged-in scans with a session guard, and a JavaScript crawl.
 
-Open Suite is AGPL-3.0 Java; Gulpsuite is MIT Rust. No Open Suite code is copied or translated. Gulpsuite reimplements the behaviour natively in Rust on its own scanner, using Open Suite's public documentation and screenshots only as a description of the desired behaviour.
+Such suites are typically AGPL-3.0; Gulpsuite is MIT Rust. No third-party code is copied or translated. Gulpsuite reimplements the behaviour natively in Rust on its own scanner, using only public descriptions of the desired behaviour.
 
 The work is split into three stages, each with its own spec, plan and release:
 

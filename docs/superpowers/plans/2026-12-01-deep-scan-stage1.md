@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Make the Lightweight/Fast/Balanced/Deep scan tiers actually change what the scan does, add confirmed time-based and true/false detection, and show a live per-address Audit items view, without copying any Open Suite code.
+**Goal:** Make the Lightweight/Fast/Balanced/Deep scan tiers actually change what the scan does, add confirmed time-based and true/false detection, and show a live per-address Audit items view, without copying any third-party scanner's code.
 
 **Architecture:** A new `ScanProfile` (built from the tier) drives the scan loop's insertion points, page caps and detection switches. `Check` gains a stable `id`, a `min_tier`, strength-grouped payloads and a `Detection` enum (the existing signal detector plus time-delay and boolean-pair kinds). New confirmation helpers remove timing and dynamic-page false positives. The scan loop emits per-address `AuditItem` and `Counters` updates that the Dashboard renders live, and every probe waits on a pause gate.
 
@@ -17,7 +17,7 @@ The spec lists which rules exist and what each detects. This plan builds the eng
 ## Global Constraints
 
 - Rust edition and toolchain already in `engine/Cargo.toml`; no new crates beyond `serde`/`serde_json` (already present).
-- No Open Suite (AGPL) code is copied or translated. Behaviour is reimplemented from the spec. Keep Gulpsuite MIT.
+- No third-party code (including AGPL-licensed scanners) is copied or translated. Behaviour is reimplemented from the spec. Keep Gulpsuite MIT.
 - Destructive payloads (`DROP`, `DELETE`, `rm`, `shutdown`, and the like) are never used at any strength.
 - Rule display names stay stable; the v0.2.7 class picker stores names, and `profile.rs` maps names to rule ids.
 - Each task ends green: `cargo test --locked` passes, and any changed UI snapshot is reviewed before it is accepted.
