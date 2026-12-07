@@ -33,8 +33,9 @@ All scan traffic goes through one function:
 impl ScanSession {
     /// Adds the session's cookies and headers to `raw`, sends it, stores Set-Cookie,
     /// and when the response shows the session was lost, logs in again and re-sends once.
-    pub async fn send(&self, host: &str, port: u16, tls: bool, raw: &[u8], timeout_ms: u64)
-        -> Result<Vec<u8>, String>;
+    /// Same arguments and result as `Proxy::one_shot_secure`: (status, raw response).
+    pub async fn send(&self, host: &str, port: u16, raw: &str, secure: bool, timeout_ms: u64)
+        -> Result<(u16, String), String>;
 }
 ```
 
