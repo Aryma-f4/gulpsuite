@@ -98,6 +98,44 @@ class PackageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'credits'):
                 module.assemble_layout('linux-x64', binary, stage, root / 'output', '0.2.0')
 
+    def test_deb_loads_an_apparmor_profile_that_keeps_the_chromium_sandbox(self):
+        # GitHub issue #5: Ubuntu 23.10+ restricts unprivileged user namespaces, so the bundled
+        # Chromium needs an AppArmor profile granting `userns` to start with its sandbox on.
+        module = self.module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage, binary = self.fixture(root)
+            package_root = root / 'output'
+            module.assemble_layout('linux-x64', binary, stage, package_root, '0.2.0')
+            profile = (package_root / 'etc/apparmor.d/gulpsuite-chromium').read_text()
+            self.assertIn('userns,', profile)
+            self.assertIn('"/opt/gulpsuite/resources/chromium/chrome"', profile)
+            self.assertNotIn('no-sandbox', profile)
+            control = package_root / 'DEBIAN'
+            self.assertEqual((control / 'conffiles').read_text(), '/etc/apparmor.d/gulpsuite-chromium\n')
+            postinst = control / 'postinst'
+            self.assertTrue(postinst.stat().st_mode & 0o111, 'postinst must be executable')
+            self.assertIn('apparmor_parser -r', postinst.read_text())
+            self.assertIn('|| true', postinst.read_text(), 'a profile problem must not fail the install')
+            self.assertIn('apparmor_parser -R', (control / 'prerm').read_text())
+
+    def test_run_installer_adds_the_apparmor_profile_only_for_root_installs(self):
+        module = self.module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage, binary = self.fixture(root)
+            layout = root / 'layout'
+            module.assemble_layout('linux-x64', binary, stage, layout, '0.2.0')
+            run_file = root / 'setup.run'
+            module.build_linux_setup_run(layout, run_file, '0.2.0')
+            # The marker also appears inside the script's own `awk` line; split on the marker line.
+            script = run_file.read_bytes().split(b'\n__GULPSUITE_ARCHIVE_BELOW__\n')[0].decode()
+            self.assertIn('userns,', script)
+            self.assertIn('$PREFIX/resources/chromium/chrome', script)
+            self.assertIn('apparmor_parser -r', script)
+            self.assertIn('apparmor_parser -R', script)
+            self.assertIn('[ "$(id -u)" = "0" ]', script, 'only root may write /etc/apparmor.d')
+
     def test_linux_self_extracting_setup_run_installs_and_uninstalls_cleanly(self):
         import subprocess
         module = self.module()

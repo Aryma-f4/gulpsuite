@@ -41,6 +41,53 @@ def macos_host_architecture(artifact_name):
     raise ValueError(f'not a macOS installer name: {name}')
 
 
+def apparmor_profile(chrome):
+    """AppArmor profile for the bundled Chromium (GitHub issue #5).
+
+    Ubuntu 23.10 and later restrict unprivileged user namespaces
+    (kernel.apparmor_restrict_unprivileged_userns=1). Chromium's sandbox needs them, so without
+    a profile the bundled browser cannot start. This grants user namespaces to that one
+    executable and keeps the Chromium sandbox on, the way Ubuntu's own profiles for Chrome and
+    other Chromium-based apps do.
+    """
+    return (
+        '# AppArmor profile for the Chromium bundled with Gulpsuite.\n'
+        '# Grants user namespaces so the Chromium sandbox can start on systems with\n'
+        '# kernel.apparmor_restrict_unprivileged_userns=1. The sandbox stays on.\n'
+        'abi <abi/4.0>,\n'
+        'include <tunables/global>\n'
+        '\n'
+        f'profile gulpsuite-chromium "{chrome}" flags=(unconfined) {{\n'
+        '  userns,\n'
+        '\n'
+        '  include if exists <local/gulpsuite-chromium>\n'
+        '}\n'
+    )
+
+
+APPARMOR_PROFILE_PATH = '/etc/apparmor.d/gulpsuite-chromium'
+
+# Loading the profile must never fail the package install: systems without AppArmor 4 or the
+# user-namespace restriction simply don't need it.
+DEB_POSTINST = f"""#!/bin/sh
+set -e
+if [ "$1" = "configure" ] && [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] \\
+    && command -v apparmor_parser >/dev/null 2>&1; then
+  apparmor_parser -r -T -W {APPARMOR_PROFILE_PATH} || true
+fi
+exit 0
+"""
+
+DEB_PRERM = f"""#!/bin/sh
+set -e
+if [ "$1" = "remove" ] && command -v apparmor_parser >/dev/null 2>&1 \\
+    && [ -e {APPARMOR_PROFILE_PATH} ]; then
+  apparmor_parser -R {APPARMOR_PROFILE_PATH} 2>/dev/null || true
+fi
+exit 0
+"""
+
+
 def validate_stage(stage, platform):
     entry = json.loads((stage / 'resources/chromium-manifest.json').read_text())
     if entry['platform'] != platform:
@@ -65,7 +112,7 @@ def assemble_layout(platform, binary, stage, output, version):
         raise ValueError('invalid application version')
     if not binary.is_file():
         raise ValueError('application binary missing')
-    validate_stage(stage, platform)
+    entry = validate_stage(stage, platform)
     if platform.startswith('macos-'):
         app = output / 'Gulpsuite.app/Contents'
         app.joinpath('MacOS').mkdir(parents=True)
@@ -118,6 +165,14 @@ def assemble_layout(platform, binary, stage, output, version):
             'libudev1, libvulkan1, libx11-6, libxcb1, libxcomposite1, libxdamage1, '
             'libxext6, libxfixes3, libxkbcommon0, libxrandr2, xdg-utils\n'
             'Description: Native HTTP testing suite with integrated Chromium\n')
+        apparmor = output / 'etc/apparmor.d'
+        apparmor.mkdir(parents=True)
+        (apparmor / 'gulpsuite-chromium').write_text(
+            apparmor_profile(f"/opt/gulpsuite/resources/chromium/{entry['executable']}"))
+        (control / 'conffiles').write_text(APPARMOR_PROFILE_PATH + '\n')
+        for name, script in (('postinst', DEB_POSTINST), ('prerm', DEB_PRERM)):
+            (control / name).write_text(script)
+            (control / name).chmod(0o755)
     else:
         raise ValueError('unsupported installer platform')
     return output
@@ -154,6 +209,10 @@ if [ "$(id -u)" != "0" ]; then
 fi
 
 if [ "$UNINSTALL" = "1" ]; then
+  if [ "$(id -u)" = "0" ] && [ -e __APPARMOR_PATH__ ]; then
+    command -v apparmor_parser >/dev/null 2>&1 && apparmor_parser -R __APPARMOR_PATH__ 2>/dev/null || true
+    rm -f __APPARMOR_PATH__
+  fi
   rm -rf "$PREFIX/resources/chromium" "$PREFIX/resources/chromium-manifest.json"
   rmdir "$PREFIX/resources" 2>/dev/null || true
   rm -f "$PREFIX/gulpsuite" "$BIN_DIR/gulpsuite" "$DESKTOP_DIR/gulpsuite.desktop"
@@ -188,11 +247,24 @@ Terminal=false
 Categories=Development;Network;
 StartupNotify=true
 DESKTOP
+# Ubuntu 23.10+ restricts the user namespaces the Chromium sandbox needs (GitHub issue #5).
+# A root install adds an AppArmor profile for the bundled browser; a failure never aborts setup.
+if [ "$(id -u)" = "0" ] && [ -d /etc/apparmor.d ] && [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+  sed "s|@CHROME@|$PREFIX/resources/chromium/__CHROME_EXECUTABLE__|" > __APPARMOR_PATH__ <<'APPARMOR' || true
+__APPARMOR_PROFILE__APPARMOR
+  command -v apparmor_parser >/dev/null 2>&1 && apparmor_parser -r -T -W __APPARMOR_PATH__ || true
+fi
 echo "Installed Gulpsuite {version} + integrated Chromium to $PREFIX"
 echo "Run: $BIN_DIR/gulpsuite"
 exit 0
 __GULPSUITE_ARCHIVE_BELOW__
-""".encode('utf-8')
+"""
+    executable = json.loads((layout / 'opt/gulpsuite/resources/chromium-manifest.json').read_text())['executable']
+    header = (header
+              .replace('__APPARMOR_PROFILE__', apparmor_profile('@CHROME@'))
+              .replace('__CHROME_EXECUTABLE__', executable)
+              .replace('__APPARMOR_PATH__', APPARMOR_PROFILE_PATH)
+              .encode('utf-8'))
     with tempfile.NamedTemporaryFile(suffix='.tar.gz', delete=False, dir=artifact.parent) as tmp_tar:
         tar_path = Path(tmp_tar.name)
     try:

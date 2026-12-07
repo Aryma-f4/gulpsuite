@@ -23,7 +23,7 @@ fn is_windows_app_control_block(code: i32) -> bool {
     matches!(code, 4551 | 1260)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn usable_fallback_candidates(blocked: &Path, candidates: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut usable = Vec::new();
     for candidate in candidates {
@@ -32,6 +32,55 @@ fn usable_fallback_candidates(blocked: &Path, candidates: Vec<PathBuf>) -> Vec<P
         }
     }
     usable
+}
+
+/// Ubuntu 23.10 and later set this to 1, which stops Chromium's user-namespace sandbox from
+/// starting unless an AppArmor profile grants `userns` to the browser (GitHub issue #5).
+#[cfg(target_os = "linux")]
+const USERNS_RESTRICTION_SYSCTL: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+
+/// Whether the `apparmor_restrict_unprivileged_userns` sysctl, given its contents, is on.
+/// Kernels without the knob have no such restriction.
+#[cfg(any(target_os = "linux", test))]
+fn userns_restricted(sysctl: Option<&str>) -> bool {
+    sysctl.is_some_and(|value| value.trim() == "1")
+}
+
+/// What to tell the operator when the bundled Chromium died at startup on Linux and no installed
+/// browser could stand in. It never suggests `--no-sandbox`: this browser opens the sites under
+/// test, which may be hostile.
+#[cfg(any(target_os = "linux", test))]
+fn linux_sandbox_failure_message(bundled: &Path, restricted: bool, failures: &[String]) -> String {
+    let mut message = format!("Chromium at {} exited during startup.", bundled.display());
+    if restricted {
+        message.push_str(
+            " This system restricts unprivileged user namespaces \
+             (kernel.apparmor_restrict_unprivileged_userns=1), which the Chromium sandbox needs. \
+             Install Gulpsuite from the .deb package, or run the setup installer as root: both add \
+             an AppArmor profile that lets the bundled browser start. Installing Google Chrome or \
+             Chromium from your distribution also works. Gulpsuite will not turn off the browser \
+             sandbox.",
+        );
+    } else {
+        message.push_str(" Check that the system libraries Chromium needs are installed.");
+    }
+    if failures.is_empty() {
+        message.push_str(" No installed Chrome or Chromium was found to use instead.");
+    } else {
+        message.push_str(" Installed browsers also failed: ");
+        message.push_str(&failures.join("; "));
+    }
+    message
+}
+
+/// How long to watch a fresh Chromium for an immediate exit. On Linux a sandbox that cannot start
+/// aborts during zygote startup, a little later than a missing executable fails elsewhere.
+fn startup_exit_window() -> std::time::Duration {
+    if cfg!(target_os = "linux") {
+        std::time::Duration::from_millis(600)
+    } else {
+        std::time::Duration::from_millis(150)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -255,6 +304,31 @@ impl BrowserInstall {
             .find(|p| p.is_file())
     }
 
+    /// The bundled Chromium exited at startup on Linux, usually because its sandbox cannot start.
+    /// Try an installed Chrome/Chromium (distribution packages ship their own sandbox setup)
+    /// before reporting how to fix it.
+    #[cfg(target_os = "linux")]
+    fn launch_after_linux_startup_failure(&self, config: LaunchConfig) -> Result<BrowserSession, String> {
+        let mut failures = Vec::new();
+        for executable in usable_fallback_candidates(&self.executable, Self::system_chromium_candidates()) {
+            if !executable.is_file() {
+                continue;
+            }
+            let install = Self {
+                executable: executable.clone(),
+                revision: "system-chromium".into(),
+            };
+            match install.launch(config.clone()) {
+                Ok(session) => return Ok(session),
+                Err(error) => failures.push(format!("{}: {error}", executable.display())),
+            }
+        }
+        let restricted = userns_restricted(
+            std::fs::read_to_string(USERNS_RESTRICTION_SYSCTL).ok().as_deref(),
+        );
+        Err(linux_sandbox_failure_message(&self.executable, restricted, &failures))
+    }
+
     #[cfg(windows)]
     fn launch_after_policy_block(
         &self,
@@ -346,9 +420,14 @@ impl BrowserInstall {
                 return Err(error);
             }
         };
-        // Catch immediate loader/permission errors, without waiting for full browser startup.
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        // Catch immediate loader/permission/sandbox errors, without waiting for full startup.
+        std::thread::sleep(startup_exit_window());
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            #[cfg(target_os = "linux")]
+            if self.revision != "system-chromium" {
+                let _ = status;
+                return self.launch_after_linux_startup_failure(config);
+            }
             return Err(format!("Chromium exited during startup ({status}). Check sandbox and system library support."));
         }
         Ok(BrowserSession {
@@ -573,6 +652,34 @@ mod windows_job {
 
 #[cfg(test)]
 mod windows_policy_recovery_tests {
+    // GitHub issue #5 (@0xsheet): on Ubuntu 23.10+ the bundled Chromium cannot start its sandbox
+    // because unprivileged user namespaces are restricted by AppArmor.
+
+    #[test]
+    fn the_ubuntu_user_namespace_restriction_is_read_from_its_sysctl() {
+        assert!(super::userns_restricted(Some("1\n")));
+        assert!(!super::userns_restricted(Some("0\n")));
+        assert!(!super::userns_restricted(None), "kernels without the knob are not restricted");
+    }
+
+    #[test]
+    fn a_linux_sandbox_failure_explains_the_fix_and_never_disables_the_sandbox() {
+        let bundled = std::path::Path::new("/opt/gulpsuite/resources/chromium/chrome");
+        let restricted = super::linux_sandbox_failure_message(bundled, true, &[]);
+        assert!(restricted.contains("apparmor_restrict_unprivileged_userns"), "{restricted}");
+        assert!(restricted.contains(".deb"), "{restricted}");
+        assert!(restricted.contains("will not turn off the browser sandbox"), "{restricted}");
+        assert!(!restricted.contains("--no-sandbox"), "never suggest disabling the sandbox");
+        assert!(restricted.contains("No installed Chrome or Chromium"), "{restricted}");
+        let other = super::linux_sandbox_failure_message(
+            bundled,
+            false,
+            &["/usr/bin/chromium: exited".into()],
+        );
+        assert!(other.contains("system libraries"), "{other}");
+        assert!(other.contains("/usr/bin/chromium: exited"), "{other}");
+    }
+
     #[test]
     fn windows_app_control_codes_are_recoverable_without_bypassing_policy() {
         assert!(super::is_windows_app_control_block(4551));
