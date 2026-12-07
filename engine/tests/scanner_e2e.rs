@@ -749,3 +749,64 @@ async fn a_paused_crawl_fetches_nothing() {
         .unwrap();
     assert!(coverage.requests_made > 0 && hits.load(Ordering::SeqCst) > 0);
 }
+
+/// A site whose search page is a plain `method="get"` form, the most common reflected-XSS shape.
+/// `/search` reflects `q` unescaped on GET and refuses POST, as a real GET-only endpoint does.
+async fn start_get_search_form_origin() -> u16 {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 16384];
+                let Ok(n) = socket.read(&mut buf).await else { return };
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = request.lines().next().unwrap_or("").to_string();
+                let method = first.split_whitespace().next().unwrap_or("");
+                let target = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let response = if target.starts_with("/search") && method == "GET" {
+                    let q = target.split("q=").nth(1).unwrap_or("").split('&').next().unwrap_or("");
+                    let q = percent_decode(&q.replace('+', " "));
+                    http(200, "text/html", &format!("<html><body><p>Results for {q}</p></body></html>"))
+                } else if target.starts_with("/search") {
+                    http(405, "text/plain", "use GET")
+                } else {
+                    http(200, "text/html",
+                        "<html><body><form action=\"/search\" method=\"get\">\
+                         <input type=\"text\" name=\"q\" value=\"\">\
+                         <input type=\"hidden\" name=\"lang\" value=\"en\">\
+                         <input type=\"submit\" value=\"Search\"></form></body></html>")
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn reflected_xss_behind_a_get_search_form_is_found() {
+    // GitHub issue #3: "even standard XSS detection does not work". A GET form must be submitted
+    // as GET with its other fields in the query string; posting it gets refused and hides the XSS.
+    let port = start_get_search_form_origin().await;
+    let (proxy, _events) = Proxy::new();
+    let url = format!("http://127.0.0.1:{port}/");
+
+    let audit = audit_one_rule(
+        &proxy,
+        &url,
+        gulpsuite::scanner::profile::Tier::Lightweight,
+        active::cross_site_scripting(),
+    )
+    .await;
+
+    let xss = audit
+        .findings
+        .iter()
+        .find(|f| f.name == "Cross-site scripting (reflected)")
+        .unwrap_or_else(|| panic!("reflected XSS behind a GET form was missed: {:?}", audit.findings));
+    assert_eq!(xss.parameter.as_deref(), Some("q"));
+}

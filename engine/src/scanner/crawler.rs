@@ -103,12 +103,21 @@ pub fn links(body: &str, base: &str) -> Vec<String> {
 pub fn forms(body: &str, base: &str) -> Vec<Vec<(String, String)>> {
     forms_with_actions(body, base)
         .into_iter()
-        .map(|(_, fields)| fields)
+        .map(|form| form.fields)
         .collect()
 }
 
-/// Pulls every form, its resolved `action` URL, and its input fields out of an HTML body.
-pub fn forms_with_actions(body: &str, base: &str) -> Vec<(String, Vec<(String, String)>)> {
+/// A form on a page: where it submits, whether it submits as GET (the HTML default, and what a
+/// missing or unknown `method` means) or POST, and its named fields with their default values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HtmlForm {
+    pub action: String,
+    pub get: bool,
+    pub fields: Vec<(String, String)>,
+}
+
+/// Every form on the page that has at least one named field.
+pub fn forms_with_actions(body: &str, base: &str) -> Vec<HtmlForm> {
     let mut found = Vec::new();
     let lower = body.to_ascii_lowercase();
     let mut cursor = 0usize;
@@ -120,50 +129,118 @@ pub fn forms_with_actions(body: &str, base: &str) -> Vec<(String, Vec<(String, S
 
         let form_tag_end = chunk.find('>').unwrap_or(chunk.len());
         let form_tag = &chunk[..form_tag_end];
-        let action_url = attribute(form_tag, "action")
+        let action = attribute(form_tag, "action")
+            .filter(|act| !act.trim().is_empty())
             .and_then(|act| resolve(base, &act))
             .unwrap_or_else(|| base.to_string());
-
-        let mut fields = Vec::new();
-        let mut at = 0usize;
-        while let Some(input_at) = chunk[at..].to_ascii_lowercase().find("<input") {
-            let start = at + input_at;
-            let Some(tag_end) = chunk[start..].find('>') else { break };
-            let tag = &chunk[start..start + tag_end];
-            at = start + tag_end;
-
-            let name = attribute(tag, "name").unwrap_or_default();
-            if name.is_empty() {
-                continue;
-            }
-            let kind = attribute(tag, "type").unwrap_or_else(|| "text".to_string());
-            // Submit buttons and unchecked boxes never carry an interesting value.
-            if ["submit", "button", "image", "reset", "file"].contains(&kind.to_ascii_lowercase().as_str()) {
-                continue;
-            }
-            let value = attribute(tag, "value").unwrap_or_default();
-            fields.push((name, value));
-        }
+        let get = !attribute(form_tag, "method")
+            .is_some_and(|method| method.trim().eq_ignore_ascii_case("post"));
+        let fields = form_fields(&chunk[form_tag_end..]);
         if !fields.is_empty() {
-            found.push((action_url, fields));
+            found.push(HtmlForm { action, get, fields });
         }
     }
     found
 }
 
-fn attribute(tag: &str, name: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    for quote in ['"', '\''] {
-        let needle = format!("{name}={quote}");
-        if let Some(pos) = lower.find(&needle) {
-            let at = pos + needle.len();
-            let rest = &tag[at..];
-            if let Some(end) = rest.find(quote) {
-                return Some(rest[..end].to_string());
+/// Named `<input>`, `<textarea>` and `<select>` fields, in document order, with the value each
+/// submits by default: an input's `value`, a textarea's text, a select's first option.
+fn form_fields(chunk: &str) -> Vec<(String, String)> {
+    const TAGS: [&str; 3] = ["<input", "<textarea", "<select"];
+    let lower = chunk.to_ascii_lowercase();
+    let mut fields = Vec::new();
+    let mut at = 0usize;
+    while let Some((start, tag_name)) = TAGS
+        .iter()
+        .filter_map(|tag| lower[at..].find(tag).map(|pos| (at + pos, *tag)))
+        .min_by_key(|(pos, _)| *pos)
+    {
+        let Some(tag_end) = chunk[start..].find('>') else { break };
+        let tag = &chunk[start..start + tag_end];
+        at = start + tag_end + 1;
+        let Some(name) = attribute(tag, "name").filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        match tag_name {
+            "<input" => {
+                let kind = attribute(tag, "type").unwrap_or_else(|| "text".to_string());
+                // Buttons and file pickers never carry an interesting value.
+                if ["submit", "button", "image", "reset", "file"]
+                    .contains(&kind.to_ascii_lowercase().as_str())
+                {
+                    continue;
+                }
+                fields.push((name, attribute(tag, "value").unwrap_or_default()));
+            }
+            "<textarea" => {
+                let close = lower[at..].find("</textarea").map_or(at, |pos| at + pos);
+                fields.push((name, chunk[at..close].to_string()));
+                at = close;
+            }
+            _ => {
+                let close = lower[at..].find("</select").map_or(chunk.len(), |pos| at + pos);
+                let options = &chunk[at..close];
+                let first = options.to_ascii_lowercase().find("<option").and_then(|pos| {
+                    let end = options[pos..].find('>')?;
+                    attribute(&options[pos..pos + end], "value")
+                });
+                fields.push((name, first.unwrap_or_default()));
+                at = close;
             }
         }
     }
+    fields
+}
+
+/// The value of attribute `name` on an HTML start tag, quoted with `"`, `'` or not at all. The
+/// name must match a whole attribute, so `data-name` or `username` is never `name`.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(&name) {
+        let start = from + rel;
+        from = start + name.len();
+        if start == 0 || !bytes[start - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let mut i = start + name.len();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let rest = &tag[i..];
+        return Some(match bytes.get(i) {
+            Some(&quote @ (b'"' | b'\'')) => {
+                let inner = &rest[1..];
+                inner[..inner.find(quote as char).unwrap_or(inner.len())].to_string()
+            }
+            _ => rest[..rest
+                .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                .unwrap_or(rest.len())]
+                .to_string(),
+        });
+    }
     None
+}
+
+/// `action` with `fields` as its query string, the way a browser submits a GET form: the form
+/// data replaces any query the action already had.
+fn with_form_query(action: &str, fields: &[(String, String)]) -> String {
+    let action = action.split('#').next().unwrap_or(action);
+    let base = action.split('?').next().unwrap_or(action);
+    let pairs: Vec<String> = fields
+        .iter()
+        .map(|(name, value)| format!("{}={}", super::http::encode(name), super::http::encode(value)))
+        .collect();
+    format!("{base}?{}", pairs.join("&"))
 }
 
 /// Injection points a page offers, gated by the profile's allowed insertion `kinds`:
@@ -190,17 +267,24 @@ pub fn injection_points(url: &str, body: &str, kinds: &BTreeSet<InsertionKind>) 
     }
 
     if kinds.contains(&InsertionKind::Form) {
-        for (action_url, fields) in forms_with_actions(body, url) {
-            for (index, (name, _)) in fields.iter().enumerate() {
+        for form in forms_with_actions(body, url) {
+            for (index, (name, _)) in form.fields.iter().enumerate() {
                 if super::active::is_ignored_insertion_point(name) {
                     continue;
                 }
-                let mut siblings = fields.clone();
-                siblings.remove(index);
-                let mut point = InjectionPoint::query(&action_url, name);
-                point.method = InjectionMethod::Form;
-                point.siblings = siblings;
-                points.push(point);
+                if form.get {
+                    // A GET form sends every field in the action's query string (GitHub
+                    // issue #3: posting it instead was refused, hiding reflected XSS).
+                    let target = with_form_query(&form.action, &form.fields);
+                    points.push(InjectionPoint::query(&target, name));
+                } else {
+                    let mut siblings = form.fields.clone();
+                    siblings.remove(index);
+                    let mut point = InjectionPoint::query(&form.action, name);
+                    point.method = InjectionMethod::Form;
+                    point.siblings = siblings;
+                    points.push(point);
+                }
             }
         }
     }
@@ -533,6 +617,51 @@ mod tests {
         assert_eq!(points[0].siblings, vec![("pass".to_string(), String::new())]);
     }
 
+    // GitHub issue #3: forms were always posted, so a GET search form, or a form with no method
+    // (which HTML submits as GET), never reached the code that reflects its input.
+
+    #[test]
+    fn a_get_form_is_injected_as_a_query_with_its_other_fields() {
+        let body = r#"<form action="/search?old=1" method="GET"><input name="q"><input type="hidden" name="lang" value="en"></form>"#;
+        let points = injection_points("http://a.test/", body, &only(InsertionKind::Form));
+        let q = points.iter().find(|p| p.name == "q").expect("q missing");
+        assert_eq!(q.method, InjectionMethod::Query);
+        assert_eq!(q.url, "http://a.test/search?q=&lang=en", "form data replaces the action's query");
+        let (_, _, _, raw) = q.request("PAYLOAD").unwrap();
+        assert!(raw.starts_with("GET /search?q=PAYLOAD&lang=en HTTP/1.1"), "{raw}");
+    }
+
+    #[test]
+    fn a_form_without_a_method_is_submitted_as_get() {
+        let body = r#"<form action="/find"><input name="term"></form>"#;
+        let points = injection_points("http://a.test/", body, &only(InsertionKind::Form));
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].method, InjectionMethod::Query);
+    }
+
+    #[test]
+    fn textarea_and_select_fields_are_injection_points() {
+        let body = r#"<form method="post" action="/comment"><textarea name="body">hi</textarea><select name="topic"><option value="a">A</option><option value="b">B</option></select><input name="who"></form>"#;
+        let found = forms(body, "http://a.test/");
+        assert_eq!(
+            found[0],
+            vec![
+                ("body".to_string(), "hi".to_string()),
+                ("topic".to_string(), "a".to_string()),
+                ("who".to_string(), String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn attributes_match_whole_names_and_unquoted_values() {
+        let body = r#"<form action=/s><input data-name="decoy" name=q></form>"#;
+        let points = injection_points("http://a.test/", body, &only(InsertionKind::Form));
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].name, "q", "data-name must not be read as name");
+        assert_eq!(points[0].url, "http://a.test/s?q=");
+    }
+
     #[test]
     fn urlencoded_parameter_names_are_decoded() {
         let points = injection_points("http://a.test/s?first%20name=x", "<p>x</p>", &only(InsertionKind::Query));
@@ -572,7 +701,8 @@ mod tests {
     #[test]
     fn attribute_parsing_handles_both_quote_styles() {
         assert_eq!(attribute(r#"<input name="a" value="b">"#, "name").unwrap(), "a");
-        assert_eq!(attribute(r#"<input name=a>"#, "name"), None);
+        // Unquoted values are valid HTML.
+        assert_eq!(attribute(r#"<input name=a>"#, "name").unwrap(), "a");
     }
 
     #[tokio::test]
