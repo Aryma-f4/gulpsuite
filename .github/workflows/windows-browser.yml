@@ -30,6 +30,17 @@ concurrency:
 
 jobs:
   windows-2022:
+    # The installed browser differs from a staged one in three ways: its folder has a space, the
+    # smoke test is a release build, and the default %TEMP% is an 8.3 short path (RUNNER~1).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: staged-debug, spaced: false, release: false, default_temp: false }
+          - { name: spaced-path, spaced: true, release: false, default_temp: false }
+          - { name: default-temp, spaced: false, release: false, default_temp: true }
+          - { name: like-installed, spaced: true, release: true, default_temp: true }
+    name: windows-2022 (${{ matrix.name }})
     runs-on: windows-2022
     timeout-minutes: 60
     env:
@@ -45,21 +56,30 @@ jobs:
         with:
           python-version: '3.12'
       - name: Stage the pinned Chromium
-        run: python packaging/chromium.py stage --platform windows-x64 --destination .build/browser-stage
-      - name: Bundled Chromium through the proxy (HTTP and HTTPS)
-        env:
-          # Keep the test's browser profiles (and their logs) where the next step can upload them.
-          TMP: ${{ runner.temp }}
-          TEMP: ${{ runner.temp }}
         run: |
-          export GULPSUITE_TEST_CHROMIUM="$(cygpath -w "$PWD/.build/browser-stage/resources/chromium/chrome.exe")"
-          cargo test --locked --manifest-path engine/Cargo.toml --test browser_e2e -- --include-ignored --nocapture
+          dest='.build/browser-stage'
+          if [ '${{ matrix.spaced }}' = true ]; then dest='.build/Gulpsuite Installed'; fi
+          python packaging/chromium.py stage --platform windows-x64 --destination "$dest"
+          echo "STAGE=$dest" >> "$GITHUB_ENV"
+      - name: Bundled Chromium through the proxy (HTTP and HTTPS)
+        run: |
+          if [ '${{ matrix.default_temp }}' != true ]; then
+            export TMP='${{ runner.temp }}' TEMP='${{ runner.temp }}'
+          fi
+          echo "TEMP=$TEMP"
+          export GULPSUITE_TEST_CHROMIUM="$(cygpath -w "$PWD/$STAGE/resources/chromium/chrome.exe")"
+          echo "GULPSUITE_TEST_CHROMIUM=$GULPSUITE_TEST_CHROMIUM"
+          release=''
+          if [ '${{ matrix.release }}' = true ]; then release='--release'; fi
+          cargo test --locked $release --manifest-path engine/Cargo.toml --test browser_e2e -- --include-ignored --nocapture
       - name: Upload Chromium logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: windows-browser-logs
+          name: windows-browser-logs-${{ matrix.name }}
           path: |
             ${{ runner.temp }}/gulp-browser-e2e-*/**/browser.log
             ${{ runner.temp }}/gulp-browser-e2e-*/**/dom.html
+            C:/Users/runneradmin/AppData/Local/Temp/gulp-browser-e2e-*/**/browser.log
+            C:/Users/runneradmin/AppData/Local/Temp/gulp-browser-e2e-*/**/dom.html
           if-no-files-found: warn
