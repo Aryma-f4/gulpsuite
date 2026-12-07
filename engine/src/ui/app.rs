@@ -2769,6 +2769,9 @@ impl App {
             .unwrap_or_default()
             .as_millis() as u64;
         for f in findings {
+            // Same per-origin scoping as Live audit, so a manual passive scan doesn't repeat a
+            // missing header once per page.
+            let f = crate::scanner::passive::scope_host_wide(f);
             let sev = match f.severity {
                 crate::scanner::Severity::Info => crate::workspace::IssueSeverity::Info,
                 crate::scanner::Severity::Low => crate::workspace::IssueSeverity::Low,

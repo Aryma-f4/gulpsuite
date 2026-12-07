@@ -11,22 +11,22 @@ use crate::scanner::http::Response;
 const SECURITY_HEADERS: [(&str, Severity, &str); 6] = [
     (
         "Content-Security-Policy",
-        Severity::Medium,
-        "No CSP, so an injected script has nothing to stop it.",
+        Severity::Info,
+        "No CSP, so an injected script has nothing to stop it. Defence in depth, not a vulnerability by itself.",
     ),
     (
         "Strict-Transport-Security",
-        Severity::Medium,
+        Severity::Low,
         "No HSTS, so a first request can be downgraded to plain HTTP.",
     ),
     (
         "X-Content-Type-Options",
-        Severity::Low,
+        Severity::Info,
         "No X-Content-Type-Options, so MIME sniffing can misread a response.",
     ),
     (
         "Referrer-Policy",
-        Severity::Low,
+        Severity::Info,
         "No Referrer-Policy, so URLs can leak to third parties.",
     ),
     (
@@ -36,8 +36,8 @@ const SECURITY_HEADERS: [(&str, Severity, &str); 6] = [
     ),
     (
         "X-Frame-Options",
-        Severity::Low,
-        "No framing protection, so the page can be embedded by another site.",
+        Severity::Info,
+        "No framing protection, so the page can be embedded by another site (potential clickjacking).",
     ),
 ];
 
@@ -83,6 +83,19 @@ pub fn is_host_wide_passive_issue(finding_name: &str) -> bool {
         || finding_name == "Vulnerable JavaScript dependency"
 }
 
+/// Reports a host-wide issue (a missing header, a version banner, a cookie flag) once per origin
+/// rather than once per page: rewrites its URL to `scheme://host/`. Page-level findings are
+/// returned unchanged.
+pub fn scope_host_wide(mut finding: Finding) -> Finding {
+    if is_host_wide_passive_issue(&finding.name) {
+        if let Some((scheme, rest)) = finding.url.split_once("://") {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+            finding.url = format!("{scheme}://{host}/");
+        }
+    }
+    finding
+}
+
 /// Inspects one response and returns everything it proves.
 pub fn inspect(url: &str, response: &Response) -> Vec<Finding> {
     let mut findings = Vec::new();
@@ -92,8 +105,16 @@ pub fn inspect(url: &str, response: &Response) -> Vec<Finding> {
     // 404/500 errors, or static sub-resources (`.js`, `.css`, images, fonts).
     let is_2xx = (200..300).contains(&response.status);
     if is_2xx && !is_static_subresource(url, response) {
+        let https = url.starts_with("https://");
+        let csp_frame_ancestors = response
+            .header("content-security-policy")
+            .is_some_and(|csp| csp.to_ascii_lowercase().contains("frame-ancestors"));
         for (header, severity, why) in SECURITY_HEADERS {
-            if response.header(header).is_none() {
+            // Browsers ignore HSTS on plain HTTP, and CSP `frame-ancestors` supersedes
+            // X-Frame-Options, so neither absence is a finding in those cases.
+            let not_applicable = (header == "Strict-Transport-Security" && !https)
+                || (header == "X-Frame-Options" && csp_frame_ancestors);
+            if !not_applicable && response.header(header).is_none() {
                 findings.push(Finding::new(
                     &format!("Missing {header}"),
                     severity,
@@ -176,10 +197,28 @@ fn cookies(url: &str, response: &Response) -> Vec<Finding> {
         .set_cookie()
         .iter()
         .flat_map(|cookie| {
-            let name = cookie.split(';').next().unwrap_or("").trim().to_string();
-            let lower = cookie.to_ascii_lowercase();
+            let mut parts = cookie.split(';');
+            let name = parts
+                .next()
+                .unwrap_or("")
+                .split('=')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            // Flags are attributes after the first `;`, never words inside the name or value.
+            let attributes: Vec<String> = parts
+                .map(|attr| {
+                    attr.split('=')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase()
+                })
+                .collect();
+            let has = |flag: &str| attributes.iter().any(|a| a == flag);
             let mut found = Vec::new();
-            if tls && !lower.contains("secure") {
+            if tls && !has("secure") {
                 found.push(Finding::new(
                     "Cookie without Secure",
                     Severity::Medium,
@@ -189,7 +228,7 @@ fn cookies(url: &str, response: &Response) -> Vec<Finding> {
                     "Set over HTTPS without Secure, so it can travel in clear text.",
                 ));
             }
-            if !lower.contains("httponly") {
+            if !has("httponly") {
                 found.push(Finding::new(
                     "Cookie without HttpOnly",
                     Severity::Low,
@@ -199,7 +238,7 @@ fn cookies(url: &str, response: &Response) -> Vec<Finding> {
                     "No HttpOnly, so script can read it.",
                 ));
             }
-            if !lower.contains("samesite") {
+            if !has("samesite") {
                 found.push(Finding::new(
                     "Cookie without SameSite",
                     Severity::Info,
@@ -1022,9 +1061,75 @@ mod tests {
         findings.iter().find(|f| f.name.contains(needle))
     }
 
+    // GitHub issue #5 (@pentest551): ZAP-style scanners rate missing security headers as serious
+    // issues and flood reports with them. Gulpsuite follows Burp: informational, except HSTS.
+
+    #[test]
+    fn missing_header_severities_follow_burp_not_zap() {
+        let findings = scan("https://a.test/", "HTTP/1.1 200 OK\r\n\r\nhello");
+        let severity = |header: &str| {
+            named(&findings, &format!("Missing {header}"))
+                .unwrap_or_else(|| panic!("{header} not reported"))
+                .severity
+        };
+        assert_eq!(severity("Strict-Transport-Security"), Severity::Low);
+        for header in [
+            "Content-Security-Policy",
+            "X-Frame-Options",
+            "X-Content-Type-Options",
+            "Referrer-Policy",
+            "Permissions-Policy",
+        ] {
+            assert_eq!(severity(header), Severity::Info, "{header}");
+        }
+    }
+
+    #[test]
+    fn hsts_is_only_reported_on_https_pages() {
+        let plain = scan("http://a.test/", "HTTP/1.1 200 OK\r\n\r\nhello");
+        assert!(
+            named(&plain, "Strict-Transport-Security").is_none(),
+            "browsers ignore HSTS over plain HTTP, so its absence there is not a finding"
+        );
+        let secure = scan("https://a.test/", "HTTP/1.1 200 OK\r\n\r\nhello");
+        assert!(named(&secure, "Strict-Transport-Security").is_some());
+    }
+
+    #[test]
+    fn x_frame_options_is_not_required_when_csp_frame_ancestors_is_set() {
+        let raw = "HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\n\r\nhello";
+        let findings = scan("https://a.test/", raw);
+        assert!(named(&findings, "X-Frame-Options").is_none(), "{findings:?}");
+    }
+
+    #[test]
+    fn cookie_flags_are_read_from_attributes_not_from_the_value() {
+        let raw = "HTTP/1.1 200 OK\r\nSet-Cookie: pref=secure_httponly_samesite; Path=/\r\n\r\nhi";
+        let findings = scan("https://a.test/", raw);
+        for flag in ["Secure", "HttpOnly", "SameSite"] {
+            assert!(
+                named(&findings, &format!("Cookie without {flag}")).is_some(),
+                "a value containing `{flag}` hid the missing attribute"
+            );
+        }
+        let raw = "HTTP/1.1 200 OK\r\nSet-Cookie: id=1; Path=/; Secure; HttpOnly; SameSite=Lax\r\n\r\nhi";
+        let findings = scan("https://a.test/", raw);
+        assert!(named(&findings, "Cookie without").is_none(), "{findings:?}");
+    }
+
+    #[test]
+    fn host_wide_findings_are_scoped_to_the_origin() {
+        let finding = Finding::new("Missing Content-Security-Policy", Severity::Info,
+            "https://a.test:8443/deep/page?q=1", None, "", "");
+        assert_eq!(scope_host_wide(finding).url, "https://a.test:8443/");
+        let finding = Finding::new("Cross-site scripting (DOM-based)", Severity::High,
+            "https://a.test/deep/page", None, "", "");
+        assert_eq!(scope_host_wide(finding).url, "https://a.test/deep/page", "page-level findings keep their URL");
+    }
+
     #[test]
     fn missing_security_headers_are_reported_once_each() {
-        let findings = scan("http://a.test/", "HTTP/1.1 200 OK\r\n\r\nhello");
+        let findings = scan("https://a.test/", "HTTP/1.1 200 OK\r\n\r\nhello");
         for header in ["Content-Security-Policy", "Strict-Transport-Security", "X-Frame-Options"] {
             assert!(named(&findings, header).is_some(), "{header} not reported");
         }

@@ -3923,12 +3923,7 @@ pub(crate) fn start(app: &mut App) {
                     }
                     // Consolidate host-wide passive issues (`consolidate_passive_issues: true`) once per origin
                     let host_wide = crate::scanner::passive::is_host_wide_passive_issue(&f.name);
-                    if host_wide {
-                        if let Some((scheme, rest)) = f.url.split_once("://") {
-                            let host = rest.split('/').next().unwrap_or(rest);
-                            f.url = format!("{scheme}://{host}/");
-                        }
-                    }
+                    f = crate::scanner::passive::scope_host_wide(f);
                     let dup = findings.iter().any(|existing: &crate::scanner::Finding| {
                         existing.name == f.name
                             && existing.url == f.url
