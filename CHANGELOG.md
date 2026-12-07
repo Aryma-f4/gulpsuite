@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Live audit no longer crashes Gulpsuite on responses that contain multibyte UTF-8 text ([#4](https://github.com/Aryma-f4/gulpsuite/issues/4)). Four passive checks (meta generator version, DOM-based XSS, sensitive values in the body, and filesystem paths) cut the response at byte offsets around a match, and the CDN package detector stepped one byte past a marker. When an offset landed inside a character such as `é`, the slice panicked and the app exited. These checks now cut on character boundaries and still report the same findings.
+
 ## 0.2.8
 
 ### Scanner

@@ -236,11 +236,18 @@ fn safe_prefix(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
+    &s[..floor_char_boundary(s, max_bytes)]
+}
+
+/// The largest index `<= index` that falls on a UTF-8 character boundary of `s` (clamped to
+/// `s.len()`). Offsets computed around a match (a lookbehind, a fixed-size window) can land inside
+/// a multibyte character, and slicing a `&str` there panics (GitHub issue #4).
+fn floor_char_boundary(s: &str, index: usize) -> usize {
+    let mut index = index.min(s.len());
+    while !s.is_char_boundary(index) {
+        index -= 1;
     }
-    &s[..end]
+    index
 }
 
 /// Server, proxy, runtime, and CMS version banners, enriched with CVE & CWE references when
@@ -296,8 +303,8 @@ fn version_disclosure(url: &str, response: &Response) -> Vec<Finding> {
     let body_prefix = safe_prefix(&response.body, 8192);
     let lower_prefix = body_prefix.to_ascii_lowercase();
     if let Some(gen_idx) = lower_prefix.find("name=\"generator\"") {
-        let win_start = gen_idx.saturating_sub(80);
-        let win_end = (gen_idx + 140).min(lower_prefix.len());
+        let win_start = floor_char_boundary(body_prefix, gen_idx.saturating_sub(80));
+        let win_end = floor_char_boundary(body_prefix, gen_idx + 140);
         let window = &body_prefix[win_start..win_end];
         if let Some(c_idx) = window.to_ascii_lowercase().find("content=\"") {
             let after = &window[c_idx + 9..];
@@ -563,7 +570,14 @@ pub fn extract_detected_packages(url: &str, body: &str) -> Vec<(&'static str, St
                     }
                 }
             }
-            rest = &after[token.len().max(1)..];
+            // `token` is ASCII-only, so its length is a character boundary. When it is empty, step
+            // over one whole character (not one byte), or stop at the end of the response.
+            let skip = if token.is_empty() {
+                after.chars().next().map_or(after.len(), char::len_utf8)
+            } else {
+                token.len()
+            };
+            rest = &after[skip..];
         }
     }
     out
@@ -606,7 +620,7 @@ fn dom_taint_analysis(url: &str, body: &str) -> Vec<Finding> {
         };
         // Inspect a bounded local window (<= 240 chars) after the DOM source so unrelated
         // sources and sinks across large bundles do not produce false positives.
-        let win_end = (src_pos + 240).min(lower.len());
+        let win_end = floor_char_boundary(&lower, src_pos + 240);
         let window = &lower[src_pos..win_end];
         if window.contains("encodeuricomponent(")
             || window.contains("dompurify.sanitize(")
@@ -711,7 +725,7 @@ fn secrets(url: &str, body: &str) -> Vec<Finding> {
             search_from = after_eq;
 
             // Ignore HTML attributes (`name="password"`, `<input`), URL query links (`?password=&`), or JS code
-            let prefix = &lower_body[index.saturating_sub(24)..index];
+            let prefix = &lower_body[floor_char_boundary(&lower_body, index.saturating_sub(24))..index];
             if prefix.contains("name=")
                 || prefix.contains("type=")
                 || prefix.contains("placeholder=")
@@ -813,7 +827,7 @@ fn paths_disclosed(url: &str, body: &str) -> Vec<Finding> {
     let mut found = Vec::new();
     for marker in MARKERS {
         if let Some(index) = body.find(marker) {
-            let prefix = &body[index.saturating_sub(8)..index].to_ascii_lowercase();
+            let prefix = &body[floor_char_boundary(body, index.saturating_sub(8))..index].to_ascii_lowercase();
             if prefix.ends_with("href=\"")
                 || prefix.ends_with("href='")
                 || prefix.ends_with("src=\"")
@@ -1191,5 +1205,117 @@ mod tests {
         assert!(srv.confidence.contains("CVE-2021-41773"));
         let dom = named(&findings, "Cross-site scripting (DOM-based)").expect("DOM XSS not reported");
         assert_eq!(dom.severity, Severity::High);
+    }
+
+    // GitHub issue #4: a byte offset computed around a match can land inside a multibyte UTF-8
+    // character; slicing a `&str` there panics and takes down the whole app.
+
+    /// Returns a body built by `build` (given a 0- or 1-byte ASCII pad) in which the offset
+    /// `endpoint` computes falls INSIDE a multibyte character, so each test really exercises the
+    /// unsafe-slice case instead of passing because the offset happened to land on a boundary.
+    /// `build` must put the pad between the multibyte run and the match, so the pad flips which
+    /// byte of a two-byte character the endpoint lands on.
+    fn body_with_endpoint_mid_char(
+        build: impl Fn(&str) -> String,
+        endpoint: impl Fn(&str) -> usize,
+    ) -> String {
+        for pad in ["", " "] {
+            let body = build(pad);
+            let at = endpoint(&body);
+            if at < body.len() && !body.is_char_boundary(at) {
+                return body;
+            }
+        }
+        panic!("test setup: no padding put the endpoint inside a multibyte character");
+    }
+
+    #[test]
+    fn the_issue_4_response_is_inspected_without_panicking() {
+        let raw = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Mot de passe oublié?</p><a href=\"/?flow=1&password=\">Réinitialiser</a>";
+        let findings = scan("http://a.test/", raw);
+        // The empty `password=` query parameter in a link is not a leaked secret.
+        assert!(named(&findings, "Sensitive value").is_none());
+    }
+
+    #[test]
+    fn a_secret_whose_lookbehind_starts_inside_a_multibyte_char_is_still_reported() {
+        let body = body_with_endpoint_mid_char(
+            |pad| format!("{}{pad} password=hunter2secret end", "é".repeat(40)),
+            |b| b.find("password=").unwrap() - 24,
+        );
+        let findings = secrets("http://a.test/", &body);
+        let finding = named(&findings, "Sensitive value").expect("secret not reported");
+        assert!(finding.evidence.contains("password=hunter2secret"));
+    }
+
+    #[test]
+    fn a_path_whose_lookbehind_starts_inside_a_multibyte_char_is_still_reported() {
+        let body = body_with_endpoint_mid_char(
+            |pad| format!("{}{pad} /var/www/html/config.php", "é".repeat(20)),
+            |b| b.find("/var/www").unwrap() - 8,
+        );
+        let findings = paths_disclosed("http://a.test/", &body);
+        assert!(named(&findings, "Filesystem path").is_some());
+    }
+
+    #[test]
+    fn a_dom_window_ending_inside_a_multibyte_char_still_finds_the_sink() {
+        let body = body_with_endpoint_mid_char(
+            |pad| {
+                format!(
+                    "<script>var q = location.search;{pad} el.innerHTML = q; //{}</script>",
+                    "é".repeat(200)
+                )
+            },
+            |b| b.find("location.search").unwrap() + 240,
+        );
+        let findings = dom_taint_analysis("http://a.test/", &body);
+        assert!(named(&findings, "Cross-site scripting (DOM-based)").is_some());
+    }
+
+    #[test]
+    fn a_generator_window_starting_inside_a_multibyte_char_is_still_reported() {
+        let body = body_with_endpoint_mid_char(
+            |pad| {
+                format!(
+                    "{}{pad}<meta name=\"generator\" content=\"WordPress 5.0\">",
+                    "é".repeat(60)
+                )
+            },
+            |b| b.find("name=\"generator\"").unwrap() - 80,
+        );
+        let response = parse_response(&format!("HTTP/1.1 200 OK\r\n\r\n{body}"));
+        let findings = version_disclosure("http://a.test/", &response);
+        assert!(named(&findings, "Meta Generator").is_some());
+    }
+
+    #[test]
+    fn a_generator_window_ending_inside_a_multibyte_char_is_still_reported() {
+        let body = body_with_endpoint_mid_char(
+            |pad| {
+                format!(
+                    "<meta name=\"generator\" content=\"WordPress 5.0\">{pad}{}",
+                    "é".repeat(120)
+                )
+            },
+            |b| b.find("name=\"generator\"").unwrap() + 140,
+        );
+        let response = parse_response(&format!("HTTP/1.1 200 OK\r\n\r\n{body}"));
+        let findings = version_disclosure("http://a.test/", &response);
+        assert!(named(&findings, "Meta Generator").is_some());
+    }
+
+    #[test]
+    fn a_cdn_marker_followed_by_a_multibyte_char_or_the_end_does_not_panic() {
+        // Marker directly followed by a multibyte character, then a real package later on.
+        let body = "cdn.jsdelivr.net/npm/é x <script src=\"https://cdn.jsdelivr.net/npm/jquery@3.4.1/dist/jquery.min.js\"></script>";
+        let packages = extract_detected_packages("http://a.test/", body);
+        assert!(
+            packages.iter().any(|(_, pkg, ver)| pkg == "jquery" && ver == "3.4.1"),
+            "a valid CDN package was lost: {packages:?}"
+        );
+        // Marker at the very end of the response.
+        extract_detected_packages("http://a.test/", "see unpkg.com/");
+        extract_detected_packages("http://a.test/", "see unpkg.com/日本");
     }
 }
