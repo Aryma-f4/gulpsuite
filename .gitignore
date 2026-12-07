@@ -20,3 +20,8 @@ engine/target/
 # Generated visual regression candidates (approved baselines remain tracked)
 **/tests/snapshots/**/*.new.png
 **/tests/snapshots/**/*.diff.png
+
+# egui_kittest keeps the previous image when UPDATE_SNAPSHOTS=1
+engine/tests/snapshots/*.old.png
+engine/tests/snapshots/*.diff.png
+engine/tests/snapshots/*.new.png
