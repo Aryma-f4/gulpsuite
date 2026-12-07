@@ -114,7 +114,8 @@ class PackageTests(unittest.TestCase):
             control = package_root / 'DEBIAN'
             self.assertEqual((control / 'conffiles').read_text(), '/etc/apparmor.d/gulpsuite-chromium\n')
             postinst = control / 'postinst'
-            self.assertTrue(postinst.stat().st_mode & 0o111, 'postinst must be executable')
+            if os.name != 'nt':  # Windows has no POSIX execute bit; the .deb is built on Linux
+                self.assertTrue(postinst.stat().st_mode & 0o111, 'postinst must be executable')
             self.assertIn('apparmor_parser -r', postinst.read_text())
             self.assertIn('|| true', postinst.read_text(), 'a profile problem must not fail the install')
             self.assertIn('apparmor_parser -R', (control / 'prerm').read_text())
@@ -136,6 +137,7 @@ class PackageTests(unittest.TestCase):
             self.assertIn('apparmor_parser -R', script)
             self.assertIn('[ "$(id -u)" = "0" ]', script, 'only root may write /etc/apparmor.d')
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX setup.run installer; runs on the Linux runners')
     def test_linux_self_extracting_setup_run_installs_and_uninstalls_cleanly(self):
         import subprocess
         module = self.module()

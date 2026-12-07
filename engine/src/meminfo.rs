@@ -9,8 +9,9 @@ use std::time::Duration;
 /// How long a reading stays fresh.
 pub const REFRESH: Duration = Duration::from_secs(2);
 
-/// The physical memory footprint (on macOS, matching Activity Monitor's "Memory" column)
-/// or resident set size (on Linux) of this process in bytes, read in-process without spawning `ps`.
+/// The physical memory footprint (on macOS, matching Activity Monitor's "Memory" column), the
+/// resident set size (on Linux) or the working set (on Windows, matching Task Manager) of this
+/// process in bytes, read in-process without spawning `ps`.
 pub fn rss_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
@@ -20,10 +21,42 @@ pub fn rss_bytes() -> Option<u64> {
     {
         rss_linux()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        working_set_windows()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         None
     }
+}
+
+/// Windows reports the working set, which is what Task Manager's "Memory" column shows.
+#[cfg(windows)]
+fn working_set_windows() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no closing, and `counters`
+    // is a properly sized, writable `PROCESS_MEMORY_COUNTERS` whose `cb` states that size.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    (ok != 0 && counters.WorkingSetSize > 0).then_some(counters.WorkingSetSize as u64)
+}
+
+/// Total physical memory on Windows.
+#[cfg(windows)]
+fn total_windows() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status` is a writable `MEMORYSTATUSEX` whose `dwLength` is set as the API requires.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0 && status.ullTotalPhys > 0).then_some(status.ullTotalPhys)
 }
 
 /// Reads `ri_phys_footprint` (and falls back to `ri_resident_size`) directly from the macOS kernel
@@ -103,7 +136,14 @@ static TOTAL_RAM_BYTES: LazyLock<Option<u64>> = LazyLock::new(|| {
         }
         None
     } else {
-        None
+        #[cfg(windows)]
+        {
+            total_windows()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
     }
 });
 

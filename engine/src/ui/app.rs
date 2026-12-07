@@ -5719,8 +5719,10 @@ mod shared_style_parity_tests {
     fn shared_constructor_installs_the_native_typography() {
         let ctx = Context::default();
         let _app = App::with_context(&ctx);
-        assert_eq!(ctx.style().text_styles[&TextStyle::Body].size, 12.0);
-        assert_eq!(ctx.style().text_styles[&TextStyle::Heading].size, 15.0);
+        // Linux renders the same fonts a little smaller, so `apply_visuals` sets larger sizes there.
+        let (body, heading) = if cfg!(target_os = "linux") { (13.0, 15.5) } else { (12.0, 15.0) };
+        assert_eq!(ctx.style().text_styles[&TextStyle::Body].size, body);
+        assert_eq!(ctx.style().text_styles[&TextStyle::Heading].size, heading);
         assert_eq!(ctx.style().spacing.item_spacing, Vec2::new(6.0, 4.0));
     }
 
