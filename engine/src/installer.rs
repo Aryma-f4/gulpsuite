@@ -94,6 +94,59 @@ impl Default for SetupWizard {
     }
 }
 
+/// Command-line options of the setup wizard and of its `Uninstall.exe` copy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SetupArgs {
+    pub prefix: Option<PathBuf>,
+    pub source: Option<PathBuf>,
+    pub yes: bool,
+    pub uninstall: bool,
+    pub force_setup: bool,
+}
+
+/// Parses the setup's arguments: the native `--install --yes --prefix <dir>` flags, and the NSIS
+/// silent-install convention `/S /D=<dir>` that deployment tools use.
+pub fn parse_setup_args<I: IntoIterator<Item = String>>(args: I) -> SetupArgs {
+    let mut parsed = SetupArgs::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--prefix" => parsed.prefix = args.next().map(PathBuf::from),
+            "--source" => parsed.source = args.next().map(PathBuf::from),
+            "--yes" | "-y" | "/S" => parsed.yes = true,
+            "--uninstall" => parsed.uninstall = true,
+            "--setup" | "--install" => parsed.force_setup = true,
+            _ if arg.starts_with("--prefix=") => {
+                parsed.prefix = Some(PathBuf::from(&arg["--prefix=".len()..]));
+            }
+            // NSIS: `/D=` is always last and never quoted, so a folder with spaces arrives split
+            // into several arguments. It takes the rest of the command line.
+            _ if arg.starts_with("/D=") => {
+                let mut dir = arg["/D=".len()..].to_string();
+                for rest in args.by_ref() {
+                    dir.push(' ');
+                    dir.push_str(&rest);
+                }
+                parsed.prefix = Some(PathBuf::from(dir));
+            }
+            _ => {}
+        }
+    }
+    parsed
+}
+
+/// Where setup acts: an explicit folder always wins. Without one, an uninstaller removes the
+/// folder it was run from (it lives inside the installation), and an install uses `default`.
+pub fn setup_destination(args: &SetupArgs, exe_dir: Option<&Path>, default: PathBuf) -> PathBuf {
+    if let Some(prefix) = &args.prefix {
+        return prefix.clone();
+    }
+    match (args.uninstall, exe_dir) {
+        (true, Some(own)) => own.to_path_buf(),
+        _ => default,
+    }
+}
+
 pub fn default_install_dir(platform: &str) -> PathBuf {
     if platform.starts_with("macos-") {
         std::env::var_os("HOME")
@@ -1062,6 +1115,51 @@ mod tests {
         // Nothing to move is not an error.
         move_aside(&dir.join("absent.exe"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Silent Windows deployment uses the NSIS convention `setup.exe /S /D=<dir>`. `/S` was
+    // honoured but `/D=` was ignored, so a silent install landed in the default folder.
+
+    #[test]
+    fn nsis_style_silent_install_honours_the_target_folder() {
+        let args = parse_setup_args(["/S", "/D=C:\\Tools\\Gulpsuite"].map(String::from));
+        assert!(args.yes);
+        assert_eq!(args.prefix, Some(PathBuf::from("C:\\Tools\\Gulpsuite")));
+    }
+
+    #[test]
+    fn an_unquoted_nsis_folder_with_spaces_takes_the_rest_of_the_command_line() {
+        // NSIS: `/D=` comes last, is never quoted, and may contain spaces, which split it into
+        // several arguments by the time they reach us.
+        let args = parse_setup_args(["/S", "/D=D:\\a\\_temp\\Gulpsuite", "Installed"].map(String::from));
+        assert_eq!(args.prefix, Some(PathBuf::from("D:\\a\\_temp\\Gulpsuite Installed")));
+    }
+
+    #[test]
+    fn the_native_flags_still_parse() {
+        let args = parse_setup_args(
+            ["--install", "--yes", "--prefix", "/opt/My Tools/gulp", "--source", "/src"].map(String::from),
+        );
+        assert!(args.force_setup && args.yes && !args.uninstall);
+        assert_eq!(args.prefix, Some(PathBuf::from("/opt/My Tools/gulp")));
+        assert_eq!(args.source, Some(PathBuf::from("/src")));
+        assert_eq!(
+            parse_setup_args(["--prefix=/x".to_string()]).prefix,
+            Some(PathBuf::from("/x"))
+        );
+    }
+
+    #[test]
+    fn a_directly_run_uninstaller_removes_its_own_folder_not_the_default_one() {
+        let default = PathBuf::from("C:\\Users\\me\\AppData\\Local\\Programs\\Gulpsuite");
+        let own = PathBuf::from("D:\\Tools\\Gulpsuite");
+        let uninstall = SetupArgs { uninstall: true, ..Default::default() };
+        assert_eq!(setup_destination(&uninstall, Some(&own), default.clone()), own);
+        // An explicit --prefix always wins, and installs still default to the standard folder.
+        let explicit = SetupArgs { uninstall: true, prefix: Some(PathBuf::from("E:\\G")), ..Default::default() };
+        assert_eq!(setup_destination(&explicit, Some(&own), default.clone()), PathBuf::from("E:\\G"));
+        let install = SetupArgs { yes: true, ..Default::default() };
+        assert_eq!(setup_destination(&install, Some(&own), default.clone()), default);
     }
 
     #[test]

@@ -10,7 +10,6 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
 
 use gulpsuite::installer::{
     default_install_dir, detect_source_root, perform_install, perform_uninstall, SetupWizard,
@@ -23,34 +22,12 @@ fn main() -> eframe::Result<()> {
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
         .unwrap_or_default();
 
-    let mut args = std::env::args().skip(1);
-    let mut prefix: Option<PathBuf> = None;
-    let mut yes = false;
-    let mut uninstall = exe_name.contains("uninstall");
-    let mut force_setup = false;
-    let mut source_root = detect_source_root();
-
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--prefix" => {
-                if let Some(p) = args.next() {
-                    prefix = Some(PathBuf::from(p));
-                }
-            }
-            "--source" => {
-                if let Some(s) = args.next() {
-                    source_root = PathBuf::from(s);
-                }
-            }
-            "--yes" | "-y" | "/S" => yes = true,
-            "--uninstall" => uninstall = true,
-            "--setup" | "--install" => force_setup = true,
-            _ if arg.starts_with("--prefix=") => {
-                prefix = Some(PathBuf::from(&arg["--prefix=".len()..]));
-            }
-            _ => {}
-        }
-    }
+    let parsed = gulpsuite::installer::parse_setup_args(std::env::args().skip(1));
+    let yes = parsed.yes;
+    let uninstall = parsed.uninstall || exe_name.contains("uninstall");
+    let force_setup = parsed.force_setup;
+    let prefix = parsed.prefix.clone();
+    let source_root = parsed.source.clone().unwrap_or_else(detect_source_root);
 
     // If launched as the installed `gulpsuite.exe` / `gulpsuite` / `Gulpsuite` binary, run the main app!
     let is_setup_exe = exe_name.contains("setup") || exe_name.contains("install");
@@ -74,7 +51,15 @@ fn main() -> eframe::Result<()> {
     }
 
     let platform = gulpsuite::browser::platform();
-    let dest = prefix.unwrap_or_else(|| default_install_dir(platform));
+    // A directly run `Uninstall.exe` removes its own installation, not the default folder.
+    let own_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+    let dest = gulpsuite::installer::setup_destination(
+        &gulpsuite::installer::SetupArgs { uninstall, ..parsed },
+        own_dir.as_deref(),
+        default_install_dir(platform),
+    );
 
     if uninstall {
         if let Err(err) = perform_uninstall(&dest, platform) {
