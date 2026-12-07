@@ -2,7 +2,7 @@
 
 <img src="assets/logo.png" alt="Gulpsuite Logo" width="120" height="120" />
 
-# Gulpsuite (`v0.2.8`)
+# Gulpsuite (`v0.2.9`)
 
 > ***"Gulp it before burp"***
 
@@ -19,7 +19,7 @@
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](CONTRIBUTING.md)
 [![Code of Conduct](https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa.svg?style=flat-square)](CODE_OF_CONDUCT.md)
 
-[**Download v0.2.8 Installers**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.2.8) · [**What's New in v0.2.8**](#-whats-new-in-v028) · [**Screenshots**](#-visual-tour--screenshots) · [**Performance Benchmarks**](#why-gulpsuite-performance--memory-benchmarks) · [**Contributing**](CONTRIBUTING.md) · [**Security Policy**](SECURITY.md)
+[**Download v0.2.9 Installers**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.2.9) · [**What's New in v0.2.9**](#-whats-new-in-v029) · [**Screenshots**](#-visual-tour--screenshots) · [**Performance Benchmarks**](#why-gulpsuite-performance--memory-benchmarks) · [**Contributing**](CONTRIBUTING.md) · [**Security Policy**](SECURITY.md)
 
 </div>
 
@@ -35,7 +35,17 @@ Designed for bug bounty hunters, penetration testers, red teams, and AppSec engi
 
 ---
 
-## ✨ What's New in `v0.2.8`
+## ✨ What's New in `v0.2.9`
+
+- **Security fix: Live audit crash** ([GHSA-v3c9-62f2-jr83](https://github.com/Aryma-f4/gulpsuite/security/advisories/GHSA-v3c9-62f2-jr83), [#4](https://github.com/Aryma-f4/gulpsuite/issues/4)): a response with multibyte UTF-8 text, such as `é`, could crash Gulpsuite while Live audit was running. Upgrade if you browse untrusted sites through the proxy.
+- **Fewer false positives** ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)): missing security headers are rated like Burp (HSTS Low, the rest informational), HSTS is reported only on HTTPS, and cookie flags are read from the cookie's attributes.
+- **XSS behind GET search forms is found** ([#3](https://github.com/Aryma-f4/gulpsuite/issues/3)).
+- **Built-in browser:** starts on Ubuntu 23.10+ with its sandbox on ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)), and loads pages on Windows per-user installs.
+- **Windows:** silent installs honour `/D=<folder>`, and the status bar shows memory use.
+
+See the [v0.2.9 changelog](CHANGELOG.md#029).
+
+### `v0.2.8`
 
 - **Real scan tiers and a live audit view:** Lightweight, Fast, Balanced and Deep now change attack strength, report threshold, insertion points and page caps, with confirmed time-based and true/false detection. **Dashboard → Audit items** shows each address's rules, requests and issues live. See [Scan tiers and rules](docs/vulnerability-classes.md).
 
@@ -151,29 +161,29 @@ See the [v0.1.1 release notes](https://github.com/Aryma-f4/gulpsuite/releases/ta
 
 ---
 
-## Cross-Platform Installers (`v0.2.8`)
+## Cross-Platform Installers (`v0.2.9`)
 
-Check available native installers at [**GitHub Releases (`v0.2.8`)**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.2.8):
+Check available native installers at [**GitHub Releases (`v0.2.9`)**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.2.9):
 
 | Platform | Architecture | Installer Packages | Format |
 |---|---|---|---|
-| **macOS (Apple Silicon)** | `arm64` | `Gulpsuite-0.2.8-macos-arm64.dmg` / `Gulpsuite-0.2.8-macos-arm64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
-| **macOS (Intel)** | `x86_64` | `Gulpsuite-0.2.8-macos-x64.dmg` / `Gulpsuite-0.2.8-macos-x64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
-| **Windows** | `x86_64` | `Gulpsuite-0.2.8-windows-x64-setup.exe` | Self-Contained Windows Graphical Setup Wizard + Bundled Chromium (`.exe`) |
-| **Linux (CachyOS / Arch / Universal)** | `x86_64` | `Gulpsuite-0.2.8-x86_64.AppImage` / `gulpsuite-0.2.8-1-x86_64.pkg.tar.gz` | FUSE-free Portable AppImage (`.AppImage`) & Native CachyOS/Arch Package (`.pkg.tar.gz`) |
-| **Linux (Debian / Ubuntu / Setup)** | `x86_64` | `Gulpsuite-0.2.8-linux-x64-setup.run` / `gulpsuite_0.2.8_amd64.deb` | Self-Extracting Setup Installer (`.run`) & Debian/Ubuntu Package (`.deb`) |
+| **macOS (Apple Silicon)** | `arm64` | `Gulpsuite-0.2.9-macos-arm64.dmg` / `Gulpsuite-0.2.9-macos-arm64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
+| **macOS (Intel)** | `x86_64` | `Gulpsuite-0.2.9-macos-x64.dmg` / `Gulpsuite-0.2.9-macos-x64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
+| **Windows** | `x86_64` | `Gulpsuite-0.2.9-windows-x64-setup.exe` | Self-Contained Windows Graphical Setup Wizard + Bundled Chromium (`.exe`) |
+| **Linux (CachyOS / Arch / Universal)** | `x86_64` | `Gulpsuite-0.2.9-x86_64.AppImage` / `gulpsuite-0.2.9-1-x86_64.pkg.tar.gz` | FUSE-free Portable AppImage (`.AppImage`) & Native CachyOS/Arch Package (`.pkg.tar.gz`) |
+| **Linux (Debian / Ubuntu / Setup)** | `x86_64` | `Gulpsuite-0.2.9-linux-x64-setup.run` / `gulpsuite_0.2.9_amd64.deb` | Self-Extracting Setup Installer (`.run`) & Debian/Ubuntu Package (`.deb`) |
 
 ### Quick Start on CachyOS / Arch Linux (`AppImage` or `pacman`)
 ```bash
 # Option 1: Run Portable AppImage directly (FUSE-free — works out of the box on CachyOS)
-chmod +x Gulpsuite-0.2.8-x86_64.AppImage
-./Gulpsuite-0.2.8-x86_64.AppImage
+chmod +x Gulpsuite-0.2.9-x86_64.AppImage
+./Gulpsuite-0.2.9-x86_64.AppImage
 
 # Optional: Integrate AppImage into CachyOS desktop launcher & ~/.local/bin/gulpsuite
-./Gulpsuite-0.2.8-x86_64.AppImage --install
+./Gulpsuite-0.2.9-x86_64.AppImage --install
 
 # Option 2: Install native CachyOS / Arch Linux pacman package
-sudo pacman -U gulpsuite-0.2.8-1-x86_64.pkg.tar.gz
+sudo pacman -U gulpsuite-0.2.9-1-x86_64.pkg.tar.gz
 ```
 
 Each installer has a matching `.sha256` file. Gulpsuite verifies it before installing an in-app update. Each macOS `.pkg` installs only on its own architecture. macOS packages are development-signed and not notarized, so allow the first launch in **System Settings → Privacy & Security**. See [Updates and installers](docs/updates-and-installers.md) for how each platform updates and for known limitations.

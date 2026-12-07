@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.9
 
 ### Changed
 - Fewer false positives from missing security headers ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)). Severities now follow Burp rather than ZAP: a missing Strict-Transport-Security header is Low, and missing Content-Security-Policy, X-Frame-Options, X-Content-Type-Options, Referrer-Policy and Permissions-Policy headers are informational. HSTS is reported only on HTTPS pages, since browsers ignore it over HTTP, and X-Frame-Options is not reported when the Content-Security-Policy sets `frame-ancestors`.
@@ -12,7 +12,8 @@
 - Silent Windows installs honour the target folder. `setup.exe /S /D=<folder>`, the convention deployment tools use, accepted `/S` but ignored `/D=`, so the app was installed silently into the default folder. Running `Uninstall.exe` directly now removes the folder it was run from instead of the default one.
 - The status bar memory readout works on Windows. It showed nothing there; it now reports the working set, as Task Manager does.
 - The built-in browser starts on Ubuntu 23.10 and later ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)). These systems restrict the unprivileged user namespaces that Chromium's sandbox needs (`kernel.apparmor_restrict_unprivileged_userns=1`), so the bundled browser exited at startup. The `.deb` package, and the setup installer when run as root, now add an AppArmor profile that lets the bundled Chromium start with its sandbox on. If the bundled browser still cannot start, Gulpsuite tries an installed Chrome or Chromium and otherwise explains how to fix it. It never turns the browser sandbox off.
-- Live audit no longer crashes Gulpsuite on responses that contain multibyte UTF-8 text ([#4](https://github.com/Aryma-f4/gulpsuite/issues/4)). Four passive checks (meta generator version, DOM-based XSS, sensitive values in the body, and filesystem paths) cut the response at byte offsets around a match, and the CDN package detector stepped one byte past a marker. When an offset landed inside a character such as `é`, the slice panicked and the app exited. These checks now cut on character boundaries and still report the same findings.
+- The built-in browser loads pages on Windows when Gulpsuite is installed in its default per-user folder. Chromium runs its network service in a restricted Windows sandbox (an AppContainer) that can read the browser's files only where Windows grants app packages access. `C:\Program Files` does; `%LOCALAPPDATA%\Programs`, where Gulpsuite installs, does not. The network service then failed to start and pages loaded empty with `net::ERR_ABORTED`. Gulpsuite now grants the sandbox read access to the bundled browser folder, as Chrome's own installer does. The sandbox stays on.
+- Live audit no longer crashes Gulpsuite on responses that contain multibyte UTF-8 text ([#4](https://github.com/Aryma-f4/gulpsuite/issues/4), [GHSA-v3c9-62f2-jr83](https://github.com/Aryma-f4/gulpsuite/security/advisories/GHSA-v3c9-62f2-jr83)). Any server browsed through the proxy could crash the app this way. Four passive checks (meta generator version, DOM-based XSS, sensitive values in the body, and filesystem paths) cut the response at byte offsets around a match, and the CDN package detector stepped one byte past a marker. When an offset landed inside a character such as `é`, the slice panicked and the app exited. These checks now cut on character boundaries and still report the same findings.
 
 ## 0.2.8
 

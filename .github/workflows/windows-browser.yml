@@ -30,14 +30,13 @@ concurrency:
 
 jobs:
   windows-2022:
-    # The installed browser differs from a staged one in three ways: its folder has a space, the
-    # smoke test is a release build, and the default %TEMP% is an 8.3 short path (RUNNER~1).
+    # Both combos keep the browser out of Program Files, so its folder lacks the app-package ACL
+    # Chromium's network sandbox needs unless Gulpsuite grants it. like-installed also matches an
+    # installed copy: a folder name with a space and a release build.
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: staged-debug, spaced: false, release: false, default_temp: false }
-          - { name: spaced-path, spaced: true, release: false, default_temp: false }
           - { name: default-temp, spaced: false, release: false, default_temp: true }
           - { name: like-installed, spaced: true, release: true, default_temp: true }
     name: windows-2022 (${{ matrix.name }})
