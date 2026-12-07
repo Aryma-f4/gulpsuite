@@ -72,14 +72,24 @@ jobs:
           release=''
           if [ '${{ matrix.release }}' = true ]; then release='--release'; fi
           cargo test --locked $release --manifest-path engine/Cargo.toml --test browser_e2e -- --include-ignored --nocapture
+      # upload-artifact only takes files under the workspace, so copy the profiles' logs in first.
+      - name: Collect Chromium logs
+        if: failure()
+        run: |
+          mkdir -p .build/browser-logs
+          for root in "$(cygpath -u '${{ runner.temp }}')" "$(cygpath -u "$LOCALAPPDATA")/Temp"; do
+            for dir in "$root"/gulp-browser-e2e-*/*/; do
+              [ -d "$dir" ] || continue
+              name="$(basename "$(dirname "$dir")")-$(basename "$dir")"
+              mkdir -p ".build/browser-logs/$name"
+              cp "$dir"browser.log "$dir"dom.html ".build/browser-logs/$name/" 2>/dev/null || true
+            done
+          done
+          ls -R .build/browser-logs
       - name: Upload Chromium logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: windows-browser-logs-${{ matrix.name }}
-          path: |
-            ${{ runner.temp }}/gulp-browser-e2e-*/**/browser.log
-            ${{ runner.temp }}/gulp-browser-e2e-*/**/dom.html
-            C:/Users/runneradmin/AppData/Local/Temp/gulp-browser-e2e-*/**/browser.log
-            C:/Users/runneradmin/AppData/Local/Temp/gulp-browser-e2e-*/**/dom.html
+          path: .build/browser-logs
           if-no-files-found: warn

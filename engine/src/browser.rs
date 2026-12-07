@@ -83,6 +83,28 @@ fn startup_exit_window() -> std::time::Duration {
     }
 }
 
+/// Chromium's Windows sandbox matches its file-access rules against long paths. A profile folder
+/// given as an 8.3 short path (`C:\Users\RUNNER~1\...`, common for %TEMP%) leaves the sandboxed
+/// network service unable to open the profile: it crashes and HTTPS page loads abort with
+/// `net::ERR_ABORTED`. Hand Chromium the folder's long path.
+#[cfg(windows)]
+fn chromium_profile_path(dir: &Path) -> PathBuf {
+    match std::fs::canonicalize(dir) {
+        Ok(full) => match full.to_string_lossy().strip_prefix(r"\\?\") {
+            // `canonicalize` returns a verbatim `\\?\C:\...` path; Chromium wants a plain one.
+            Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+            _ => full,
+        },
+        // Not created yet: validation runs before the folder exists, so keep the given path.
+        Err(_) => dir.to_path_buf(),
+    }
+}
+
+#[cfg(not(windows))]
+fn chromium_profile_path(dir: &Path) -> PathBuf {
+    dir.to_path_buf()
+}
+
 #[derive(Clone, Debug)]
 pub struct LaunchConfig {
     pub proxy_port: u16,
@@ -121,7 +143,7 @@ impl LaunchConfig {
             }
         }
         let mut profile: OsString = "--user-data-dir=".into();
-        profile.push(&self.profile_dir);
+        profile.push(chromium_profile_path(&self.profile_dir));
         let mut args = vec![
             profile,
             format!("--proxy-server=http://127.0.0.1:{}", self.proxy_port).into(),
@@ -652,6 +674,19 @@ mod windows_job {
 
 #[cfg(test)]
 mod windows_policy_recovery_tests {
+    #[cfg(windows)]
+    #[test]
+    fn a_short_8_3_profile_path_is_handed_to_chromium_as_its_long_path() {
+        // GitHub runners' %TEMP% is `C:\Users\RUNNER~1\...`; the profile must reach Chromium long.
+        let dir = std::env::temp_dir().join(format!("gulp-longpath-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let long = super::chromium_profile_path(&dir);
+        let text = long.to_string_lossy().to_string();
+        let _ = std::fs::remove_dir(&dir);
+        assert!(!text.contains('~'), "8.3 short name left in {text}");
+        assert!(!text.starts_with(r"\\?\"), "verbatim prefix left in {text}");
+    }
+
     // GitHub issue #5 (@0xsheet): on Ubuntu 23.10+ the bundled Chromium cannot start its sandbox
     // because unprivileged user namespaces are restricted by AppArmor.
 
