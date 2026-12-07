@@ -83,26 +83,40 @@ fn startup_exit_window() -> std::time::Duration {
     }
 }
 
-/// Chromium's Windows sandbox matches its file-access rules against long paths. A profile folder
-/// given as an 8.3 short path (`C:\Users\RUNNER~1\...`, common for %TEMP%) leaves the sandboxed
-/// network service unable to open the profile: it crashes and HTTPS page loads abort with
-/// `net::ERR_ABORTED`. Hand Chromium the folder's long path.
+/// Chromium runs its network service in a Less Privileged AppContainer, which can read the
+/// browser's files only where their ACL grants ALL APPLICATION PACKAGES (S-1-15-2-1) and ALL
+/// RESTRICTED APPLICATION PACKAGES (S-1-15-2-2). Program Files grants both; the per-user install
+/// under %LOCALAPPDATA%\Programs and a staged copy do not. The network service then fails to start
+/// ("Sandbox cannot access executable ... Access is denied"), Chromium restarts it, and the page
+/// being loaded aborts with net::ERR_ABORTED. Grant read and execute on the browser folder, as
+/// Chrome's own installer does; the sandbox itself stays on. Best effort, once per folder.
 #[cfg(windows)]
-fn chromium_profile_path(dir: &Path) -> PathBuf {
-    match std::fs::canonicalize(dir) {
-        Ok(full) => match full.to_string_lossy().strip_prefix(r"\\?\") {
-            // `canonicalize` returns a verbatim `\\?\C:\...` path; Chromium wants a plain one.
-            Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
-            _ => full,
-        },
-        // Not created yet: validation runs before the folder exists, so keep the given path.
-        Err(_) => dir.to_path_buf(),
+fn grant_app_container_access(executable: &Path) {
+    use std::os::windows::process::CommandExt;
+    static GRANTED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let Some(dir) = executable.parent() else {
+        return;
+    };
+    let mut granted = GRANTED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if granted.iter().any(|done| done == dir) {
+        return;
     }
-}
-
-#[cfg(not(windows))]
-fn chromium_profile_path(dir: &Path) -> PathBuf {
-    dir.to_path_buf()
+    // Run System32's icacls, not whatever `icacls` the PATH finds first.
+    let icacls = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("icacls.exe"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("icacls"));
+    let status = Command::new(icacls)
+        .arg(dir)
+        .args(["/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "*S-1-15-2-2:(OI)(CI)(RX)", "/Q"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .status();
+    if status.is_ok_and(|status| status.success()) {
+        granted.push(dir.to_path_buf());
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -143,7 +157,7 @@ impl LaunchConfig {
             }
         }
         let mut profile: OsString = "--user-data-dir=".into();
-        profile.push(chromium_profile_path(&self.profile_dir));
+        profile.push(&self.profile_dir);
         let mut args = vec![
             profile,
             format!("--proxy-server=http://127.0.0.1:{}", self.proxy_port).into(),
@@ -384,6 +398,10 @@ impl BrowserInstall {
     }
 
     pub fn command(&self, config: &LaunchConfig) -> Result<Command, String> {
+        #[cfg(windows)]
+        if self.revision != "system-chromium" {
+            grant_app_container_access(&self.executable);
+        }
         let mut command = Command::new(&self.executable);
         command
             .args(config.arguments()?)
@@ -676,15 +694,17 @@ mod windows_job {
 mod windows_policy_recovery_tests {
     #[cfg(windows)]
     #[test]
-    fn a_short_8_3_profile_path_is_handed_to_chromium_as_its_long_path() {
-        // GitHub runners' %TEMP% is `C:\Users\RUNNER~1\...`; the profile must reach Chromium long.
-        let dir = std::env::temp_dir().join(format!("gulp-longpath-{}", std::process::id()));
+    fn the_bundled_browser_folder_is_readable_by_chromiums_app_container_sandbox() {
+        let dir = std::env::temp_dir().join(format!("gulp-lpac-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let long = super::chromium_profile_path(&dir);
-        let text = long.to_string_lossy().to_string();
-        let _ = std::fs::remove_dir(&dir);
-        assert!(!text.contains('~'), "8.3 short name left in {text}");
-        assert!(!text.starts_with(r"\\?\"), "verbatim prefix left in {text}");
+        let exe = dir.join("chrome.exe");
+        std::fs::write(&exe, b"").unwrap();
+        super::grant_app_container_access(&exe);
+        let acl = std::process::Command::new("icacls").arg(&exe).output().unwrap();
+        let acl = String::from_utf8_lossy(&acl.stdout).to_string();
+        let _ = std::fs::remove_dir_all(&dir); // only this test's own folder
+        assert!(acl.contains("ALL APPLICATION PACKAGES"), "{acl}");
+        assert!(acl.contains("ALL RESTRICTED APPLICATION PACKAGES"), "{acl}");
     }
 
     // GitHub issue #5 (@0xsheet): on Ubuntu 23.10+ the bundled Chromium cannot start its sandbox
