@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use gulpsuite::proxy::{Event, Proxy};
 
+mod common;
+
 /// One-shot origin. Sets a cookie on its first response and then echoes whether it received one.
 fn start_origin() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind origin");
@@ -188,5 +190,175 @@ mod scan_session {
         let (_, body) = session.send("127.0.0.1", port, &req("/echo"), false, 3000).await.unwrap();
         assert!(body.contains("sid=abc"), "{body}");
         assert!(proxy.cookies().is_empty());
+    }
+
+    use crate::common::login_fixture::start_login_origin;
+    use gulpsuite::replay::{Recording, Step};
+    use gulpsuite::scanner::Scope;
+    use std::sync::atomic::Ordering;
+
+    fn get(port: u16, path: &str) -> String {
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+    }
+
+    fn credentials(login_url: Option<String>, password: &str) -> LoginMethod {
+        LoginMethod::Credentials {
+            login_url,
+            username: "alice".into(),
+            password: password.into(),
+        }
+    }
+
+    fn session_for(method: LoginMethod) -> (ScanSession, Proxy) {
+        let (proxy, _events) = Proxy::new();
+        (
+            ScanSession::new(proxy.clone(), method, PauseGate::new()),
+            proxy,
+        )
+    }
+
+    #[tokio::test]
+    async fn credentials_login_captures_session() {
+        let fixture = start_login_origin();
+        let port = fixture.port;
+        let (session, _) = session_for(credentials(None, "s3cret"));
+        let start = vec![format!("http://127.0.0.1:{port}/home")];
+        session
+            .login(&Scope::for_host("127.0.0.1"), &start)
+            .await
+            .unwrap();
+        let (_, body) = session
+            .send("127.0.0.1", port, &get(port, "/home"), false, 3000)
+            .await
+            .unwrap();
+        assert!(body.contains("Welcome alice"), "{body}");
+        assert_eq!(fixture.logins.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            session.login_url().as_deref(),
+            Some(format!("http://127.0.0.1:{port}/login").as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn login_cookie_set_on_redirect_is_kept() {
+        let fixture = start_login_origin();
+        let port = fixture.port;
+        let login = format!("http://127.0.0.1:{port}/login");
+        let (session, _) = session_for(credentials(Some(login), "s3cret"));
+        session
+            .login(&Scope::for_host("127.0.0.1"), &[])
+            .await
+            .unwrap();
+        assert!(session.session_cookie_names().contains(&"sid".to_string()));
+        assert!(!session.jar().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recorded_login_replays_with_fresh_csrf() {
+        let fixture = start_login_origin();
+        let port = fixture.port;
+        let host = format!("127.0.0.1:{port}");
+        let body = "csrf={{csrf}}&username=alice&password=s3cret";
+        let steps = vec![
+            Step {
+                method: "GET".into(),
+                url: format!("http://{host}/login"),
+                request: format!("GET /login HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+                response: String::new(),
+                status: 200,
+            },
+            Step {
+                method: "POST".into(),
+                url: format!("http://{host}/login"),
+                request: format!(
+                    "POST /login HTTP/1.1\r\nHost: {host}\r\nCookie: sid=stale\r\n\
+                     Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+                response: String::new(),
+                status: 302,
+            },
+        ];
+        let recording = Recording {
+            name: "login".into(),
+            host: host.clone(),
+            steps,
+        };
+        let (session, _) = session_for(LoginMethod::Recorded(recording));
+        session
+            .login(&Scope::for_host("127.0.0.1"), &[])
+            .await
+            .unwrap();
+        let (_, page) = session
+            .send("127.0.0.1", port, &get(port, "/home"), false, 3000)
+            .await
+            .unwrap();
+        assert!(page.contains("Welcome alice"), "{page}");
+        assert!(session.session_cookie_names().contains(&"sid".to_string()));
+    }
+
+    #[tokio::test]
+    async fn current_session_copies_in_scope_proxy_cookies() {
+        let fixture = start_login_origin();
+        let port = fixture.port;
+        let (session, proxy) = session_for(LoginMethod::CurrentSession);
+        // Log in the way the browser would and leave the cookie in the proxy's jar.
+        let (browser, _events) = Proxy::new();
+        let page = browser
+            .one_shot_secure("127.0.0.1", port, &get(port, "/login"), false, 3000)
+            .await
+            .unwrap()
+            .1;
+        let token = gulpsuite::replay::token_from(&page, "csrf").unwrap();
+        let form = format!("csrf={token}&username=alice&password=s3cret");
+        let post = format!(
+            "POST /login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
+            form.len()
+        );
+        let response = browser
+            .one_shot_secure("127.0.0.1", port, &post, false, 3000)
+            .await
+            .unwrap()
+            .1;
+        let sid = gulpsuite::replay::cookie_from(&response, "sid").unwrap();
+        proxy
+            .cookies()
+            .store("127.0.0.1", &format!("sid={sid}; Path=/"));
+        proxy.cookies().store("elsewhere.test", "other=1; Path=/");
+
+        session
+            .login(&Scope::for_host("127.0.0.1"), &[])
+            .await
+            .unwrap();
+        let names: Vec<String> = session.jar().all().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, vec!["sid".to_string()]);
+        let (_, home) = session
+            .send("127.0.0.1", port, &get(port, "/home"), false, 3000)
+            .await
+            .unwrap();
+        assert!(home.contains("Welcome alice"), "{home}");
+    }
+
+    #[tokio::test]
+    async fn failed_login_is_an_error() {
+        let fixture = start_login_origin();
+        let port = fixture.port;
+        let login = format!("http://127.0.0.1:{port}/login");
+        let (session, _) = session_for(credentials(Some(login.clone()), "wrong"));
+        let err = session
+            .login(&Scope::for_host("127.0.0.1"), &[])
+            .await
+            .unwrap_err();
+        assert!(err.contains(&login), "{err}");
+        assert_eq!(fixture.logins.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn none_and_static_headers_need_no_login() {
+        let (none, _) = session_for(LoginMethod::None);
+        none.login(&Scope::default(), &[]).await.unwrap();
+        let (headers, _) =
+            session_for(LoginMethod::StaticHeaders(vec![("X-A".into(), "1".into())]));
+        headers.login(&Scope::default(), &[]).await.unwrap();
     }
 }

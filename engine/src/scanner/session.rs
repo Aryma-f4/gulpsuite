@@ -2,9 +2,24 @@
 //! scan sends. The jar is separate from the proxy's so a scan never leaks into, or reads from,
 //! the user's browsing session.
 
+use std::sync::Mutex;
+
 use crate::cookies::{parse_set_cookie_headers, set_header, CookieJar};
 use crate::proxy::Proxy;
 use crate::scanner::pause::PauseGate;
+use crate::scanner::{crawler, http, login_form, Scope};
+
+/// Redirects followed while logging in.
+const MAX_REDIRECTS: usize = 5;
+/// Linked pages searched for a login form when no login URL is given.
+const MAX_LINKED_PAGES: usize = 20;
+
+/// What the last login learned, for the session check and re-login.
+#[derive(Default)]
+struct LoginInfo {
+    cookie_names: Vec<String>,
+    login_url: Option<String>,
+}
 
 /// How a scan obtains its authenticated state.
 pub enum LoginMethod {
@@ -32,6 +47,7 @@ pub struct ScanSession {
     jar: CookieJar,
     method: LoginMethod,
     pause: PauseGate,
+    info: Mutex<LoginInfo>,
 }
 
 impl ScanSession {
@@ -41,6 +57,7 @@ impl ScanSession {
             jar: CookieJar::new(),
             method,
             pause,
+            info: Mutex::new(LoginInfo::default()),
         }
     }
 
@@ -102,6 +119,258 @@ impl ScanSession {
     }
 
     /// Sends a request through the session and stores any cookies the response sets.
+    /// Logs in with the configured method, before the crawl. `None` and `StaticHeaders` need
+    /// nothing; `CurrentSession` copies the proxy's in-scope cookies; `Credentials` and `Recorded`
+    /// send requests through [`ScanSession::send`] so every hop's cookies land in the jar.
+    pub async fn login(&self, scope: &Scope, start_urls: &[String]) -> Result<(), String> {
+        {
+            let mut info = self.info.lock().expect("login info is not poisoned");
+            info.cookie_names.clear();
+        }
+        match &self.method {
+            LoginMethod::None | LoginMethod::StaticHeaders(_) => Ok(()),
+            LoginMethod::CurrentSession => {
+                self.copy_proxy_cookies(scope);
+                Ok(())
+            }
+            LoginMethod::Credentials {
+                login_url,
+                username,
+                password,
+            } => {
+                self.login_with_form(scope, start_urls, login_url.as_deref(), username, password)
+                    .await
+            }
+            LoginMethod::Recorded(recording) => self.replay_recording(recording, scope).await,
+        }
+    }
+
+    /// Names of the cookies the last login set.
+    pub fn session_cookie_names(&self) -> Vec<String> {
+        self.info
+            .lock()
+            .expect("login info is not poisoned")
+            .cookie_names
+            .clone()
+    }
+
+    /// The URL of the login page the last login used.
+    pub fn login_url(&self) -> Option<String> {
+        self.info
+            .lock()
+            .expect("login info is not poisoned")
+            .login_url
+            .clone()
+    }
+
+    fn set_login_url(&self, url: Option<String>) {
+        self.info
+            .lock()
+            .expect("login info is not poisoned")
+            .login_url = url;
+    }
+
+    fn note_cookies(&self, response: &str) {
+        let mut info = self.info.lock().expect("login info is not poisoned");
+        for header in parse_set_cookie_headers(response) {
+            if let Some(cookie) = crate::cookies::parse_set_cookie(&header) {
+                if !info.cookie_names.contains(&cookie.name) {
+                    info.cookie_names.push(cookie.name);
+                }
+            }
+        }
+    }
+
+    fn copy_proxy_cookies(&self, scope: &Scope) {
+        let mut names = Vec::new();
+        for cookie in self.proxy.cookies().all() {
+            let host = cookie.domain.trim_start_matches('.').to_string();
+            if !scope.allows(&format!("http://{host}/")) {
+                continue;
+            }
+            let mut header = format!("{}={}; Path={}", cookie.name, cookie.value, cookie.path);
+            if cookie.secure {
+                header.push_str("; Secure");
+            }
+            if let Some(expires) = cookie.expires {
+                if let Ok(left) = expires.duration_since(std::time::SystemTime::now()) {
+                    header.push_str(&format!("; Max-Age={}", left.as_secs()));
+                }
+            }
+            if self.jar.store(&host, &header).is_some() && !names.contains(&cookie.name) {
+                names.push(cookie.name);
+            }
+        }
+        self.info
+            .lock()
+            .expect("login info is not poisoned")
+            .cookie_names = names;
+    }
+
+    /// Fetches `url` (or submits `form` to it) and follows up to [`MAX_REDIRECTS`] redirects,
+    /// keeping the cookies of every hop. Returns the final URL, status and raw response.
+    async fn fetch(
+        &self,
+        scope: &Scope,
+        url: &str,
+        form: Option<&[(String, String)]>,
+    ) -> Result<(String, u16, String), String> {
+        let mut url = url.to_string();
+        let mut form = form;
+        let mut hops = 0;
+        loop {
+            let (host, port) =
+                crate::proxy::host_port("", &url).ok_or_else(|| format!("cannot reach {url}"))?;
+            let secure = url.starts_with("https://");
+            let raw = match form {
+                Some(fields) => http::build_post(&url, &host, port, secure, fields),
+                None => http::build_get(&url, &host, port, secure, None),
+            };
+            let (status, response) = self.send(&host, port, &raw, secure, 15_000).await?;
+            self.note_cookies(&response);
+            let location = http::parse_response(&response)
+                .header("location")
+                .and_then(|l| crawler::resolve(&url, l));
+            match location {
+                Some(next) if (300..400).contains(&status) && hops < MAX_REDIRECTS => {
+                    if !scope.allows(&next) {
+                        return Ok((url, status, response));
+                    }
+                    hops += 1;
+                    url = next;
+                    // 307 and 308 would keep the method, but a login redirect is a "see other".
+                    form = None;
+                }
+                _ => return Ok((url, status, response)),
+            }
+        }
+    }
+
+    async fn login_with_form(
+        &self,
+        scope: &Scope,
+        start_urls: &[String],
+        login_url: Option<&str>,
+        username: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        let (page_url, form) = match login_url {
+            Some(url) => {
+                let (final_url, _, response) = self.fetch(scope, url, None).await?;
+                let page = http::parse_response(&response).body;
+                let form = login_form::find_login_form(&final_url, &page)
+                    .ok_or_else(|| format!("no login form found at {url}"))?;
+                (url.to_string(), form)
+            }
+            None => self.discover_login_form(scope, start_urls).await?,
+        };
+        self.set_login_url(Some(page_url.clone()));
+
+        let mut fields = form.fields.clone();
+        fields.push((form.username_field.clone(), username.to_string()));
+        fields.push((form.password_field.clone(), password.to_string()));
+        let (final_url, status, response) = if form.get {
+            let target = crawler::with_form_query(&form.action, &fields);
+            self.fetch(scope, &target, None).await?
+        } else {
+            self.fetch(scope, &form.action, Some(&fields)).await?
+        };
+        let body = http::parse_response(&response).body;
+        if status >= 400 {
+            return Err(format!(
+                "login at {page_url} failed: the server answered {status}"
+            ));
+        }
+        if login_form::find_login_form(&final_url, &body).is_some() {
+            return Err(format!(
+                "login at {page_url} failed: the response still shows a login form"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Looks for a login form on each start URL and then on the in-scope pages they link to.
+    async fn discover_login_form(
+        &self,
+        scope: &Scope,
+        start_urls: &[String],
+    ) -> Result<(String, login_form::LoginForm), String> {
+        let mut seen: Vec<String> = Vec::new();
+        let mut linked: Vec<String> = Vec::new();
+        for start in start_urls {
+            if seen.contains(start) {
+                continue;
+            }
+            seen.push(start.clone());
+            let Ok((final_url, _, response)) = self.fetch(scope, start, None).await else {
+                continue;
+            };
+            let body = http::parse_response(&response).body;
+            if let Some(form) = login_form::find_login_form(&final_url, &body) {
+                return Ok((final_url, form));
+            }
+            for link in crawler::links(&body, &final_url) {
+                if scope.allows(&link) && !linked.contains(&link) {
+                    linked.push(link);
+                }
+            }
+        }
+        for link in linked.into_iter().take(MAX_LINKED_PAGES) {
+            if seen.contains(&link) {
+                continue;
+            }
+            seen.push(link.clone());
+            let Ok((final_url, _, response)) = self.fetch(scope, &link, None).await else {
+                continue;
+            };
+            let body = http::parse_response(&response).body;
+            if let Some(form) = login_form::find_login_form(&final_url, &body) {
+                return Ok((final_url, form));
+            }
+        }
+        Err("no login form found on the start URLs or the pages they link to".to_string())
+    }
+
+    /// Sends each recorded step in order. `{{csrf}}`-style markers are filled from earlier live
+    /// responses; a recorded `Cookie` header is dropped so the live jar's cookies apply instead,
+    /// unless it carries markers of its own.
+    async fn replay_recording(
+        &self,
+        recording: &crate::replay::Recording,
+        scope: &Scope,
+    ) -> Result<(), String> {
+        let wanted = crate::replay::markers(recording.steps.iter().map(|s| s.request.clone()));
+        let mut live: Vec<(String, String)> = Vec::new();
+        for step in &recording.steps {
+            if !scope.allows(&step.url) {
+                return Err(format!("recorded login step {} is out of scope", step.url));
+            }
+            let (host, port) = crate::proxy::host_port(&step.request, &step.url)
+                .ok_or_else(|| format!("cannot resolve the target of {}", step.url))?;
+            let request = without_stale_cookie(&crate::replay::substitute(&step.request, &live));
+            let secure = step.url.starts_with("https://");
+            let (_, response) = self
+                .send(&host, port, &request, secure, 15_000)
+                .await
+                .map_err(|why| format!("recorded login step {} failed: {why}", step.url))?;
+            self.note_cookies(&response);
+            for name in &wanted {
+                let value = match name.strip_prefix("cookie:") {
+                    Some(cookie) => crate::replay::cookie_from(&response, cookie),
+                    None => crate::replay::token_from(&response, name),
+                };
+                if let Some(value) = value {
+                    // A later response carries the live value, so it replaces an earlier one.
+                    live.retain(|(key, _)| key != name);
+                    live.push((name.clone(), value));
+                }
+            }
+        }
+        let first = recording.steps.first().map(|s| s.url.clone());
+        self.set_login_url(first);
+        Ok(())
+    }
+
     pub async fn send(
         &self,
         host: &str,
@@ -121,6 +390,24 @@ impl ScanSession {
         }
         Ok((status, response))
     }
+}
+
+/// Drops the `Cookie` header a recording captured in the browser: its values are stale, and every
+/// live cookie (including ones a step's `{{cookie:name}}` marker pointed at) is in the jar.
+fn without_stale_cookie(request: &str) -> String {
+    let (head, rest) = match request.find("\r\n\r\n") {
+        Some(at) => (&request[..at], &request[at..]),
+        None => (request, ""),
+    };
+    let kept: Vec<&str> = head
+        .split("\r\n")
+        .filter(|line| {
+            !line
+                .split_once(':')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("cookie"))
+        })
+        .collect();
+    format!("{}{rest}", kept.join("\r\n"))
 }
 
 #[cfg(test)]

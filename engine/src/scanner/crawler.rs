@@ -194,7 +194,7 @@ fn form_fields(chunk: &str) -> Vec<(String, String)> {
 
 /// The value of attribute `name` on an HTML start tag, quoted with `"`, `'` or not at all. The
 /// name must match a whole attribute, so `data-name` or `username` is never `name`.
-fn attribute(tag: &str, name: &str) -> Option<String> {
+pub(super) fn attribute(tag: &str, name: &str) -> Option<String> {
     let lower = tag.to_ascii_lowercase();
     let name = name.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -233,7 +233,7 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
 
 /// `action` with `fields` as its query string, the way a browser submits a GET form: the form
 /// data replaces any query the action already had.
-fn with_form_query(action: &str, fields: &[(String, String)]) -> String {
+pub(super) fn with_form_query(action: &str, fields: &[(String, String)]) -> String {
     let action = action.split('#').next().unwrap_or(action);
     let base = action.split('?').next().unwrap_or(action);
     let pairs: Vec<String> = fields

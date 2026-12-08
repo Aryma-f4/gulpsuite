@@ -11,6 +11,7 @@
 pub mod active;
 pub mod crawler;
 pub mod http;
+pub mod login_form;
 pub mod nuclei;
 pub mod passive;
 pub mod pause;
