@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- The Windows setup always installs itself. It looked for a `gulpsuite.exe` beside the downloaded installer (and in up to five folders above it) before using its own copy, so an old portable build or a development build sitting nearby was installed instead. That binary has no uninstall mode, so `Uninstall.exe /S` opened the app and never returned.
+
 ## 0.2.9
 
 ### Changed
