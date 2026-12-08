@@ -9,6 +9,14 @@ use time::OffsetDateTime;
 
 const BODY: &str = "You can send this report to the Gulpsuite issue tracker on GitHub. Check it first and edit anything you don't want public.";
 
+/// Tests that run `App::update` take this: it drains the process-wide background report queue, so
+/// two of them in parallel would take each other's reports.
+static APP_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn app_update_lock() -> std::sync::MutexGuard<'static, ()> {
+    APP_UPDATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "gulpsuite-crash-dialog-{tag}-{}-{}",
@@ -125,6 +133,9 @@ fn unexpected_exit_dialog_uses_its_title() {
     assert_eq!(dialog.text, text);
 }
 
+/// Debug builds only: it relies on `GULPSUITE_TEST_PANIC`, which release builds compile out, so
+/// under `--release` the crash window would open for real and the test would hang.
+#[cfg(debug_assertions)]
 #[test]
 fn crash_window_mode_never_spawns_another_window() {
     let data_root = temp_dir("window-mode");
@@ -166,6 +177,7 @@ fn crash_window_mode_never_spawns_another_window() {
 
 #[test]
 fn background_panic_shows_dialog_once_per_launch() {
+    let _serial = app_update_lock();
     let dir = temp_dir("background");
     let first = write(&dir, &panic_report_text());
     let second = write(&dir, &panic_report_text());
@@ -236,4 +248,119 @@ fn relaunch_cleanup_ends_the_crash_session() {
         .filter(|name| name.starts_with("running-"))
         .collect();
     assert!(leftover.is_empty(), "{leftover:?}");
+}
+
+#[test]
+fn startup_offers_one_dialog_per_distinct_panic() {
+    let dir = temp_dir("collapse");
+    let now = OffsetDateTime::now_utc();
+    let mut same = Vec::new();
+    for minutes in [5, 4, 3] {
+        same.push(
+            crash::write_report(&dir, &panic_report_text(), now - time::Duration::minutes(minutes))
+                .unwrap(),
+        );
+    }
+    let other = panic_report_text().replace("index out of bounds", "attempt to divide by zero");
+    let distinct = crash::write_report(&dir, &other, now - time::Duration::minutes(1)).unwrap();
+    let queue = gulpsuite::ui::crash_dialog::startup_queue(&dir, now);
+    crash::end_session(&dir);
+    let offered: Vec<_> = queue.iter().map(|d| d.report.path.clone()).collect();
+    assert_eq!(offered, vec![same[2].clone(), distinct], "the newest of the repeats is kept");
+    assert!(same[0].with_extension("dismissed").exists());
+    assert!(same[1].with_extension("dismissed").exists());
+}
+
+#[test]
+fn a_report_open_in_another_window_is_not_offered() {
+    let dir = temp_dir("claimed");
+    let now = OffsetDateTime::now_utc();
+    let path = write(&dir, &panic_report_text());
+    // Another Gulpsuite process (the crash window, or a second instance) is showing it.
+    let (_, claim) = crash::claim_report(&path).unwrap();
+    let queue = gulpsuite::ui::crash_dialog::startup_queue(&dir, now);
+    assert!(queue.is_empty());
+    assert!(path.exists(), "left pending for whoever shows it");
+    drop(claim);
+    // A lock just released can stay held for a few milliseconds by a child process another test
+    // is spawning: between fork and exec the child shares this process's open files.
+    let mut queue = gulpsuite::ui::crash_dialog::startup_queue(&dir, now);
+    for _ in 0..100 {
+        if !queue.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        queue = gulpsuite::ui::crash_dialog::startup_queue(&dir, now);
+    }
+    crash::end_session(&dir);
+    assert_eq!(queue.len(), 1);
+    // While this queue offers it, it is claimed in turn.
+    assert!(crash::claim_report(&path).is_none());
+}
+
+#[test]
+fn quitting_marks_a_shown_dialog_dismissed() {
+    let _serial = app_update_lock();
+    let dir = temp_dir("quit");
+    let now = OffsetDateTime::now_utc();
+    let shown = crash::write_report(&dir, &panic_report_text(), now - time::Duration::minutes(2))
+        .unwrap();
+    let other = panic_report_text().replace("index out of bounds", "attempt to divide by zero");
+    let waiting = crash::write_report(&dir, &other, now - time::Duration::minutes(1)).unwrap();
+    let session_dir = dir.clone();
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1360.0, 820.0))
+        .build_eframe(move |cc| {
+            let mut app = App::with_context(&cc.egui_ctx);
+            app.attach_crash_session(session_dir.clone(), now);
+            app
+        });
+    h.run();
+    assert_eq!(h.query_all_by_label("Gulpsuite just crashed").count(), 1);
+    eframe::App::on_exit(h.state_mut(), None);
+    assert!(shown.with_extension("dismissed").exists(), "the shown dialog is answered");
+    assert!(waiting.exists(), "a report never shown is offered next time");
+    assert!(!dir.join(format!("running-{}", std::process::id())).exists());
+}
+
+/// Debug builds only, like `crash_window_mode_never_spawns_another_window`: if the check were
+/// missing, a release build would open the window and hang.
+#[cfg(debug_assertions)]
+#[test]
+fn crash_window_rejects_anything_but_a_pending_report_in_the_crash_folder() {
+    let data_root = temp_dir("reject");
+    let crashes = gulpsuite::platform_paths::data_dir_for(
+        std::env::consts::OS,
+        data_root.to_str(),
+        data_root.to_str(),
+    )
+    .unwrap()
+    .join("crashes");
+    std::fs::create_dir_all(&crashes).unwrap();
+    let outside = data_root.join("crash-20260101T000000Z.txt");
+    let wrong_name = crashes.join("notes.txt");
+    let marked = crashes.join("crash-20260101T000000Z.dismissed");
+    for file in [&outside, &wrong_name, &marked] {
+        std::fs::write(file, "keep me").unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_gulpsuite"))
+            .arg("--crash-report")
+            .arg(file)
+            .env("HOME", &data_root)
+            .env("XDG_DATA_HOME", &data_root)
+            .env("LOCALAPPDATA", &data_root)
+            // Were the check missing, this test panic would end the window process instead.
+            .env("GULPSUITE_TEST_PANIC", "1")
+            .output()
+            .expect("run gulpsuite");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{file:?}: {stderr}");
+        assert!(stderr.contains("--crash-report only opens"), "{stderr}");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "keep me");
+        assert!(crash::pending_reports(&crashes).is_empty(), "no panic report written");
+    }
+    let names: Vec<_> = std::fs::read_dir(&crashes)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names.len(), 2, "nothing renamed or added: {names:?}");
 }

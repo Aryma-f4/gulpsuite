@@ -7,7 +7,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use regex::Regex;
@@ -331,18 +331,72 @@ pub fn write_report(dir: &Path, text: &str, now: OffsetDateTime) -> io::Result<P
     Ok(path)
 }
 
-pub fn read_report(path: &Path) -> io::Result<CrashReport> {
-    let text = fs::read_to_string(path)?;
+fn report_from_text(path: &Path, text: String) -> CrashReport {
     let kind = if text.starts_with(EXIT_HEADER) {
         CrashKind::UnexpectedExit
     } else {
         CrashKind::Panic
     };
-    Ok(CrashReport {
+    CrashReport {
         path: path.to_path_buf(),
         kind,
         text,
-    })
+    }
+}
+
+pub fn read_report(path: &Path) -> io::Result<CrashReport> {
+    Ok(report_from_text(path, fs::read_to_string(path)?))
+}
+
+/// An exclusive lock on a pending report, held while a dialog offers it, so no other Gulpsuite
+/// process offers the same report at the same time. Dropping the claim releases it; release it
+/// before saving, renaming or deleting the report (Windows refuses those on a locked file).
+pub struct ReportClaim {
+    _file: Option<fs::File>,
+}
+
+/// Reads and claims the report at `path`. `None` when another process holds its claim or it
+/// cannot be read. Where the file system has no lock support it is read unclaimed.
+pub fn claim_report(path: &Path) -> Option<(CrashReport, ReportClaim)> {
+    let mut file = fs::OpenOptions::new().read(true).open(path).ok()?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return None,
+        Err(fs::TryLockError::Error(_)) => {
+            return Some((read_report(path).ok()?, ReportClaim { _file: None }));
+        }
+    }
+    let mut text = String::new();
+    io::Read::read_to_string(&mut file, &mut text).ok()?;
+    Some((
+        report_from_text(path, text),
+        ReportClaim { _file: Some(file) },
+    ))
+}
+
+/// What makes two panic reports the same crash: their `Location:` and their message. `None` for
+/// unexpected-exit reports, which are each their own event, and for text without those parts.
+pub fn duplicate_key(report: &CrashReport) -> Option<String> {
+    if report.kind != CrashKind::Panic {
+        return None;
+    }
+    let location = report.text.lines().find_map(|l| l.strip_prefix("Location: "))?;
+    let message = report
+        .text
+        .split_once("\nMessage:\n")?
+        .1
+        .split_once("\n\nBacktrace:")?
+        .0;
+    Some(format!("{location}\n{message}"))
+}
+
+/// True only for a pending `crash-*.txt` file directly inside `dir`, the only kind of file the
+/// `--crash-report` window may open (and later rename). Symbolic links are resolved first.
+pub fn is_pending_report_in(dir: &Path, path: &Path) -> bool {
+    let (Ok(dir), Ok(path)) = (dir.canonicalize(), path.canonicalize()) else {
+        return false;
+    };
+    path.parent() == Some(dir.as_path()) && path.is_file() && is_report_file(&path, &["txt"])
 }
 
 /// Reports that still await a decision (`crash-*.txt`), oldest first.
@@ -526,8 +580,31 @@ pub fn issue_url(repo: &str, report_text: &str) -> String {
     candidate(lo)
 }
 
-static IN_HOOK: AtomicBool = AtomicBool::new(false);
+/// Background-thread panics that get a report file in one process. A panic loop on a worker
+/// thread would otherwise write a report per panic, churn the folder and prune older reports.
+pub const MAX_BACKGROUND_REPORTS: usize = 3;
+
+thread_local! {
+    /// Set while this thread runs the hook. std already aborts a panic raised inside a panic
+    /// hook, so this only keeps the hook from running for its own thread twice; other threads'
+    /// panics, such as a main-thread panic during a worker's panic loop, are still reported.
+    static IN_HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+static BACKGROUND_WRITES: AtomicUsize = AtomicUsize::new(0);
+static CRASH_WINDOW_LAUNCHED: AtomicBool = AtomicBool::new(false);
 static BACKGROUND_REPORTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Takes one of `max` slots from `counter`; false once they are all taken.
+fn take_slot(counter: &AtomicUsize, max: usize) -> bool {
+    counter
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < max).then_some(n + 1))
+        .is_ok()
+}
+
+/// True only the first time it is called for `flag`.
+fn first_time(flag: &AtomicBool) -> bool {
+    !flag.swap(true, Ordering::SeqCst)
+}
 
 fn push_background(path: PathBuf) {
     if let Ok(mut queue) = BACKGROUND_REPORTS.try_lock() {
@@ -550,20 +627,47 @@ pub fn take_background_reports() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// The executable the crash window runs from: the AppImage itself when set, because
+/// `current_exe()` points into the AppImage's mount, which goes away with the dying process.
+fn crash_window_exe(
+    appimage: Option<std::ffi::OsString>,
+    current: Option<PathBuf>,
+) -> Option<PathBuf> {
+    appimage
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or(current)
+}
+
+fn crash_window_command(exe: &Path, report: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("--crash-report")
+        .arg(report)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // The test panic hook would otherwise end the crash window as well, so manual QA with
+    // `GULPSUITE_TEST_PANIC=1 cargo run` would never see it.
+    #[cfg(debug_assertions)]
+    command.env_remove("GULPSUITE_TEST_PANIC");
+    command
+}
+
+/// Opens the crash window for `path`, at most once per process: a second panic while the main
+/// thread unwinds (a panicking `Drop`) writes its report but opens no second window.
 fn launch_crash_window(path: &Path) {
+    if !first_time(&CRASH_WINDOW_LAUNCHED) {
+        return;
+    }
     #[cfg(debug_assertions)]
     if let Some(record) = std::env::var_os("GULPSUITE_CRASH_LAUNCH_RECORD") {
         let _ = fs::write(record, path.to_string_lossy().as_bytes());
         return;
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe)
-            .arg("--crash-report")
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+    let exe = crash_window_exe(std::env::var_os("APPIMAGE"), std::env::current_exe().ok());
+    if let Some(exe) = exe {
+        let _ = crash_window_command(&exe, path).spawn();
     }
 }
 
@@ -583,6 +687,14 @@ fn record_panic(
 }
 
 fn handle_panic(info: &std::panic::PanicHookInfo<'_>, dir: &Path, spawn_crash_window: bool) {
+    let current = std::thread::current();
+    let thread = current.name().unwrap_or("<unnamed>");
+    let is_main = thread == "main";
+    // Past the cap a background panic is left to the default hook's stderr line: no file, no
+    // backtrace symbolization, no pruning of older reports.
+    if !is_main && !take_slot(&BACKGROUND_WRITES, MAX_BACKGROUND_REPORTS) {
+        return;
+    }
     let payload = info.payload();
     let message = payload
         .downcast_ref::<&str>()
@@ -593,8 +705,6 @@ fn handle_panic(info: &std::panic::PanicHookInfo<'_>, dir: &Path, spawn_crash_wi
         .location()
         .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
         .unwrap_or_else(|| "<unknown>".to_string());
-    let current = std::thread::current();
-    let thread = current.name().unwrap_or("<unnamed>");
     let backtrace = std::backtrace::Backtrace::force_capture().to_string();
     let text = build_panic_report(
         env!("CARGO_PKG_VERSION"),
@@ -605,7 +715,6 @@ fn handle_panic(info: &std::panic::PanicHookInfo<'_>, dir: &Path, spawn_crash_wi
         &message,
         &backtrace,
     );
-    let is_main = thread == "main";
     let Ok(path) = record_panic(dir, &text, OffsetDateTime::now_utc(), is_main) else {
         return;
     };
@@ -616,16 +725,17 @@ fn handle_panic(info: &std::panic::PanicHookInfo<'_>, dir: &Path, spawn_crash_wi
     }
 }
 
-/// Installs the panic hook, chaining the previous one. Every step is best effort and the hook
-/// never re-enters itself.
+/// Installs the panic hook, chaining the previous one. Every step is best effort. The hook does
+/// not panic (a panic inside a panic hook makes std abort the process), and a thread never
+/// re-enters it.
 pub fn install(dir: PathBuf, spawn_crash_window: bool) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if !IN_HOOK.swap(true, Ordering::SeqCst) {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_panic(info, &dir, spawn_crash_window)
-            }));
-            IN_HOOK.store(false, Ordering::SeqCst);
+        // `try_with` fails only while this thread's locals are being destroyed; skip then.
+        let entered = IN_HOOK.try_with(|busy| !busy.replace(true)).unwrap_or(false);
+        if entered {
+            handle_panic(info, &dir, spawn_crash_window);
+            let _ = IN_HOOK.try_with(|busy| busy.set(false));
         }
         previous(info);
     }));
@@ -843,6 +953,19 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Retries for up to 1 s. A lock just released can stay held for a few milliseconds by a child
+    /// process another test is spawning: between fork and exec the child shares this process's
+    /// open files.
+    fn retry<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
+        for _ in 0..100 {
+            if let Some(value) = attempt() {
+                return value;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("still locked after 1 s");
+    }
+
     fn own_marker(dir: &Path) -> PathBuf {
         dir.join(format!("running-{}", std::process::id()))
     }
@@ -900,7 +1023,7 @@ mod tests {
         assert!(!own_marker(&dir).exists());
         // Once it is killed, its lock is released and the next start reports it.
         drop(held);
-        assert_eq!(start_session(&dir, t0()).len(), 1);
+        assert_eq!(retry(|| Some(start_session(&dir, t0())).filter(|r| !r.is_empty())).len(), 1);
         end_session(&dir);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1047,5 +1170,106 @@ mod tests {
         save_edited(&a, "new").unwrap();
         assert_eq!(read_report(&a).unwrap().text, "new");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_slots_stop_at_the_cap_across_threads() {
+        let counter = std::sync::Arc::new(AtomicUsize::new(0));
+        let granted: usize = (0..50)
+            .map(|_| {
+                let counter = counter.clone();
+                std::thread::spawn(move || take_slot(&counter, MAX_BACKGROUND_REPORTS))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| usize::from(t.join().unwrap()))
+            .sum();
+        assert_eq!(granted, MAX_BACKGROUND_REPORTS);
+    }
+
+    #[test]
+    fn crash_window_opens_once() {
+        let flag = AtomicBool::new(false);
+        assert!(first_time(&flag));
+        assert!(!first_time(&flag));
+        assert!(!first_time(&flag));
+    }
+
+    #[test]
+    fn crash_window_runs_from_the_appimage_when_set() {
+        let current = Some(PathBuf::from("/tmp/.mount_gulpXYZ/usr/bin/gulpsuite"));
+        assert_eq!(
+            crash_window_exe(Some("/home/u/Gulpsuite.AppImage".into()), current.clone()),
+            Some(PathBuf::from("/home/u/Gulpsuite.AppImage"))
+        );
+        assert_eq!(crash_window_exe(None, current.clone()), current);
+        assert_eq!(crash_window_exe(Some("".into()), current.clone()), current);
+    }
+
+    #[test]
+    fn crash_window_command_drops_the_test_panic_variable() {
+        let command = crash_window_command(Path::new("gulpsuite"), Path::new("crash-x.txt"));
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["--crash-report", "crash-x.txt"]);
+        let removed = command
+            .get_envs()
+            .any(|(key, value)| key == "GULPSUITE_TEST_PANIC" && value.is_none());
+        assert!(removed);
+    }
+
+    #[test]
+    fn a_claimed_report_cannot_be_claimed_again_until_released() {
+        let dir = temp_dir("claim");
+        let path = write_report(&dir, "a", t0()).unwrap();
+        let (report, claim) = claim_report(&path).expect("free report");
+        assert_eq!(report.text, "a");
+        assert!(claim_report(&path).is_none(), "held by the first claim");
+        drop(claim);
+        retry(|| claim_report(&path));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_key_is_location_and_message() {
+        let a = report_from_text(
+            Path::new("a"),
+            format_panic_report("0.3.0", "m", "a", "w1", "x.rs:1:1", "boom", "f1"),
+        );
+        let b = report_from_text(
+            Path::new("b"),
+            format_panic_report("0.3.0", "m", "a", "w2", "x.rs:1:1", "boom", "f2"),
+        );
+        let c = report_from_text(
+            Path::new("c"),
+            format_panic_report("0.3.0", "m", "a", "w1", "x.rs:1:1", "other", "f1"),
+        );
+        let exit = report_from_text(
+            Path::new("d"),
+            format_unexpected_exit_report("0.3.0", "m", "a", "2026-01-01T00:00:00Z"),
+        );
+        assert!(duplicate_key(&a).is_some());
+        assert_eq!(duplicate_key(&a), duplicate_key(&b));
+        assert_ne!(duplicate_key(&a), duplicate_key(&c));
+        assert_eq!(duplicate_key(&exit), None);
+    }
+
+    #[test]
+    fn only_pending_reports_in_the_crash_folder_are_accepted() {
+        let dir = temp_dir("accept");
+        let report = write_report(&dir, "a", t0()).unwrap();
+        assert!(is_pending_report_in(&dir, &report));
+        let marked = mark(&write_report(&dir, "b", t0()).unwrap(), Outcome::Dismissed).unwrap();
+        assert!(!is_pending_report_in(&dir, &marked));
+        let notes = dir.join("notes.txt");
+        fs::write(&notes, "x").unwrap();
+        assert!(!is_pending_report_in(&dir, &notes));
+        let outside = temp_dir("accept-outside");
+        fs::create_dir_all(&outside).unwrap();
+        let stray = outside.join("crash-20260101T000000Z.txt");
+        fs::write(&stray, "x").unwrap();
+        assert!(!is_pending_report_in(&dir, &stray));
+        assert!(!is_pending_report_in(&dir, &dir.join("crash-missing.txt")));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

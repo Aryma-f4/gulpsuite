@@ -45,10 +45,18 @@ fn main() -> eframe::Result<()> {
 }
 
 fn run_crash_window(report: PathBuf) -> eframe::Result<()> {
+    // The window renames the file it shows, so it opens nothing but a pending report in the
+    // crash folder. Anything else ends here, before a window or a file is touched.
+    let dir = crash::crash_dir().filter(|dir| crash::is_pending_report_in(dir, &report));
+    let Some(dir) = dir else {
+        let folder = crash::crash_dir()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_else(|| "the crash folder".into());
+        eprintln!("gulpsuite: --crash-report only opens a pending crash-*.txt report in {folder}");
+        std::process::exit(2);
+    };
     // `false`: a crash in this window never launches another one.
-    if let Some(dir) = crash::crash_dir() {
-        crash::install(dir, false);
-    }
+    crash::install(dir, false);
     test_panic();
 
     let app =
@@ -65,9 +73,39 @@ fn run_crash_window(report: PathBuf) -> eframe::Result<()> {
 }
 
 /// Debug builds only: `GULPSUITE_TEST_PANIC` makes startup panic, to exercise the crash reporter.
+/// `=background` first runs 50 worker threads that each panic; `=drop` panics again while the
+/// main thread unwinds.
 fn test_panic() {
     #[cfg(debug_assertions)]
-    if std::env::var_os("GULPSUITE_TEST_PANIC").is_some() {
-        panic!("test panic at https://client.example/secret?token=0123456789abcdef0123456789");
+    if let Some(mode) = std::env::var_os("GULPSUITE_TEST_PANIC") {
+        const MESSAGE: &str =
+            "test panic at https://client.example/secret?token=0123456789abcdef0123456789";
+        match mode.to_str() {
+            Some("background") => {
+                let workers: Vec<_> = (0..50)
+                    .map(|_| {
+                        std::thread::Builder::new()
+                            .name("test-worker".into())
+                            .spawn(|| panic!("test background panic"))
+                            .expect("spawn test worker")
+                    })
+                    .collect();
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            }
+            Some("drop") => {
+                struct PanicOnDrop;
+                impl Drop for PanicOnDrop {
+                    fn drop(&mut self) {
+                        panic!("test panic while unwinding");
+                    }
+                }
+                let _guard = PanicOnDrop;
+                panic!("{MESSAGE}");
+            }
+            _ => {}
+        }
+        panic!("{MESSAGE}");
     }
 }

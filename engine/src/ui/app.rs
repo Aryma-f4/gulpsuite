@@ -756,9 +756,11 @@ impl App {
         self.crash_session = Some(dir);
     }
 
-    /// What a clean exit does: stops the running scan and ends the crash session.
+    /// What a clean exit does: stops the running scan, counts a crash dialog shown but not
+    /// answered as Don't report, and ends the crash session.
     fn shut_down(&mut self) {
         self.stop_scan_on_exit();
+        crate::ui::crash_dialog::dismiss_shown(&mut self.crash_queue);
         if let Some(dir) = self.crash_session.take() {
             crate::crash::end_session(&dir);
         }

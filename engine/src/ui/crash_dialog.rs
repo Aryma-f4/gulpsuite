@@ -2,7 +2,7 @@
 //! pre-filled GitHub issue only when they click **Report on GitHub**. Nothing is sent
 //! automatically.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
 use eframe::egui;
@@ -26,12 +26,47 @@ pub enum CrashAction {
 pub struct CrashDialog {
     pub report: CrashReport,
     pub text: String,
+    /// Set once the dialog has been on screen; a shown dialog left unanswered at quit counts as
+    /// Don't report.
+    pub shown: bool,
+    /// Keeps other Gulpsuite processes from offering the same report while this dialog does.
+    claim: Option<crash::ReportClaim>,
 }
 
 impl CrashDialog {
     pub fn new(report: CrashReport) -> Self {
         let text = report.text.clone();
-        Self { report, text }
+        Self {
+            report,
+            text,
+            shown: false,
+            claim: None,
+        }
+    }
+
+    /// Reads and claims the report at `path`. `None` when another Gulpsuite process is offering
+    /// it already, or it cannot be read.
+    pub fn claimed(path: &Path) -> Option<Self> {
+        let (report, claim) = crash::claim_report(path)?;
+        Some(Self {
+            claim: Some(claim),
+            ..Self::new(report)
+        })
+    }
+
+    /// Performs `action` (see [`apply`]), releasing the claim first when the dialog closes, so
+    /// the report file can be rewritten and renamed. Returns true when the dialog should close.
+    pub fn answer(&mut self, ctx: &egui::Context, action: CrashAction) -> bool {
+        if action != CrashAction::OpenFolder {
+            self.claim = None;
+        }
+        apply(ctx, &self.report, action)
+    }
+
+    /// Marks the report as dismissed, as Don't report does.
+    fn dismiss(mut self) {
+        self.claim = None;
+        let _ = crash::mark(&self.report.path, Outcome::Dismissed);
     }
 
     pub fn title(&self) -> &'static str {
@@ -115,19 +150,44 @@ fn open_folder(folder: &Path) {
     let _ = std::process::Command::new(opener).arg(folder).spawn();
 }
 
-/// Starts a session in `dir` and returns every report to offer: an unclean-exit report from the
-/// previous run first, then each pending report, oldest first.
+/// Starts a session in `dir` and returns every report to offer: the unclean-exit reports for
+/// instances that did not close cleanly first, then each pending report, oldest first. A report
+/// another Gulpsuite process is offering is skipped. Repeats of one panic (same location and
+/// message, as a panic loop leaves) are offered once, as the newest; the others are marked
+/// dismissed.
 pub fn startup_queue(dir: &Path, now: OffsetDateTime) -> VecDeque<CrashDialog> {
     let unclean = crash::start_session(dir, now);
-    let paths = unclean.iter().cloned().chain(
-        crash::pending_reports(dir)
-            .into_iter()
-            .filter(|p| !unclean.contains(p)),
-    );
-    paths
-        .filter_map(|path| crash::read_report(&path).ok())
-        .map(CrashDialog::new)
-        .collect()
+    let pending = crash::pending_reports(dir)
+        .into_iter()
+        .filter(|p| !unclean.contains(p));
+    let dialogs: Vec<CrashDialog> = unclean
+        .iter()
+        .cloned()
+        .chain(pending)
+        .filter_map(|path| CrashDialog::claimed(&path))
+        .collect();
+    collapse_repeats(dialogs)
+}
+
+fn collapse_repeats(dialogs: Vec<CrashDialog>) -> VecDeque<CrashDialog> {
+    let keys: Vec<Option<String>> = dialogs
+        .iter()
+        .map(|d| crash::duplicate_key(&d.report))
+        .collect();
+    let mut newest: HashMap<&str, usize> = HashMap::new();
+    for (index, key) in keys.iter().enumerate() {
+        if let Some(key) = key {
+            newest.insert(key, index);
+        }
+    }
+    let mut queue = VecDeque::new();
+    for (index, dialog) in dialogs.into_iter().enumerate() {
+        match &keys[index] {
+            Some(key) if newest[key.as_str()] != index => dialog.dismiss(),
+            _ => queue.push_back(dialog),
+        }
+    }
+    queue
 }
 
 /// Queues the first background-thread report of this launch; later ones stay on disk and are
@@ -137,8 +197,8 @@ pub fn drain_background(queue: &mut VecDeque<CrashDialog>, shown: &mut bool) {
         if *shown {
             continue;
         }
-        if let Ok(report) = crash::read_report(&path) {
-            queue.push_back(CrashDialog::new(report));
+        if let Some(dialog) = CrashDialog::claimed(&path) {
+            queue.push_back(dialog);
             *shown = true;
         }
     }
@@ -150,6 +210,7 @@ pub fn show_front(ctx: &egui::Context, queue: &mut VecDeque<CrashDialog>) {
     let Some(dialog) = queue.front_mut() else {
         return;
     };
+    dialog.shown = true;
     let mut open = true;
     let mut action = None;
     egui::Window::new(dialog.title())
@@ -165,8 +226,18 @@ pub fn show_front(ctx: &egui::Context, queue: &mut VecDeque<CrashDialog>) {
         None if !open => CrashAction::Dismiss,
         None => return,
     };
-    if apply(ctx, &dialog.report, action) {
+    if dialog.answer(ctx, action) {
         queue.pop_front();
+    }
+}
+
+/// At quit: a dialog the user saw but did not answer counts as Don't report, so it is not
+/// offered again. Dialogs never shown stay pending for the next launch.
+pub fn dismiss_shown(queue: &mut VecDeque<CrashDialog>) {
+    if queue.front().is_some_and(|dialog| dialog.shown) {
+        if let Some(dialog) = queue.pop_front() {
+            dialog.dismiss();
+        }
     }
 }
 
@@ -177,9 +248,14 @@ pub struct CrashWindowApp {
 }
 
 impl CrashWindowApp {
+    /// Claims the report for as long as the window is open, so a Gulpsuite started meanwhile
+    /// does not offer it too. Fails when another process already offers it.
     pub fn new(path: &Path) -> std::io::Result<Self> {
+        let dialog = CrashDialog::claimed(path).ok_or_else(|| {
+            std::io::Error::other("the crash report is already open in another Gulpsuite window")
+        })?;
         Ok(Self {
-            dialog: CrashDialog::new(crash::read_report(path)?),
+            dialog,
             answered: false,
         })
     }
@@ -194,7 +270,7 @@ impl eframe::App for CrashWindowApp {
             action = self.dialog.ui(ui);
         });
         if let Some(action) = action {
-            if apply(ctx, &self.dialog.report, action) {
+            if self.dialog.answer(ctx, action) {
                 self.answered = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -204,6 +280,8 @@ impl eframe::App for CrashWindowApp {
     /// Closing the window without choosing counts as Don't report.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if !self.answered {
+            self.answered = true;
+            self.dialog.claim = None;
             let _ = crash::mark(&self.dialog.report.path, Outcome::Dismissed);
         }
     }
