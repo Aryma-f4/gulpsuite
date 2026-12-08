@@ -966,6 +966,8 @@ pub struct ScannerPanel {
     pub pause_gate: crate::scanner::pause::PauseGate,
     /// Live per-address audit state, upserted by URL as `ScanUpdate::AuditItem`s arrive.
     pub audit_items: Vec<AuditItemUpdate>,
+    /// Every path the crawl found, upserted by method and URL as `ScanUpdate::CrawlItem`s arrive.
+    pub crawl_items: Vec<CrawlItem>,
     /// Latest running totals from `ScanUpdate::Counters`.
     pub live_counters: Counters,
     /// State of the running scan's session, from `ScanUpdate::Session`.
@@ -982,6 +984,19 @@ pub struct ScannerPanel {
 }
 
 impl ScannerPanel {
+    /// Upsert a crawl item by method and URL: the row keeps its place and takes the new status
+    /// and request count; a new one is appended.
+    pub fn upsert_crawl_item(&mut self, item: CrawlItem) {
+        match self
+            .crawl_items
+            .iter_mut()
+            .find(|e| e.url == item.url && e.method == item.method)
+        {
+            Some(existing) => *existing = item,
+            None => self.crawl_items.push(item),
+        }
+    }
+
     /// The login the launcher describes. A recorded login whose recording is not among
     /// `recordings` is `None`: the launcher refuses to start such a scan.
     pub fn login_method(
@@ -1027,6 +1042,7 @@ impl Default for ScannerPanel {
     fn default() -> Self {
         ScannerPanel {
             audit_items: Vec::new(),
+            crawl_items: Vec::new(),
             live_counters: Counters::default(),
             session_state: crate::scanner::session::SessionState::NotUsed,
             seed: "http://127.0.0.1:8080/".into(),
@@ -3842,6 +3858,7 @@ pub(crate) fn start(app: &mut App) {
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
     app.panels.scanner.audit_items.clear();
+    app.panels.scanner.crawl_items.clear();
     app.panels.scanner.running = true;
     app.panels.scanner.completed_steps = 0;
     app.panels.scanner.total_steps = app.panels.scanner.max_pages.max(1);
@@ -4135,9 +4152,11 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
     let mut captured: Vec<crate::scanner::js_crawl::capture::CapturedRequest> = Vec::new();
     let mut browser_coverage: Option<crate::scanner::Coverage> = None;
     if let Some(browser) = browser_crawl {
-        // Task 6 shows the items in the Crawl paths view; until then each only moves the
-        // crawl's progress line on.
-        let on_item = |item: CrawlItem| crawling(&item.url);
+        // Each item moves the progress line on and goes to the Crawl paths view.
+        let on_item = |item: CrawlItem| {
+            crawling(&item.url);
+            let _ = tx.send(ScanUpdate::CrawlItem(item));
+        };
         let outcome = match browser {
             Ok(install) => {
                 browser_crawl_run(
@@ -4195,6 +4214,7 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
                 let on_progress = |prog: crate::scanner::crawler::Progress| {
                     if let crate::scanner::crawler::Progress::Fetching(ref u) = prog {
                         crawling(u);
+                        let _ = tx.send(ScanUpdate::CrawlItem(http_crawl_item(u, None)));
                     }
                 };
                 let coverage = crate::scanner::crawler::crawl(
@@ -4214,6 +4234,10 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
             }
         }
 
+        // The HTTP crawl's pages now have their statuses: fill them into the Crawl paths rows.
+        for (p_url, status) in &coverage.pages {
+            let _ = tx.send(ScanUpdate::CrawlItem(http_crawl_item(p_url, Some(*status))));
+        }
         for (p_url, status) in coverage.pages {
             if !pages.iter().any(|(u, _)| u == &p_url) {
                 pages.push((p_url.clone(), status));
@@ -4799,6 +4823,30 @@ pub enum ScanUpdate {
     Session(crate::scanner::session::SessionState),
     /// The login before the crawl failed; the reason stays on the task Summary.
     LoginFailed(String),
+    /// A path the crawl found, or news of one it already reported (status, request count).
+    CrawlItem(CrawlItem),
+}
+
+/// The Crawl paths row for a page the HTTP crawl fetched. The crawler follows links, so that is
+/// how a page was found unless it is one of the two files it reads for more addresses; it does not
+/// report depth or redirects.
+fn http_crawl_item(url: &str, status: Option<u16>) -> CrawlItem {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let found_by = if path.ends_with("/robots.txt") {
+        FoundBy::Robots
+    } else if path.ends_with("/sitemap.xml") {
+        FoundBy::Sitemap
+    } else {
+        FoundBy::Link
+    };
+    CrawlItem {
+        url: url.to_string(),
+        method: "GET".into(),
+        found_by,
+        depth: 0,
+        status,
+        requests: 1,
+    }
 }
 
 /// One path the crawl took: a page state it visited or a request the app made there.
@@ -4828,6 +4876,22 @@ pub enum FoundBy {
     Redirect,
     Sitemap,
     Robots,
+}
+
+impl FoundBy {
+    /// The text the Crawl paths view shows for this way of finding a path.
+    pub fn label(&self) -> String {
+        match self {
+            FoundBy::Link => "link".into(),
+            FoundBy::Click(label) => format!("click \"{label}\""),
+            FoundBy::Form => "form".into(),
+            FoundBy::Xhr => "XHR".into(),
+            FoundBy::Fetch => "fetch".into(),
+            FoundBy::Redirect => "redirect".into(),
+            FoundBy::Sitemap => "sitemap".into(),
+            FoundBy::Robots => "robots".into(),
+        }
+    }
 }
 
 /// Running totals across the whole audit.

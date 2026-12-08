@@ -198,6 +198,8 @@ impl WorkspaceAdapter {
             }
             // Per-address audit state lives on the scanner panel; the workspace has no per-item view.
             ScanUpdate::AuditItem(_) => {}
+            // Crawl paths live on the scanner panel; the workspace has no per-path view.
+            ScanUpdate::CrawlItem(_) => {}
             // counters live on panels.scanner.live_counters; Task 10 renders them
             ScanUpdate::Counters { .. } => {}
             // Kept on the scanner panel for the Summary; the `Progress` before it is logged.

@@ -50,7 +50,7 @@ pub const PROXY_HISTORY: usize = 1;
 
 pub const TOOL_VIEWS: [&[&str]; 13] = [
     // Observed in Gulpsuite: the Dashboard detail pane tabs, left to right.
-    &["Summary", "Audit items", "Issues", "Event log", "Logger", "Audit log"],
+    &["Summary", "Crawl paths", "Audit items", "Issues", "Event log", "Logger", "Audit log"],
     // Target
     &["Site map", "Scope", "Issues"],
     // Proxy, with the sub-view names Gulp's own documentation uses.
@@ -1343,6 +1343,9 @@ impl App {
                     }
                     panels::scanner::ScanUpdate::AuditItem(item) => {
                         self.panels.scanner.upsert_audit_item(item);
+                    }
+                    panels::scanner::ScanUpdate::CrawlItem(item) => {
+                        self.panels.scanner.upsert_crawl_item(item);
                     }
                     panels::scanner::ScanUpdate::Counters {
                         requests,
@@ -3209,6 +3212,11 @@ impl App {
     /// Upsert a live audit item by URL: replace in place (keeping its position) or append.
     pub fn apply_audit_item(&mut self, item: panels::scanner::AuditItemUpdate) {
         self.panels.scanner.upsert_audit_item(item);
+    }
+
+    /// Upsert a crawl item by method and URL: replace in place or append.
+    pub fn apply_crawl_item(&mut self, item: panels::scanner::CrawlItem) {
+        self.panels.scanner.upsert_crawl_item(item);
     }
 
     /// Drops the captured history. The site map is tagged with the history version, so it has to be

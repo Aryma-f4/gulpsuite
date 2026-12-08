@@ -329,7 +329,7 @@ fn dashboard_reference_controls_remain_connected_to_real_task_data() {
     }
     harness.get_by_label("View all").click();
     harness.run();
-    assert_eq!(harness.state().view, 2);
+    assert_eq!(harness.state().view, 3);
 }
 
 #[test]
@@ -1448,8 +1448,8 @@ fn dashboard_reference_tabs_keep_task_scope_and_empty_layouts() {
         let task = h.state_mut().workspace.tasks.create(TaskKind::Other, "Dashboard fixture", "", 10);
         h.state_mut().workspace.tasks.select(task).unwrap();
         for (view, label, image) in [
-            (2, "No issues to show", "dashboard-task-issues"),
-            (3, "No event log items to show", "dashboard-task-events"),
+            (3, "No issues to show", "dashboard-task-issues"),
+            (4, "No event log items to show", "dashboard-task-events"),
         ] {
             h.state_mut().view = view;
             h.run();
@@ -1460,7 +1460,7 @@ fn dashboard_reference_tabs_keep_task_scope_and_empty_layouts() {
         for (level, label) in [(EventLevel::Info, "Own event"), (EventLevel::Debug, "Hidden debug")] {
             h.state_mut().workspace.events.push(11, level, "Fixture", label, Some(task));
         }
-        h.state_mut().view = 3;
+        h.state_mut().view = 4;
         h.run();
         assert!(h.query_by_label("Own event").is_some());
         assert!(h.query_by_label("Hidden debug").is_none());
@@ -1471,7 +1471,7 @@ fn dashboard_reference_tabs_keep_task_scope_and_empty_layouts() {
         let url = "https://example.invalid/logged?q=1";
         h.state_mut().workspace.issues.upsert(IssueRecord::new(task, "Own finding", IssueSeverity::Low,
             "Certain", url, None, "Own evidence", 12));
-        h.state_mut().view = 2;
+        h.state_mut().view = 3;
         h.run();
         h.get_by_label("Own finding").click();
         h.run();
@@ -1720,7 +1720,7 @@ fn task_issue_and_audit_item_panes_show_the_captured_messages() {
     ));
 
     // Issues: Burp's time and source columns, then the four detail tabs.
-    h.state_mut().view = 2;
+    h.state_mut().view = 3;
     h.run();
     assert!(h.query_by_label("10:21:24 30 Nov 2026").is_some());
     assert!(h.query_by_label("Advisory").is_none(), "no detail pane before a row is selected");
@@ -1737,7 +1737,7 @@ fn task_issue_and_audit_item_panes_show_the_captured_messages() {
     assert!(h.query_by_label(&format!("1.  {url}")).is_some());
 
     // Audit items: selecting a row opens the base request / response / insertion points pane.
-    h.state_mut().view = 1;
+    h.state_mut().view = 2;
     h.run();
     assert!(h.query_by_label("Base request").is_none());
     h.get_by_label("/shop/item.php?id=7").click();
@@ -1764,7 +1764,7 @@ fn task_issue_and_audit_item_panes_show_the_captured_messages() {
         h.get_by_label("Base request").click();
         h.run();
         h.render().unwrap().save(dir.join("audit-request.png")).unwrap();
-        h.state_mut().view = 2;
+        h.state_mut().view = 3;
         h.run();
         h.get_by_label("Advisory").click();
         h.run();
@@ -2018,7 +2018,7 @@ fn audit_items_show_live_rule_progress() {
     h.state_mut().apply_audit_item(mk("http://live.test/b", "/b", AuditStatus::Skipped, 0, vec![]));
     let scan = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan).unwrap().id;
     h.state_mut().workspace.tasks.select(scan).unwrap();
-    h.state_mut().view = 1;
+    h.state_mut().view = 2;
     h.run();
     assert!(h.query_by_label("Rules").is_some(), "Rules column header");
     assert!(h.query_by_label("Passive phases").is_none(), "hard-coded phase columns are gone");
@@ -2254,4 +2254,81 @@ fn only_the_scan_that_owns_the_session_shows_it() {
     assert_eq!(h.state().panels.scanner.session_state, SessionState::NotUsed);
     assert!(h.state().panels.scanner.session.is_none());
     assert!(h.query_by_label(banner).is_none());
+}
+
+fn crawl_item(
+    url: &str,
+    found_by: gulpsuite::ui::panels::scanner::FoundBy,
+    status: Option<u16>,
+    requests: usize,
+) -> gulpsuite::ui::panels::scanner::CrawlItem {
+    gulpsuite::ui::panels::scanner::CrawlItem {
+        url: url.into(),
+        method: "GET".into(),
+        found_by,
+        depth: 1,
+        status,
+        requests,
+    }
+}
+
+#[test]
+fn crawl_paths_tab_sits_between_summary_and_audit_items() {
+    let views = gulpsuite::ui::app::TOOL_VIEWS[gulpsuite::ui::app::SUITE];
+    assert_eq!(&views[..3], &["Summary", "Crawl paths", "Audit items"]);
+    let mut h = harness(false, 1440.0);
+    let scan = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan).unwrap().id;
+    h.state_mut().workspace.tasks.select(scan).unwrap();
+    h.run();
+    h.state_mut().view = 1;
+    h.run();
+    for column in ["URL", "Found by", "Method", "Depth", "Status", "Requests"] {
+        assert!(h.query_by_label(column).is_some(), "column {column}");
+    }
+}
+
+#[test]
+fn crawl_items_render_found_by_labels() {
+    use gulpsuite::ui::panels::scanner::FoundBy;
+    let mut h = harness(false, 1440.0);
+    let kinds = [
+        FoundBy::Link,
+        FoundBy::Click("Sign in".into()),
+        FoundBy::Form,
+        FoundBy::Xhr,
+        FoundBy::Fetch,
+        FoundBy::Redirect,
+        FoundBy::Sitemap,
+        FoundBy::Robots,
+    ];
+    for (i, kind) in kinds.into_iter().enumerate() {
+        h.state_mut().apply_crawl_item(crawl_item(&format!("http://c.test/{i}"), kind, Some(200), 1));
+    }
+    let scan = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan).unwrap().id;
+    h.state_mut().workspace.tasks.select(scan).unwrap();
+    h.state_mut().view = 1;
+    h.run();
+    for label in [
+        "link", "click \"Sign in\"", "form", "XHR", "fetch", "redirect", "sitemap", "robots",
+    ] {
+        assert!(h.query_by_label(label).is_some(), "found-by label {label}");
+    }
+}
+
+#[test]
+fn repeated_url_updates_its_row() {
+    use gulpsuite::ui::panels::scanner::FoundBy;
+    let mut h = harness(false, 1440.0);
+    h.state_mut().apply_crawl_item(crawl_item("http://c.test/a", FoundBy::Link, None, 1));
+    h.state_mut().apply_crawl_item(crawl_item("http://c.test/b", FoundBy::Link, Some(200), 1));
+    h.state_mut().apply_crawl_item(crawl_item("http://c.test/a", FoundBy::Link, Some(404), 7));
+    let items = &h.state().panels.scanner.crawl_items;
+    assert_eq!(items.len(), 2);
+    assert_eq!((items[0].status, items[0].requests), (Some(404), 7));
+    let scan = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan).unwrap().id;
+    h.state_mut().workspace.tasks.select(scan).unwrap();
+    h.state_mut().view = 1;
+    h.run();
+    assert!(h.query_by_label("404").is_some());
+    assert_eq!(h.query_all_by_label("http://c.test/a").count(), 1);
 }

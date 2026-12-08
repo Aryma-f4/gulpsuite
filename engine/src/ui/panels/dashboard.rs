@@ -818,10 +818,11 @@ fn detail_pane(app: &mut App, ui: &mut Ui, commands: &mut Vec<DashboardCommand>)
             .rect_filled(rule, 0.0, theme.color("ui.border.1"));
         match app.view {
             0 => summary(app, ui, &task),
-            1 => audit_items(app, ui, &task),
-            2 => draw_task_issues(app, ui, &task),
-            3 => event_log(app, ui, &task),
-            4 => logger(app, ui, &task),
+            1 => crawl_paths(app, ui, &task),
+            2 => audit_items(app, ui, &task),
+            3 => draw_task_issues(app, ui, &task),
+            4 => event_log(app, ui, &task),
+            5 => logger(app, ui, &task),
             _ => audit_log(app, ui, &task),
         }
         if app.dashboard.show_configuration {
@@ -961,7 +962,7 @@ fn summary(app: &mut App, ui: &mut Ui, task: &Task) {
                         .link(egui::RichText::new("View all").color(theme.color("icon.link")))
                         .clicked()
                     {
-                        app.view = 2;
+                        app.view = 3;
                     }
                 });
             });
@@ -1345,7 +1346,7 @@ fn issue_table(app: &mut App, ui: &mut Ui, task_id: TaskId) {
                     {
                         app.panels.target_panel.selected_issue = Some(idx);
                     }
-                    app.view = 2;
+                    app.view = 3;
                 }
             }
         });
@@ -1516,6 +1517,28 @@ fn filter_chevron(ui: &mut Ui, theme: &crate::ui::theme::Theme) {
         vec![egui::pos2(c.x - 4.0, c.y - 2.0), egui::pos2(c.x, c.y + 2.0), egui::pos2(c.x + 4.0, c.y - 2.0)],
         egui::Stroke::new(1.3, theme.color("ui.icon.default")),
     );
+}
+
+fn crawl_paths(app: &mut App, ui: &mut Ui, task: &Task) {
+    let theme = &app.theme;
+    let items: &[crate::ui::panels::scanner::CrawlItem] =
+        if task.kind == TaskKind::Scan { &app.panels.scanner.crawl_items } else { &[] };
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 14)).show(ui, |ui| {
+        let height = ui.available_height() - 4.0;
+        task_table(ui, theme, "task-crawl-paths",
+            &[("URL", 380.0), ("Found by", 150.0), ("Method", 70.0), ("Depth", 55.0),
+                ("Status", 65.0), ("Requests", 75.0)],
+            items.len(), height.max(100.0), None, None,
+            |i| {
+                let item = &items[i];
+                vec![item.url.clone(), item.found_by.label(), item.method.clone(),
+                    item.depth.to_string(),
+                    item.status.map_or_else(String::new, |s| s.to_string()),
+                    item.requests.to_string()]
+            },
+            &mut |_, _, _, _| 0.0,
+            Some(("No crawl paths to show", "Paths the crawl finds appear here as it runs.")));
+    });
 }
 
 fn audit_items(app: &mut App, ui: &mut Ui, task: &Task) {
@@ -2772,7 +2795,7 @@ mod tests {
     fn issue_and_event_tables_follow_arrows_after_click() {
         use eframe::egui::Key;
         use egui_kittest::kittest::Queryable;
-        let mut issues = navigation_harness(2);
+        let mut issues = navigation_harness(3);
         issues.get_by_label("Keyboard middle").click();
         issues.run();
         let selected = issues.state().dashboard.task_views.issue;
@@ -2784,7 +2807,7 @@ mod tests {
         issues.run();
         assert_eq!(issues.state().dashboard.task_views.issue, selected);
 
-        let mut events = navigation_harness(3);
+        let mut events = navigation_harness(4);
         events.get_by_label("event Keyboard middle").click();
         events.run();
         let selected = events.state().dashboard.task_views.event;
@@ -2798,7 +2821,7 @@ mod tests {
     fn audit_items_and_summary_tables_follow_arrows() {
         use eframe::egui::Key;
         use egui_kittest::kittest::Queryable;
-        let mut audit = navigation_harness(1);
+        let mut audit = navigation_harness(2);
         audit.get_by_label("/1").click();
         audit.run();
         assert_eq!(audit.state().dashboard.task_views.audit_item, Some(1));
@@ -2829,7 +2852,7 @@ mod tests {
         summary.run();
         assert_ne!(summary.state().dashboard.task_views.task_log_event, selected);
 
-        let mut audit = navigation_harness(5);
+        let mut audit = navigation_harness(6);
         audit.get_by_label("Keyboard  event Keyboard middle").click();
         audit.run();
         let selected = audit.state().dashboard.task_views.audit_log_event;
