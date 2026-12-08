@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Logged-in scans** ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)). The launcher's **Application login** step offers four ways to log in: the browser's current session, a username and password, a recorded login, or fixed headers such as a token or a `Cookie` header. Each scan keeps its own cookies, so it never changes the session you browse with. See [Logged-in scans](docs/logged-in-scans.md).
+- **Session check and re-login.** The scan learns a page that looks different when logged out, or uses a check you set (a URL and the text it shows when logged in). It checks every 50 requests and after any response that looks logged out. A username and password or a recorded login logs in again on its own; after three failed attempts in a row, or with the browser session or headers, the scan pauses and the task shows **Session lost. Log in again in the browser, then resume.** The task Summary shows the session state: Logged in, Re-logging in, Lost (paused) or Not used.
+- **Session protection.** Logged-in scans never crawl or request logout links (`logout`, `sign-out`, `logoff`, `end-session` and similar), never fuzz the session cookies or anti-forgery token fields, and never audit the login page or the fields the login submits.
+
+### Fixed
+- **Application login** logs in before the crawl. It used to send a fixed `POST /login` after the crawl and throw the answer away, so no page was ever scanned as a logged-in user. The old **Use login credentials** option, now **Username and password**, finds the login form from the start URLs (or the pages they link to), keeps its hidden fields such as CSRF tokens, and submits it the way the form says.
+
 ## 0.2.9
 
 ### Changed

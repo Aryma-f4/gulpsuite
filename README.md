@@ -35,6 +35,12 @@ Designed for bug bounty hunters, penetration testers, red teams, and AppSec engi
 
 ---
 
+## What's New (Unreleased)
+
+- **Logged-in scans** ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)): scan as a signed-in user with the browser's current session, a username and password, a recorded login, or a token header. The scan checks its session as it goes, logs in again when it can, pauses when it cannot, and never requests logout links. See [Logged-in scans](docs/logged-in-scans.md).
+
+See the [Unreleased changelog](CHANGELOG.md#unreleased).
+
 ## ✨ What's New in `v0.2.9`
 
 - **Security fix: Live audit crash** ([GHSA-v3c9-62f2-jr83](https://github.com/Aryma-f4/gulpsuite/security/advisories/GHSA-v3c9-62f2-jr83), [#4](https://github.com/Aryma-f4/gulpsuite/issues/4)): a response with multibyte UTF-8 text, such as `é`, could crash Gulpsuite while Live audit was running. Upgrade if you browse untrusted sites through the proxy.
