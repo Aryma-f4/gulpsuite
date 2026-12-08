@@ -1,0 +1,627 @@
+//! Crash reporting core: a panic hook that writes redacted reports into a per-user crash
+//! folder, detection of unclean exits, and the pre-filled GitHub new-issue link.
+//!
+//! Nothing here sends data anywhere. The user reviews a report and decides whether to open
+//! the issue page in their browser.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use regex::Regex;
+use time::{OffsetDateTime, UtcOffset};
+
+/// At most this many report files (of any outcome) are kept.
+pub const MAX_REPORTS: usize = 20;
+/// Upper bound for the whole issue URL, in characters.
+pub const MAX_ISSUE_URL: usize = 7_500;
+
+const MAX_MESSAGE_CHARS: usize = 1_000;
+const MAX_TITLE_CHARS: usize = 80;
+const MARKER_NAME: &str = "running";
+const PANIC_HEADER: &str = "Gulpsuite crash report";
+const EXIT_HEADER: &str = "Gulpsuite closed unexpectedly";
+const TRUNCATION_NOTE: &str =
+    "\n\n(Report truncated. The full report is on your clipboard and in the crash folder.)";
+const REDACTED: &str = "<redacted>";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CrashKind {
+    Panic,
+    UnexpectedExit,
+}
+
+#[derive(Clone, Debug)]
+pub struct CrashReport {
+    pub path: PathBuf,
+    pub kind: CrashKind,
+    pub text: String,
+}
+
+pub enum Outcome {
+    Reported,
+    Dismissed,
+}
+
+/// `data_dir()/crashes`, or `None` when the per-user data directory is unavailable.
+pub fn crash_dir() -> Option<PathBuf> {
+    crate::platform_paths::data_dir()
+        .ok()
+        .map(|dir| dir.join("crashes"))
+}
+
+fn regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    cell.get_or_init(|| Regex::new(pattern).expect("static crash redaction pattern"))
+}
+
+/// Replaces URL hosts and paths, sensitive header values, long hex/base64 runs and email
+/// addresses with `<redacted>`.
+pub fn redact(text: &str) -> String {
+    static URL: OnceLock<Regex> = OnceLock::new();
+    static HEADER: OnceLock<Regex> = OnceLock::new();
+    static EMAIL: OnceLock<Regex> = OnceLock::new();
+    static TOKEN: OnceLock<Regex> = OnceLock::new();
+
+    let out = regex(&URL, r"(?i)\b([a-z][a-z0-9+.-]*://)\S+")
+        .replace_all(text, "${1}<redacted>")
+        .into_owned();
+    let out = regex(
+        &HEADER,
+        r"(?im)^([ \t]*(?:cookie|set-cookie|authorization|proxy-authorization)[ \t]*:)[^\r\n]*",
+    )
+    .replace_all(&out, "${1} <redacted>")
+    .into_owned();
+    let out = regex(&EMAIL, r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+        .replace_all(&out, REDACTED)
+        .into_owned();
+    regex(&TOKEN, r"[A-Za-z0-9+/]{24,}={0,2}")
+        .replace_all(&out, REDACTED)
+        .into_owned()
+}
+
+/// Keeps at most `max` characters, never cutting inside a character.
+pub fn truncate_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+pub fn format_panic_report(
+    version: &str,
+    os: &str,
+    arch: &str,
+    thread: &str,
+    location: &str,
+    message: &str,
+    backtrace: &str,
+) -> String {
+    format!(
+        "{PANIC_HEADER}\nVersion: {version}\nOS: {os} {arch}\nThread: {thread}\nLocation: {location}\n\nMessage:\n{message}\n\nBacktrace:\n{backtrace}\n"
+    )
+}
+
+pub fn format_unexpected_exit_report(
+    version: &str,
+    os: &str,
+    arch: &str,
+    previous_launch: &str,
+) -> String {
+    format!(
+        "{EXIT_HEADER}\nVersion: {version}\nOS: {os} {arch}\nPrevious launch: {previous_launch}\n"
+    )
+}
+
+/// Pure report builder used by the panic hook: redacts and truncates the message, redacts the
+/// backtrace, and formats the result.
+pub fn build_panic_report(
+    version: &str,
+    os: &str,
+    arch: &str,
+    thread: &str,
+    location: &str,
+    message: &str,
+    backtrace: &str,
+) -> String {
+    let message = redact(&truncate_chars(message, MAX_MESSAGE_CHARS));
+    let location = redact(location);
+    format_panic_report(
+        version,
+        os,
+        arch,
+        thread,
+        &location,
+        &message,
+        &redact(backtrace),
+    )
+}
+
+fn utc(now: OffsetDateTime) -> OffsetDateTime {
+    now.to_offset(UtcOffset::UTC)
+}
+
+fn rfc3339(now: OffsetDateTime) -> String {
+    let t = utc(now);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
+fn file_stamp(now: OffsetDateTime) -> String {
+    let t = utc(now);
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
+fn is_report_file(path: &Path, extensions: &[&str]) -> bool {
+    let name_ok = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("crash-"));
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| extensions.contains(&e));
+    name_ok && ext_ok
+}
+
+fn report_files(dir: &Path, extensions: &[&str]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| is_report_file(path, extensions))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    files
+}
+
+fn prune(dir: &Path) {
+    let files = report_files(dir, &["txt", "reported", "dismissed"]);
+    let excess = files.len().saturating_sub(MAX_REPORTS);
+    for old in files.into_iter().take(excess) {
+        let _ = fs::remove_file(old);
+    }
+}
+
+/// Writes `crash-<UTC stamp>.txt` into `dir` (created if needed) and prunes old reports.
+pub fn write_report(dir: &Path, text: &str, now: OffsetDateTime) -> io::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let stamp = file_stamp(now);
+    let mut attempt = 1u32;
+    let path = loop {
+        let name = if attempt == 1 {
+            format!("crash-{stamp}.txt")
+        } else {
+            format!("crash-{stamp}-{attempt}.txt")
+        };
+        let candidate = dir.join(name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                io::Write::write_all(&mut file, text.as_bytes())?;
+                break candidate;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(err) => return Err(err),
+        }
+    };
+    prune(dir);
+    Ok(path)
+}
+
+pub fn read_report(path: &Path) -> io::Result<CrashReport> {
+    let text = fs::read_to_string(path)?;
+    let kind = if text.starts_with(EXIT_HEADER) {
+        CrashKind::UnexpectedExit
+    } else {
+        CrashKind::Panic
+    };
+    Ok(CrashReport {
+        path: path.to_path_buf(),
+        kind,
+        text,
+    })
+}
+
+/// Reports that still await a decision (`crash-*.txt`), oldest first.
+pub fn pending_reports(dir: &Path) -> Vec<PathBuf> {
+    report_files(dir, &["txt"])
+}
+
+/// Renames a pending report to `.reported` or `.dismissed`.
+pub fn mark(path: &Path, outcome: Outcome) -> io::Result<PathBuf> {
+    let ext = match outcome {
+        Outcome::Reported => "reported",
+        Outcome::Dismissed => "dismissed",
+    };
+    let target = path.with_extension(ext);
+    fs::rename(path, &target)?;
+    Ok(target)
+}
+
+/// Stores the user's edits to a pending report.
+pub fn save_edited(path: &Path, text: &str) -> io::Result<()> {
+    fs::write(path, text)
+}
+
+/// Begins a session. A leftover marker means the previous run did not exit cleanly, so an
+/// unexpected-exit report is written and its path returned. Then a fresh marker is written.
+pub fn start_session(dir: &Path, now: OffsetDateTime) -> Option<PathBuf> {
+    let marker = dir.join(MARKER_NAME);
+    let stale = fs::read_to_string(&marker).ok();
+    let report = stale.map(|previous| {
+        let previous = previous.trim();
+        let previous = if previous.is_empty() { "unknown" } else { previous };
+        let text = format_unexpected_exit_report(
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            &redact(previous),
+        );
+        write_report(dir, &text, now).ok()
+    });
+    let _ = fs::create_dir_all(dir);
+    let _ = fs::write(&marker, rfc3339(now));
+    report.flatten()
+}
+
+/// Ends a session cleanly by removing the marker.
+pub fn end_session(dir: &Path) {
+    let _ = fs::remove_file(dir.join(MARKER_NAME));
+}
+
+fn message_line(report_text: &str) -> Option<&str> {
+    let mut lines = report_text.lines();
+    lines.find(|line| *line == "Message:")?;
+    lines.map(str::trim).find(|line| !line.is_empty())
+}
+
+pub fn issue_title(report_text: &str) -> String {
+    let subject = match message_line(report_text) {
+        Some(line) => line,
+        None => report_text
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .unwrap_or("Gulpsuite crash"),
+    };
+    truncate_chars(&format!("Crash: {subject}"), MAX_TITLE_CHARS)
+}
+
+fn build_issue_url(repo: &str, title: &str, body: &str) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("title", title)
+        .append_pair("body", body)
+        .finish();
+    format!("https://github.com/{repo}/issues/new?{query}")
+}
+
+/// Pre-filled new-issue URL, at most [`MAX_ISSUE_URL`] characters. An over-long body is cut
+/// from its end and followed by a note.
+pub fn issue_url(repo: &str, report_text: &str) -> String {
+    let title = issue_title(report_text);
+    let full = build_issue_url(repo, &title, report_text);
+    if full.len() <= MAX_ISSUE_URL {
+        return full;
+    }
+    let chars: Vec<char> = report_text.chars().collect();
+    let candidate = |keep: usize| {
+        let mut body: String = chars[..keep].iter().collect();
+        body.push_str(TRUNCATION_NOTE);
+        build_issue_url(repo, &title, &body)
+    };
+    // The encoded length grows monotonically with `keep`, so binary search the largest fit.
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if candidate(mid).len() <= MAX_ISSUE_URL {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    candidate(lo)
+}
+
+static IN_HOOK: AtomicBool = AtomicBool::new(false);
+static BACKGROUND_REPORTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn push_background(path: PathBuf) {
+    if let Ok(mut queue) = BACKGROUND_REPORTS.try_lock() {
+        queue.push(path);
+    }
+}
+
+#[doc(hidden)]
+pub fn push_background_report_for_test(path: PathBuf) {
+    if let Ok(mut queue) = BACKGROUND_REPORTS.lock() {
+        queue.push(path);
+    }
+}
+
+/// Reports written by panics on non-main threads since the last call.
+pub fn take_background_reports() -> Vec<PathBuf> {
+    BACKGROUND_REPORTS
+        .lock()
+        .map(|mut queue| std::mem::take(&mut *queue))
+        .unwrap_or_default()
+}
+
+fn launch_crash_window(path: &Path) {
+    #[cfg(debug_assertions)]
+    if let Some(record) = std::env::var_os("GULPSUITE_CRASH_LAUNCH_RECORD") {
+        let _ = fs::write(record, path.to_string_lossy().as_bytes());
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe)
+            .arg("--crash-report")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
+fn handle_panic(info: &std::panic::PanicHookInfo<'_>, dir: &Path, spawn_crash_window: bool) {
+    let payload = info.payload();
+    let message = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "<non-string panic payload>".to_string());
+    let location = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_else(|| "<unknown>".to_string());
+    let current = std::thread::current();
+    let thread = current.name().unwrap_or("<unnamed>");
+    let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+    let text = build_panic_report(
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        thread,
+        &location,
+        &message,
+        &backtrace,
+    );
+    let Ok(path) = write_report(dir, &text, OffsetDateTime::now_utc()) else {
+        return;
+    };
+    if thread == "main" && spawn_crash_window {
+        launch_crash_window(&path);
+    } else {
+        push_background(path);
+    }
+}
+
+/// Installs the panic hook, chaining the previous one. Every step is best effort and the hook
+/// never re-enters itself.
+pub fn install(dir: PathBuf, spawn_crash_window: bool) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !IN_HOOK.swap(true, Ordering::SeqCst) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle_panic(info, &dir, spawn_crash_window)
+            }));
+            IN_HOOK.store(false, Ordering::SeqCst);
+        }
+        previous(info);
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::Duration;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gulpsuite-crash-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn t0() -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap()
+    }
+
+    #[test]
+    fn redacts_url_host_and_path() {
+        assert_eq!(
+            redact("GET https://client.example/a?b=1 failed"),
+            "GET https://<redacted> failed"
+        );
+    }
+
+    #[test]
+    fn redacts_sensitive_header_values() {
+        let r = redact("cookie: sid=abc; x=1\nAuthorization: Bearer xyz\nHost: h");
+        assert!(
+            r.contains("cookie: <redacted>")
+                && r.contains("Authorization: <redacted>")
+                && r.contains("Host: h")
+        );
+    }
+
+    #[test]
+    fn redacts_long_tokens_and_emails() {
+        let r = redact("t=0123456789abcdef0123456789abcdef by a.b@c.io");
+        assert!(!r.contains("0123456789abcdef") && !r.contains("a.b@c.io"));
+    }
+
+    #[test]
+    fn keeps_short_words() {
+        assert_eq!(redact("index out of range 7"), "index out of range 7");
+    }
+
+    #[test]
+    fn truncate_never_splits_a_character() {
+        assert_eq!(truncate_chars(&"é".repeat(1500), 1000).chars().count(), 1000);
+    }
+
+    #[test]
+    fn write_prunes_to_twenty() {
+        let dir = temp_dir("prune");
+        let mut paths = Vec::new();
+        for i in 0..25 {
+            paths.push(write_report(&dir, "x", t0() + Duration::seconds(i)).unwrap());
+        }
+        assert_eq!(report_files(&dir, &["txt"]).len(), MAX_REPORTS);
+        assert!(paths[..5].iter().all(|p| !p.exists()));
+        assert!(paths[5..].iter().all(|p| p.exists()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_second_reports_get_suffixes() {
+        let dir = temp_dir("clash");
+        let a = write_report(&dir, "a", t0()).unwrap();
+        let b = write_report(&dir, "b", t0()).unwrap();
+        assert_ne!(a, b);
+        assert!(b.to_string_lossy().ends_with("-2.txt"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_excludes_reported_and_dismissed() {
+        let dir = temp_dir("pending");
+        let a = write_report(&dir, "a", t0()).unwrap();
+        let b = write_report(&dir, "b", t0() + Duration::seconds(1)).unwrap();
+        let c = write_report(&dir, "c", t0() + Duration::seconds(2)).unwrap();
+        mark(&a, Outcome::Reported).unwrap();
+        mark(&b, Outcome::Dismissed).unwrap();
+        assert_eq!(pending_reports(&dir), vec![c]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marker_is_not_a_report_and_survives_pruning() {
+        let dir = temp_dir("marker");
+        assert!(start_session(&dir, t0()).is_none());
+        for i in 0..25 {
+            write_report(&dir, "x", t0() + Duration::seconds(i)).unwrap();
+        }
+        assert!(dir.join(MARKER_NAME).exists());
+        assert!(pending_reports(&dir).iter().all(|p| p.extension().unwrap() == "txt"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_marker_yields_one_unexpected_exit_report() {
+        let dir = temp_dir("session");
+        assert!(start_session(&dir, t0()).is_none());
+        let path = start_session(&dir, t0() + Duration::seconds(5)).expect("stale marker");
+        let report = read_report(&path).unwrap();
+        assert!(report.text.starts_with("Gulpsuite closed unexpectedly"));
+        assert!(report.text.contains("Previous launch: 2023-11-14T22:13:20Z"));
+        assert_eq!(report.kind, CrashKind::UnexpectedExit);
+        end_session(&dir);
+        assert!(start_session(&dir, t0() + Duration::seconds(10)).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_url_is_capped_and_decodes() {
+        let text = format_panic_report(
+            "0.3.0",
+            "macos",
+            "aarch64",
+            "main",
+            "a.rs:1:1",
+            "boom",
+            &"frame\n".repeat(5000),
+        );
+        let url = issue_url("Aryma-f4/gulpsuite", &text);
+        assert!(
+            url.len() <= MAX_ISSUE_URL
+                && url.starts_with(
+                    "https://github.com/Aryma-f4/gulpsuite/issues/new?title=Crash%3A+boom"
+                )
+        );
+        let parsed = url::Url::parse(&url).unwrap();
+        let body = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "body")
+            .unwrap()
+            .1
+            .into_owned();
+        assert!(body.ends_with(
+            "(Report truncated. The full report is on your clipboard and in the crash folder.)"
+        ));
+    }
+
+    #[test]
+    fn multibyte_report_url_is_capped() {
+        let text = format_panic_report("0.3.0", "m", "a", "main", "a.rs:1:1", "boom", &"é€😀".repeat(3000));
+        assert!(issue_url("Aryma-f4/gulpsuite", &text).len() <= MAX_ISSUE_URL);
+    }
+
+    #[test]
+    fn short_report_is_not_truncated() {
+        let text = format_panic_report("0.3.0", "macos", "aarch64", "main", "a.rs:1:1", "boom", "f");
+        let url = issue_url("Aryma-f4/gulpsuite", &text);
+        let parsed = url::Url::parse(&url).unwrap();
+        let body = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "body")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(body, text);
+    }
+
+    #[test]
+    fn hook_survives_multibyte_message() {
+        let message = redact(&truncate_chars(&"é€😀".repeat(2000), 1000));
+        let text = format_panic_report("0.3.0", "macos", "aarch64", "main", "a.rs:1:1", &message, "f");
+        assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+        let built = build_panic_report("0.3.0", "macos", "aarch64", "t", "a.rs:1:1", &"é€😀".repeat(2000), "f");
+        assert!(built.contains("Message:\n"));
+    }
+
+    #[test]
+    fn read_report_detects_kind() {
+        let dir = temp_dir("kind");
+        let panic_text = format_panic_report("0.3.0", "macos", "aarch64", "main", "a.rs:1:1", "boom", "f");
+        let exit_text = format_unexpected_exit_report("0.3.0", "macos", "aarch64", "2026-01-01T00:00:00Z");
+        let a = write_report(&dir, &panic_text, t0()).unwrap();
+        let b = write_report(&dir, &exit_text, t0() + Duration::seconds(1)).unwrap();
+        assert_eq!(read_report(&a).unwrap().kind, CrashKind::Panic);
+        assert_eq!(read_report(&b).unwrap().kind, CrashKind::UnexpectedExit);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_edited_replaces_text() {
+        let dir = temp_dir("edit");
+        let a = write_report(&dir, "old", t0()).unwrap();
+        save_edited(&a, "new").unwrap();
+        assert_eq!(read_report(&a).unwrap().text, "new");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

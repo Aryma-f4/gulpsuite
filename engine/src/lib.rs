@@ -12,6 +12,7 @@ pub mod collaborator;
 pub mod discover;
 pub mod dns;
 pub mod cookies;
+pub mod crash;
 pub mod logic;
 pub mod http_target;
 pub mod intruder;
