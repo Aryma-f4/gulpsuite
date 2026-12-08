@@ -2280,6 +2280,8 @@ fn crawl_paths_tab_sits_between_summary_and_audit_items() {
     let scan = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan).unwrap().id;
     h.state_mut().workspace.tasks.select(scan).unwrap();
     h.run();
+    // The tab strip is painted text over unlabeled click areas, so neither a label query nor a
+    // click by label reaches it: select the tab by index and check its table appears.
     h.state_mut().view = 1;
     h.run();
     for column in ["URL", "Found by", "Method", "Depth", "Status", "Requests"] {
@@ -2321,10 +2323,16 @@ fn repeated_url_updates_its_row() {
     let mut h = harness(false, 1440.0);
     h.state_mut().apply_crawl_item(crawl_item("http://c.test/a", FoundBy::Link, None, 1));
     h.state_mut().apply_crawl_item(crawl_item("http://c.test/b", FoundBy::Link, Some(200), 1));
-    h.state_mut().apply_crawl_item(crawl_item("http://c.test/a", FoundBy::Link, Some(404), 7));
+    h.state_mut().apply_crawl_item(crawl_item("http://c.test/a", FoundBy::Xhr, Some(404), 7));
+    let mut deeper = crawl_item("http://c.test/a", FoundBy::Form, None, 8);
+    deeper.depth = 5;
+    h.state_mut().apply_crawl_item(deeper);
     let items = &h.state().panels.scanner.crawl_items;
     assert_eq!(items.len(), 2);
-    assert_eq!((items[0].status, items[0].requests), (Some(404), 7));
+    // Status and requests follow the latest sighting; how and how deep it was first found stay.
+    assert_eq!((items[0].status, items[0].requests), (Some(404), 8));
+    assert_eq!(items[0].found_by, FoundBy::Link);
+    assert_eq!(items[0].depth, 1);
     let scan = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan).unwrap().id;
     h.state_mut().workspace.tasks.select(scan).unwrap();
     h.state_mut().view = 1;

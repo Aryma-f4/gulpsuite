@@ -16,6 +16,8 @@ use super::{Coverage, Finding, Scope};
 #[derive(Clone, Debug)]
 pub enum Progress {
     Fetching(String),
+    /// A page came back: its status, and how many steps it is from the seed.
+    Fetched { url: String, status: u16, depth: usize },
     Skipped { url: String, reason: &'static str },
     Finished { pages: usize, findings: usize },
 }
@@ -597,6 +599,7 @@ pub async fn crawl(
         let response: Response = parse_response(&response_text);
         coverage.requests_made += 1;
         coverage.pages.push((url.clone(), response.status));
+        on_progress(Progress::Fetched { url: url.clone(), status: response.status, depth });
 
         // Passive analysis runs on everything fetched, whatever the depth.
         let findings: Vec<Finding> = super::passive::inspect(&url, &response);

@@ -984,15 +984,21 @@ pub struct ScannerPanel {
 }
 
 impl ScannerPanel {
-    /// Upsert a crawl item by method and URL: the row keeps its place and takes the new status
-    /// and request count; a new one is appended.
+    /// Upsert a crawl item by method and URL. A known row keeps its place and its first
+    /// `found_by` and `depth`; it takes the new request count and, when one is given, the status.
+    /// A new item is appended.
     pub fn upsert_crawl_item(&mut self, item: CrawlItem) {
         match self
             .crawl_items
             .iter_mut()
             .find(|e| e.url == item.url && e.method == item.method)
         {
-            Some(existing) => *existing = item,
+            Some(existing) => {
+                if item.status.is_some() {
+                    existing.status = item.status;
+                }
+                existing.requests = item.requests;
+            }
             None => self.crawl_items.push(item),
         }
     }
@@ -4212,9 +4218,14 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
                     u_scope.hosts.push(u_host.clone());
                 }
                 let on_progress = |prog: crate::scanner::crawler::Progress| {
-                    if let crate::scanner::crawler::Progress::Fetching(ref u) = prog {
-                        crawling(u);
-                        let _ = tx.send(ScanUpdate::CrawlItem(http_crawl_item(u, None)));
+                    match prog {
+                        crate::scanner::crawler::Progress::Fetching(ref u) => crawling(u),
+                        crate::scanner::crawler::Progress::Fetched { url, status, depth } => {
+                            let _ = tx.send(ScanUpdate::CrawlItem(http_crawl_item(
+                                &url, status, depth,
+                            )));
+                        }
+                        _ => {}
                     }
                 };
                 let coverage = crate::scanner::crawler::crawl(
@@ -4234,10 +4245,6 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
             }
         }
 
-        // The HTTP crawl's pages now have their statuses: fill them into the Crawl paths rows.
-        for (p_url, status) in &coverage.pages {
-            let _ = tx.send(ScanUpdate::CrawlItem(http_crawl_item(p_url, Some(*status))));
-        }
         for (p_url, status) in coverage.pages {
             if !pages.iter().any(|(u, _)| u == &p_url) {
                 pages.push((p_url.clone(), status));
@@ -4828,9 +4835,9 @@ pub enum ScanUpdate {
 }
 
 /// The Crawl paths row for a page the HTTP crawl fetched. The crawler follows links, so that is
-/// how a page was found unless it is one of the two files it reads for more addresses; it does not
-/// report depth or redirects.
-fn http_crawl_item(url: &str, status: Option<u16>) -> CrawlItem {
+/// how a page was found unless it is one of the two files it reads for more addresses. It does not
+/// say which pages came from a redirect, so `Redirect` is only ever reported by the browser crawl.
+fn http_crawl_item(url: &str, status: u16, depth: usize) -> CrawlItem {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let found_by = if path.ends_with("/robots.txt") {
         FoundBy::Robots
@@ -4843,8 +4850,8 @@ fn http_crawl_item(url: &str, status: Option<u16>) -> CrawlItem {
         url: url.to_string(),
         method: "GET".into(),
         found_by,
-        depth: 0,
-        status,
+        depth,
+        status: Some(status),
         requests: 1,
     }
 }
