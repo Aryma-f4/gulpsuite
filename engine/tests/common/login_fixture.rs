@@ -12,6 +12,9 @@
 //! * `GET /profile` is a second logged-in page (`Profile of alice`) and `GET /account` a third
 //!   (`Account of alice`); both answer `302 /login` without a valid `sid`. [`Holds`] can stall
 //!   their replies so a test can line up two workers deterministically.
+//! * `GET /news` is a public page whose header carries the login form, as many sites do.
+//! * [`start_login_origin_posting_to`] serves the same site with a login form that posts to
+//!   another path: `GET /login` shows it and `POST <action>` logs in.
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -103,6 +106,8 @@ struct Shared {
     attempts: Arc<AtomicUsize>,
     reject: Arc<AtomicBool>,
     holds: Arc<Holds>,
+    /// Path the login form posts to.
+    action: &'static str,
 }
 
 #[derive(Default)]
@@ -128,6 +133,11 @@ impl State {
 }
 
 pub fn start_login_origin() -> LoginFixture {
+    start_login_origin_posting_to("/login")
+}
+
+/// The login origin with a form that posts to `action` instead of back to `/login`.
+pub fn start_login_origin_posting_to(action: &'static str) -> LoginFixture {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind login fixture");
     let port = listener.local_addr().unwrap().port();
     let fixture = LoginFixture {
@@ -144,6 +154,7 @@ pub fn start_login_origin() -> LoginFixture {
         attempts: fixture.login_attempts.clone(),
         reject: fixture.reject_logins.clone(),
         holds: fixture.holds.clone(),
+        action,
     });
     let state = Arc::new(Mutex::new(State::default()));
     std::thread::spawn(move || {
@@ -191,9 +202,9 @@ fn form_value(body: &str, name: &str) -> Option<String> {
     })
 }
 
-fn login_page(token: &str, note: &str) -> String {
+fn login_page(action: &str, token: &str, note: &str) -> String {
     format!(
-        "<html><body>{note}<form action=\"/login\" method=\"post\">\
+        "<html><body>{note}<form action=\"{action}\" method=\"post\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
          <input type=\"text\" name=\"username\"><input type=\"password\" name=\"password\">\
          </form></body></html>"
@@ -239,9 +250,14 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, shared: &Shared) {
             let token = st.fresh("csrf");
             st.tokens.insert(token.clone());
             drop(st);
-            reply(&mut stream, "200 OK", "", &login_page(&token, ""));
+            reply(
+                &mut stream,
+                "200 OK",
+                "",
+                &login_page(shared.action, &token, ""),
+            );
         }
-        ("POST", "/login") => {
+        ("POST", p) if p == shared.action => {
             shared.attempts.fetch_add(1, Ordering::SeqCst);
             let token_ok = form_value(body, "csrf").is_some_and(|t| st.tokens.remove(&t));
             let creds_ok = form_value(body, "username").as_deref() == Some("alice")
@@ -264,7 +280,7 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, shared: &Shared) {
                     &mut stream,
                     "200 OK",
                     "",
-                    &login_page(&token, "Invalid credentials"),
+                    &login_page(shared.action, &token, "Invalid credentials"),
                 );
             }
         }
@@ -328,6 +344,13 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, shared: &Shared) {
             } else {
                 reply(&mut stream, "302 Found", "Location: /login\r\n", "");
             }
+        }
+        ("GET", "/news") => {
+            let token = st.fresh("csrf");
+            st.tokens.insert(token.clone());
+            drop(st);
+            let page = login_page(shared.action, &token, "<a href=\"/home\">Home</a>");
+            reply(&mut stream, "200 OK", "", &page);
         }
         ("GET", "/start") => {
             drop(st);

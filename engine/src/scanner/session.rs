@@ -34,6 +34,8 @@ const CHECK_TIMEOUT_MS: u64 = 15_000;
 struct LoginInfo {
     cookie_names: Vec<String>,
     login_url: Option<String>,
+    /// Where the login submits its credentials (a form's action, a recording's POST steps).
+    login_actions: Vec<String>,
 }
 
 /// How a scan obtains its authenticated state.
@@ -474,6 +476,40 @@ impl ScanSession {
             .login_url = url;
     }
 
+    /// Where the last login submitted its credentials. Differs from [`Self::login_url`] when the
+    /// form posts to another path (`GET /login`, `POST /session`).
+    pub fn login_actions(&self) -> Vec<String> {
+        self.info
+            .lock()
+            .expect("login info is not poisoned")
+            .login_actions
+            .clone()
+    }
+
+    fn set_login_actions(&self, actions: Vec<String>) {
+        self.info
+            .lock()
+            .expect("login info is not poisoned")
+            .login_actions = actions;
+    }
+
+    /// The login page and every URL the login submits to: never audited or fuzzed.
+    pub fn login_targets(&self) -> Vec<String> {
+        let info = self.info.lock().expect("login info is not poisoned");
+        info.login_url
+            .iter()
+            .chain(info.login_actions.iter())
+            .cloned()
+            .collect()
+    }
+
+    /// True when `url` is the login page or a login action, whatever its query string.
+    pub fn is_login_target(&self, url: &str) -> bool {
+        self.login_targets()
+            .iter()
+            .any(|target| same_path(url, target))
+    }
+
     fn note_names(&self, names: &[String]) {
         let mut info = self.info.lock().expect("login info is not poisoned");
         for name in names {
@@ -591,6 +627,7 @@ impl ScanSession {
             ));
         }
         self.set_login_url(Some(page_url.clone()));
+        self.set_login_actions(vec![form.action.clone()]);
 
         let mut fields = form.fields.clone();
         fields.push((form.username_field.clone(), username.to_string()));
@@ -695,6 +732,7 @@ impl ScanSession {
         }
         let first = recording.steps.first().map(|s| s.url.clone());
         self.set_login_url(first);
+        self.set_login_actions(recorded_actions(recording));
         Ok(())
     }
 
@@ -981,29 +1019,45 @@ pub fn is_csrf_field(name: &str) -> bool {
     CSRF_WORDS.iter().any(|word| lower.contains(word))
 }
 
-/// Compares two URLs ignoring a fragment and an empty trailing `?`.
-fn same_url(a: &str, b: &str) -> bool {
+/// Compares two URLs on scheme, host and path, ignoring the query string and fragment.
+fn same_path(a: &str, b: &str) -> bool {
     fn clean(url: &str) -> &str {
-        let url = url.split('#').next().unwrap_or("");
-        url.strip_suffix('?').unwrap_or(url)
+        url.split(['?', '#']).next().unwrap_or("")
     }
     clean(a) == clean(b)
 }
 
+/// The URLs a recorded login submits to: its steps that are not plain page loads.
+fn recorded_actions(recording: &crate::replay::Recording) -> Vec<String> {
+    let mut actions: Vec<String> = Vec::new();
+    for step in &recording.steps {
+        let fetch = ["GET", "HEAD", "OPTIONS"]
+            .iter()
+            .any(|method| step.method.eq_ignore_ascii_case(method));
+        if !fetch && !actions.contains(&step.url) {
+            actions.push(step.url.clone());
+        }
+    }
+    actions
+}
+
 /// Drops the insertion points a scan must leave alone: a session cookie (matched by exact name),
-/// an anti-forgery field, and any field of the login form itself (a POST to `login_url`).
+/// an anti-forgery field, and any form or query field sent to a login target (the login page or
+/// a URL the login submits to, see [`ScanSession::login_targets`]), whatever its query string.
 pub fn filter_session_points(
     points: Vec<crate::scanner::active::InjectionPoint>,
     session_cookie_names: &[String],
-    login_url: Option<&str>,
+    login_targets: &[String],
 ) -> Vec<crate::scanner::active::InjectionPoint> {
     use crate::scanner::active::InjectionMethod;
     points
         .into_iter()
         .filter(|point| {
             let session_cookie = session_cookie_names.iter().any(|name| *name == point.name);
-            let login_form = point.method == InjectionMethod::Form
-                && login_url.is_some_and(|login| same_url(&point.url, login));
+            let login_form = matches!(point.method, InjectionMethod::Form | InjectionMethod::Query)
+                && login_targets
+                    .iter()
+                    .any(|login| same_path(&point.url, login));
             !(session_cookie || is_csrf_field(&point.name) || login_form)
         })
         .collect()
@@ -1085,11 +1139,84 @@ mod tests {
             login_field("user"),
             InjectionPoint { url: "http://a.test/other".into(), ..login_field("user") },
         ];
-        let kept = filter_session_points(points, &["sid".to_string()], Some("http://a.test/login?"));
+        let kept = filter_session_points(
+            points,
+            &["sid".to_string()],
+            &["http://a.test/login?".to_string()],
+        );
         let kept: Vec<(&str, &str)> = kept.iter().map(|p| (p.url.as_str(), p.name.as_str())).collect();
         assert_eq!(
             kept,
             vec![("http://a.test/", "theme"), ("http://a.test/p", "q"), ("http://a.test/other", "user")]
+        );
+    }
+
+    #[test]
+    fn a_login_form_posting_elsewhere_is_not_an_insertion_point() {
+        use crate::scanner::active::{InjectionMethod, InjectionPoint};
+        let form_field = |url: &str, name: &str| InjectionPoint {
+            url: url.into(),
+            name: name.into(),
+            method: InjectionMethod::Form,
+            siblings: Vec::new(),
+        };
+        let points = vec![
+            form_field("http://a.test/session", "user"),
+            form_field("http://a.test/session", "pass"),
+            // The same form sent with GET puts its fields in the action's query string.
+            InjectionPoint::query("http://a.test/session?user=&pass=", "user"),
+            form_field("http://a.test/comment", "text"),
+            InjectionPoint::query("http://a.test/p", "q"),
+        ];
+        let targets = [
+            "http://a.test/login".to_string(),
+            "http://a.test/session".to_string(),
+        ];
+        let kept = filter_session_points(points, &[], &targets);
+        let kept: Vec<(&str, &str)> = kept
+            .iter()
+            .map(|p| (p.url.as_str(), p.name.as_str()))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![("http://a.test/comment", "text"), ("http://a.test/p", "q")]
+        );
+    }
+
+    #[test]
+    fn the_login_page_and_its_action_are_login_targets() {
+        let s = session(credentials());
+        s.set_login_url(Some("http://a.test/login".into()));
+        s.set_login_actions(vec!["http://a.test/session".into()]);
+        assert!(s.is_login_target("http://a.test/login?next=%2Fhome"));
+        assert!(s.is_login_target("http://a.test/session"));
+        assert!(!s.is_login_target("http://a.test/sessions"));
+        assert!(!s.is_login_target("http://a.test/home"));
+        assert!(!s.is_login_target("http://b.test/login"));
+    }
+
+    #[test]
+    fn a_recorded_login_submits_to_its_non_get_steps() {
+        let step = |method: &str, url: &str| crate::replay::Step {
+            method: method.into(),
+            url: url.into(),
+            request: String::new(),
+            response: String::new(),
+            status: 200,
+        };
+        let recording = crate::replay::Recording {
+            name: "login".into(),
+            host: "a.test".into(),
+            steps: vec![
+                step("GET", "http://a.test/login"),
+                step("POST", "http://a.test/session"),
+                step("POST", "http://a.test/session"),
+                step("GET", "http://a.test/home"),
+            ],
+        };
+        assert_eq!(
+            recorded_actions(&recording),
+            vec!["http://a.test/session".to_string()]
         );
     }
 

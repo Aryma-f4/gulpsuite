@@ -777,4 +777,52 @@ mod scan_session {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
+
+    #[tokio::test]
+    async fn a_login_form_posting_elsewhere_is_never_fuzzed() {
+        // `GET /login` shows a form that posts to `/session`; `/news` carries the same form.
+        let fixture = crate::common::login_fixture::start_login_origin_posting_to("/session");
+        let port = fixture.port;
+        let login = format!("http://127.0.0.1:{port}/login");
+        let (session, proxy) = session_for(credentials(Some(login.clone()), "s3cret"));
+        let session = std::sync::Arc::new(session);
+        session
+            .login(&Scope::for_host("127.0.0.1"), &[])
+            .await
+            .unwrap();
+        assert_eq!(fixture.logins.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            session.login_actions(),
+            vec![format!("http://127.0.0.1:{port}/session")]
+        );
+
+        let gate = PauseGate::new();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let ctx = gulpsuite::scanner::AuditCtx {
+            proxy: &proxy,
+            session: &session,
+            pause_gate: &gate,
+            concurrency: 4,
+            delay_ms: 0,
+            tx: &tx,
+            markers: None,
+        };
+        let profile = gulpsuite::scanner::profile::ScanProfile::for_tier(
+            gulpsuite::scanner::profile::Tier::Balanced,
+        );
+        let checks = [
+            gulpsuite::scanner::active::cross_site_scripting(),
+            gulpsuite::scanner::active::sql_injection(),
+        ];
+        for path in ["/news", "/login", "/session"] {
+            let url = format!("http://127.0.0.1:{port}{path}");
+            gulpsuite::scanner::audit_one_address(&ctx, &url, &profile, &checks).await;
+        }
+
+        assert_eq!(
+            fixture.login_attempts.load(Ordering::SeqCst),
+            1,
+            "only the login itself may post to the form's action"
+        );
+    }
 }
