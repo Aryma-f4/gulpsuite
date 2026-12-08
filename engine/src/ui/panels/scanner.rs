@@ -2027,6 +2027,11 @@ fn draw_launcher_step_details(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// The launcher's switch between the browser crawl and the HTTP crawl, on both kinds of scan
+/// configuration.
+pub const BROWSER_CRAWL_LABEL: &str =
+    "Use Gulpsuite's browser for crawl and audit (supports URL fragments # and SPAs)";
+
 /// Step 1: `Scan configuration` (`Pro-QSG-3-scan-configuration.png`).
 fn draw_launcher_step_configuration(app: &mut App, ui: &mut Ui) {
     let theme = app.theme.clone();
@@ -2115,6 +2120,10 @@ fn draw_launcher_step_configuration(app: &mut App, ui: &mut Ui) {
 
         ui.add_space(6.0);
         ui.checkbox(
+            &mut app.panels.scanner.use_browser_for_crawl,
+            BROWSER_CRAWL_LABEL,
+        );
+        ui.checkbox(
             &mut false,
             "Remember my choice for future scans",
         );
@@ -2158,8 +2167,8 @@ fn draw_launcher_step_configuration(app: &mut App, ui: &mut Ui) {
             ui.add(egui::DragValue::new(&mut app.panels.scanner.max_pages).range(1..=5_000));
         });
         ui.checkbox(
-            &mut false,
-            "Use Gulpsuite's browser for crawl and audit (supports URL fragments # and SPAs)",
+            &mut app.panels.scanner.use_browser_for_crawl,
+            BROWSER_CRAWL_LABEL,
         );
         ui.checkbox(
             &mut app.panels.scanner.active_checks,

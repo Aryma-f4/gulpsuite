@@ -2051,6 +2051,36 @@ fn a_scan_summary_shows_live_request_and_error_counts() {
 }
 
 #[test]
+fn the_browser_crawl_checkbox_is_on_both_configuration_tabs_and_takes_effect() {
+    const LABEL: &str =
+        "Use Gulpsuite's browser for crawl and audit (supports URL fragments # and SPAs)";
+    let mut h = harness(false, 1440.0);
+    h.get_by_label("New scan").click();
+    h.run();
+    h.state_mut().panels.scanner.launcher_tab = 1;
+    assert!(
+        h.state().panels.scanner.use_browser_for_crawl,
+        "on by default"
+    );
+    for mode in [0, 1] {
+        h.state_mut().panels.scanner.config_source_mode = mode;
+        h.run();
+        h.get_by_label(LABEL).click();
+        h.run();
+        assert!(
+            !h.state().panels.scanner.use_browser_for_crawl,
+            "mode {mode}: unticked"
+        );
+        h.get_by_label(LABEL).click();
+        h.run();
+        assert!(
+            h.state().panels.scanner.use_browser_for_crawl,
+            "mode {mode}: ticked"
+        );
+    }
+}
+
+#[test]
 fn deep_card_shows_its_real_limits_and_warns() {
     let mut h = harness(false, 1440.0);
     h.get_by_label("New scan").click();
