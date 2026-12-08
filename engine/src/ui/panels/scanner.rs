@@ -659,6 +659,8 @@ pub fn draw_scanner_loading_banner(app: &mut App, ui: &mut Ui) {
                 );
                 if is_running && ui.small_button("Cancel").clicked() {
                     app.panels.scanner.running = false;
+                    // Ends the scan's crawl (and kills its browser) rather than letting it run on.
+                    app.panels.scanner.pause_gate.stop();
                     app.scanner_updates = None;
                     app.panels.scanner.progress = "Scan cancelled".into();
                     app.status = "Scan cancelled".into();
@@ -3699,8 +3701,9 @@ pub fn parse_api_definition(content: &str, default_host: &str) -> Vec<ApiEndpoin
 }
 
 pub(crate) fn start(app: &mut App) {
-    // A fresh scan never starts blocked by an earlier pause.
-    app.panels.scanner.pause_gate.resume();
+    // A fresh scan gets a gate of its own: never blocked by an earlier pause, and never ended by
+    // the stop of an earlier scan.
+    app.panels.scanner.pause_gate = crate::scanner::pause::PauseGate::new();
     if app.panels.scanner.seed == "http://127.0.0.1:8080/" {
         if let Some(latest) = app
             .log
@@ -3934,6 +3937,13 @@ pub(crate) fn start(app: &mut App) {
     } else {
         Vec::new()
     };
+    // The browser crawl, when it is on and the scan type crawls (Crawl and audit, Crawl).
+    let browser_crawl = (app.panels.scanner.use_browser_for_crawl && matches!(scan_type, 0 | 1))
+        .then(|| {
+            std::env::current_exe()
+                .map_err(|e| e.to_string())
+                .and_then(|exe| crate::browser::BrowserInstall::from_app_executable(&exe))
+        });
     let mut job = ScanJob {
         start_urls: target_urls,
         scope,
@@ -3950,6 +3960,7 @@ pub(crate) fn start(app: &mut App) {
         auto_throttle,
         throttle_codes,
         bchecks: active_bchecks,
+        browser_crawl,
         session: None,
     };
     // Every request of this scan (crawl, origin probes, audit) goes through its own session.
@@ -3987,6 +3998,11 @@ pub struct ScanJob {
     pub throttle_codes: Vec<u16>,
     /// Enabled custom checks (BChecks and Nuclei templates).
     pub bchecks: Vec<CustomScanCheck>,
+    /// Crawl with the headless browser: `None` uses the HTTP crawl; `Some(Err(reason))` means the
+    /// browser crawl was wanted but no browser was found, so the scan logs why and uses the HTTP
+    /// crawl; `Some(Ok(install))` runs the browser crawl, falling back to the HTTP crawl if the
+    /// browser does not start.
+    pub browser_crawl: Option<Result<crate::browser::BrowserInstall, String>>,
     /// The scan's session, made from `login` by [`ScanJob::session`].
     session: Option<Arc<crate::scanner::session::ScanSession>>,
 }
@@ -4021,6 +4037,7 @@ impl ScanJob {
             auto_throttle: true,
             throttle_codes: vec![429, 503],
             bchecks: Vec::new(),
+            browser_crawl: None,
             session: None,
         }
     }
@@ -4061,6 +4078,7 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
         auto_throttle,
         throttle_codes,
         bchecks: active_bchecks,
+        browser_crawl,
         ..
     } = job;
     let has_auth = session.uses_login();
@@ -4100,47 +4118,100 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
         }
     }
 
-    for start_url in &target_urls {
-        let Some((u_host, _)) = crate::scanner::split(start_url) else {
-            continue;
+    // Reports one crawled URL as the crawl's live progress.
+    let crawling = |url: &str| {
+        let done = crawl_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let _ = tx.send(ScanUpdate::Live {
+            status: format!("Crawling ({done}): {url}"),
+            completed: done,
+            total: max_expected.max(done + 1),
+            page: None,
+            findings: Vec::new(),
+        });
+    };
+
+    // The browser crawl, when it is on, covers every start URL with one browser; when it cannot
+    // run, the HTTP crawl does the job and the reason is logged.
+    let mut captured: Vec<crate::scanner::js_crawl::capture::CapturedRequest> = Vec::new();
+    let mut browser_coverage: Option<crate::scanner::Coverage> = None;
+    if let Some(browser) = browser_crawl {
+        // Task 6 shows the items in the Crawl paths view; until then each only moves the
+        // crawl's progress line on.
+        let on_item = |item: CrawlItem| crawling(&item.url);
+        let outcome = match browser {
+            Ok(install) => {
+                browser_crawl_run(
+                    &install,
+                    &target_urls,
+                    &login_scope,
+                    &session,
+                    &proxy,
+                    &on_item,
+                    &pause_gate,
+                )
+                .await
+            }
+            Err(why) => Err(why),
         };
-        let mut u_scope = scope.clone();
-        if !u_scope.hosts.is_empty() && !u_scope.hosts.contains(&u_host) {
-            u_scope.hosts.push(u_host.clone());
+        match outcome {
+            Ok(js) => {
+                if let Some(why) = &js.ended_early {
+                    let _ = tx.send(ScanUpdate::Progress(format!(
+                        "Browser crawl ended early: {why}"
+                    )));
+                }
+                captured = js.requests;
+                browser_coverage = Some(js.coverage);
+            }
+            Err(why) => {
+                let _ = tx.send(ScanUpdate::Progress(format!(
+                    "Browser crawl unavailable: {}. Using the HTTP crawl.",
+                    why.trim().trim_end_matches('.')
+                )));
+            }
         }
-        let tx_crawl = tx.clone();
-        let on_progress = |prog: crate::scanner::crawler::Progress| {
-            if let crate::scanner::crawler::Progress::Fetching(ref u) = prog {
-                let done =
-                    crawl_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                let _ = tx_crawl.send(ScanUpdate::Live {
-                    status: format!("Crawling ({done}): {u}"),
-                    completed: done,
-                    total: max_expected.max(done + 1),
-                    page: None,
-                    findings: Vec::new(),
-                });
+    }
+    // `None` is the browser crawl's coverage; `Some` a start URL for the HTTP crawl.
+    let rounds: Vec<Option<&String>> = if browser_coverage.is_some() {
+        vec![None]
+    } else {
+        target_urls.iter().map(Some).collect()
+    };
+
+    for round in rounds {
+        if pause_gate.is_stopped() {
+            break;
+        }
+        let (coverage, covered): (crate::scanner::Coverage, Vec<String>) = match round {
+            None => (browser_coverage.take().unwrap_or_default(), target_urls.clone()),
+            Some(start_url) => {
+                let Some((u_host, _)) = crate::scanner::split(start_url) else {
+                    continue;
+                };
+                let mut u_scope = scope.clone();
+                if !u_scope.hosts.is_empty() && !u_scope.hosts.contains(&u_host) {
+                    u_scope.hosts.push(u_host.clone());
+                }
+                let on_progress = |prog: crate::scanner::crawler::Progress| {
+                    if let crate::scanner::crawler::Progress::Fetching(ref u) = prog {
+                        crawling(u);
+                    }
+                };
+                let coverage = crate::scanner::crawler::crawl(
+                    start_url,
+                    &u_scope,
+                    &session,
+                    &on_progress,
+                    &pause_gate,
+                )
+                .await;
+                (coverage, vec![start_url.clone()])
             }
         };
-        let coverage =
-            crate::scanner::crawler::crawl(start_url, &u_scope, &session, &on_progress, &pause_gate)
-                .await;
         if coverage.pages.is_empty() {
-            let tls = start_url.starts_with("https://");
-            let path = crate::scanner::http::path_of(start_url);
-            let req = format!(
-                "GET {path} HTTP/1.1\r\nHost: {u_host}\r\nUser-Agent: Gulpsuite-Scanner/{}\r\nConnection: close\r\n\r\n",
-                crate::updater::CURRENT_VERSION
-            );
-            proxy.record_tx(
-                "GET".into(),
-                start_url.clone(),
-                0,
-                req,
-                "HTTP/1.1 000 Target Unreachable (Connection Refused / Timeout)\r\n\r\n"
-                    .into(),
-                tls,
-            );
+            for start_url in &covered {
+                record_unreachable(&proxy, start_url);
+            }
         }
 
         for (p_url, status) in coverage.pages {
@@ -4190,7 +4261,7 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
         }
     }
 
-    if run_active {
+    if run_active && !pause_gate.is_stopped() {
         // Sort discovered pages by Gulp's 80/20 Audit Prioritization score (`auditing.html#audit-prioritization`)
         pages.sort_by_key(|(u, _)| {
             let param_cnt = u.matches('=').count();
@@ -4265,7 +4336,12 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
         // for in the re-fetch pass after the loop (Deep only).
         let markers: crate::scanner::active::MarkerLog =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // Every insertion point audited, so the recorded requests below add only new ones.
+        let mut audited: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (page_idx, (url, status)) in audit_pages.iter().enumerate() {
+            if pause_gate.is_stopped() {
+                break;
+            }
             if *status == 0 || (*status >= 400 && !url.contains('?')) {
                 continue;
             }
@@ -4387,10 +4463,14 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
                 tx: &tx,
                 markers: Some(&markers),
             };
-            let audit = crate::scanner::audit_address_insertion_points(
+            let points =
+                crate::scanner::page_points(&session, url, &parsed_base.body, &profile);
+            audited.extend(points.iter().map(crate::scanner::point_key));
+            let audit = crate::scanner::audit_points(
                 &ctx,
                 url,
                 &parsed_base,
+                points,
                 &profile,
                 &checks,
                 1,
@@ -4424,6 +4504,125 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
                 ),
                 completed: page_idx + 1,
                 total: audit_page_total,
+                page: None,
+                findings: live_new,
+            });
+        }
+
+        // The requests the app made in the browser (its API calls, form posts) are audit targets
+        // with their real method and body. Page loads by GET are the pages audited above.
+        let recorded: Vec<&crate::scanner::js_crawl::capture::CapturedRequest> = captured
+            .iter()
+            .filter(|r| {
+                !(r.kind == crate::scanner::js_crawl::capture::RequestKind::Document
+                    && r.method.eq_ignore_ascii_case("GET"))
+            })
+            .take(profile.max_audit_pages)
+            .collect();
+        let recorded_total = recorded.len().max(1);
+        for (index, request) in recorded.into_iter().enumerate() {
+            if pause_gate.is_stopped() {
+                break;
+            }
+            let url = request.url.as_str();
+            let points: Vec<_> = crate::scanner::session_safe_points(
+                &session,
+                crate::scanner::crawler::injection_points_for_request(
+                    request,
+                    &profile.insertion_points,
+                ),
+                &profile,
+            )
+            .into_iter()
+            .filter(|point| audited.insert(crate::scanner::point_key(point)))
+            .collect();
+            if points.is_empty() || session.is_login_page(url) {
+                continue;
+            }
+            let Some((host, port, tls, raw)) =
+                crate::scanner::crawler::baseline_request_for(request)
+            else {
+                continue;
+            };
+            let _ = tx.send(ScanUpdate::AuditItem(crate::scanner::audit_item_update(
+                url,
+                0,
+                0,
+                rules_total,
+                0,
+                0,
+                0,
+                AuditStatus::Queued,
+                Vec::new(),
+            )));
+            pause_gate.wait().await;
+            let Ok((resp_code, base_text)) = session.send(&host, port, &raw, tls, 8_000).await
+            else {
+                audit_requests += 1;
+                audit_errors += 1;
+                let _ = tx.send(ScanUpdate::AuditItem(crate::scanner::audit_item_update(
+                    url,
+                    0,
+                    rules_total,
+                    rules_total,
+                    1,
+                    1,
+                    0,
+                    AuditStatus::Done,
+                    Vec::new(),
+                )));
+                continue;
+            };
+            if auto_throttle && throttle_codes.contains(&resp_code) {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+            let ctx = crate::scanner::AuditCtx {
+                proxy: &proxy,
+                session: &session,
+                pause_gate: &pause_gate,
+                concurrency,
+                delay_ms,
+                tx: &tx,
+                markers: Some(&markers),
+            };
+            let audit = crate::scanner::audit_points(
+                &ctx,
+                url,
+                &crate::scanner::http::parse_response(&base_text),
+                points,
+                &profile,
+                &checks,
+                1,
+                0,
+            )
+            .await;
+            total_probes_sent += audit.requests.saturating_sub(1) as usize;
+            audit_requests += audit.requests;
+            audit_errors += audit.network_errors;
+            let mut live_new = Vec::new();
+            for finding in audit.findings {
+                let duplicate = findings.iter().any(|existing| {
+                    existing.name == finding.name
+                        && existing.url == finding.url
+                        && existing.parameter == finding.parameter
+                });
+                if !duplicate {
+                    findings.push(finding.clone());
+                    live_new.push(finding);
+                }
+            }
+            let _ = tx.send(ScanUpdate::Counters {
+                requests: audit_requests,
+                network_errors: audit_errors,
+                findings: findings.len(),
+            });
+            let _ = tx.send(ScanUpdate::Live {
+                status: format!(
+                    "Auditing recorded request {}/{recorded_total} ({total_probes_sent} probes)",
+                    index + 1
+                ),
+                completed: index + 1,
+                total: recorded_total,
                 page: None,
                 findings: live_new,
             });
@@ -4484,6 +4683,53 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
     let _ = tx.send(ScanUpdate::Done { findings, pages });
 }
 
+/// Records a start URL the crawl could not reach in the proxy history, so the user sees why the
+/// scan found nothing there.
+fn record_unreachable(proxy: &crate::proxy::Proxy, start_url: &str) {
+    let host = crate::scanner::split(start_url)
+        .map(|(host, _)| host)
+        .unwrap_or_default();
+    let tls = start_url.starts_with("https://");
+    let path = crate::scanner::http::path_of(start_url);
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Gulpsuite-Scanner/{}\r\nConnection: close\r\n\r\n",
+        crate::updater::CURRENT_VERSION
+    );
+    proxy.record_tx(
+        "GET".into(),
+        start_url.to_string(),
+        0,
+        req,
+        "HTTP/1.1 000 Target Unreachable (Connection Refused / Timeout)\r\n\r\n".into(),
+        tls,
+    );
+}
+
+/// Runs the browser crawl through the scan's proxy (started on a free port if it is not
+/// listening). `Err` when the browser crawl cannot start, for the HTTP crawl to take over.
+async fn browser_crawl_run(
+    install: &crate::browser::BrowserInstall,
+    start_urls: &[String],
+    scope: &crate::scanner::Scope,
+    session: &crate::scanner::session::ScanSession,
+    proxy: &crate::proxy::Proxy,
+    on_item: &(dyn Fn(CrawlItem) + Send + Sync),
+    gate: &crate::scanner::pause::PauseGate,
+) -> Result<crate::scanner::js_crawl::JsCoverage, String> {
+    let proxy_port = match proxy.bound_port().await {
+        Some(port) => port,
+        None => proxy
+            .ensure_started(0)
+            .await
+            .map_err(|e| format!("cannot start the proxy for the browser: {e}"))?,
+    };
+    let ca_spki = proxy.browser_ca_pin()?;
+    crate::scanner::js_crawl::js_crawl(
+        start_urls, scope, session, install, proxy_port, ca_spki, on_item, gate,
+    )
+    .await
+}
+
 /// What a running scan reports back to the UI.
 pub enum ScanUpdate {
     Progress(String),
@@ -4510,6 +4756,35 @@ pub enum ScanUpdate {
     Session(crate::scanner::session::SessionState),
     /// The login before the crawl failed; the reason stays on the task Summary.
     LoginFailed(String),
+}
+
+/// One path the crawl took: a page state it visited or a request the app made there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrawlItem {
+    /// The URL; a hash router's state keeps its `#/route` fragment.
+    pub url: String,
+    pub method: String,
+    pub found_by: FoundBy,
+    /// Steps from a start URL.
+    pub depth: usize,
+    /// The response status, when one was seen.
+    pub status: Option<u16>,
+    /// Requests this item accounts for (a state counts every request its page made).
+    pub requests: usize,
+}
+
+/// How the crawl found a [`CrawlItem`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FoundBy {
+    Link,
+    /// A click on the control with this label.
+    Click(String),
+    Form,
+    Xhr,
+    Fetch,
+    Redirect,
+    Sitemap,
+    Robots,
 }
 
 /// Running totals across the whole audit.

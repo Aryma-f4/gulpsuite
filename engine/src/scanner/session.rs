@@ -186,6 +186,35 @@ impl ScanSession {
         *self.state.lock().expect("session state is not poisoned")
     }
 
+    /// The headers of the Static headers login method, empty for any other method. The browser
+    /// crawl hands them to the browser.
+    pub fn static_headers(&self) -> Vec<(String, String)> {
+        match &self.method {
+            LoginMethod::StaticHeaders(headers) => headers.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Counts successful logins (the first one and every re-login), so a caller that copied the
+    /// session's cookies elsewhere can tell when to copy them again.
+    pub fn login_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Runs the session check and, when it fails, renews the session as [`ScanSession::send`]
+    /// would: credentials and recordings log in again; other methods pause the scan. For traffic
+    /// that does not go through `send` (the browser crawl). True when the session is alive.
+    pub async fn ensure_logged_in(&self) -> bool {
+        if matches!(self.method, LoginMethod::None) {
+            return true;
+        }
+        let generation = self.generation.load(Ordering::SeqCst);
+        if self.is_logged_in().await {
+            return true;
+        }
+        self.recover(generation).await
+    }
+
     /// Why the last login or re-login failed, or why a lost session could not be renewed.
     pub fn last_login_error(&self) -> Option<String> {
         self.login_error
@@ -1456,6 +1485,19 @@ mod tests {
         let out = s.prepare(own, "app.test", false);
         assert!(out.contains("Authorization: mine"));
         assert!(!out.contains("Bearer t"));
+    }
+
+    #[test]
+    fn static_headers_are_exposed_only_for_that_method() {
+        let headers = vec![("X-Token".to_string(), "t".to_string())];
+        assert_eq!(
+            session(LoginMethod::StaticHeaders(headers.clone())).static_headers(),
+            headers
+        );
+        assert!(session(LoginMethod::None).static_headers().is_empty());
+        assert!(session(LoginMethod::CurrentSession)
+            .static_headers()
+            .is_empty());
     }
 
     #[test]

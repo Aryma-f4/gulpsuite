@@ -440,6 +440,42 @@ pub fn injection_points_for_request(
     points
 }
 
+/// The request the app made, rebuilt for sending again unchanged (the audit's baseline for its
+/// insertion points): its verb, path and query, `Content-Type` and body. The scan session adds
+/// its cookies; the browser's own headers are not replayed. `None` for a URL that is not
+/// absolute `http(s)` or a verb that is not a plain token.
+pub fn baseline_request_for(req: &CapturedRequest) -> Option<(String, u16, bool, String)> {
+    let (host, port, tls) = super::endpoint(&req.url)?;
+    let verb = req.method.to_ascii_uppercase();
+    if verb.is_empty() || !verb.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let default = if tls { 443 } else { 80 };
+    let host_header = if port == default {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    let target = super::http::path_of(&req.url);
+    let mut head = format!("{verb} {target} HTTP/1.1\r\nHost: {host_header}\r\n");
+    if let Some(content_type) = req.header("content-type") {
+        head.push_str(&format!(
+            "Content-Type: {}\r\n",
+            content_type.replace(['\r', '\n'], "")
+        ));
+    }
+    let body = req.body.as_deref().unwrap_or_default();
+    if req.body.is_some() || verb != "GET" {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    Some((
+        host,
+        port,
+        tls,
+        format!("{head}Connection: close\r\n\r\n{body}"),
+    ))
+}
+
 /// The `scheme://authority` of an absolute URL, dropping any path, query, or fragment.
 fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
@@ -654,6 +690,25 @@ mod tests {
             body: Some(body.into()),
             kind: super::super::js_crawl::capture::RequestKind::Fetch,
         }
+    }
+
+    #[test]
+    fn baseline_request_replays_the_recorded_request() {
+        let req = captured(
+            "post",
+            "http://a.test:8080/api/search?v=2#frag",
+            "application/json",
+            r#"{"q":"a"}"#,
+        );
+        let (host, port, tls, raw) = baseline_request_for(&req).unwrap();
+        assert_eq!((host.as_str(), port, tls), ("a.test", 8080, false));
+        assert!(raw.starts_with("POST /api/search?v=2 HTTP/1.1\r\nHost: a.test:8080\r\n"), "{raw}");
+        assert!(raw.contains("Content-Type: application/json\r\n"), "{raw}");
+        assert!(raw.contains("Content-Length: 9\r\n"), "{raw}");
+        assert!(raw.ends_with("\r\n\r\n{\"q\":\"a\"}"), "{raw}");
+        let mut bad = req.clone();
+        bad.method = "PO ST".into();
+        assert!(baseline_request_for(&bad).is_none());
     }
 
     #[test]

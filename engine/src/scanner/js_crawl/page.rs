@@ -194,6 +194,32 @@ async fn settle_on(events: &mut Receiver<CdpEvent>, session: &str) -> bool {
     }
 }
 
+/// Loads `url` in the page as a fresh document and waits for it to settle; the crawl restores a
+/// state this way. A URL that differs from the page's current one only in its fragment would be
+/// a same-document navigation that keeps the DOM as it is, so the page goes to `about:blank`
+/// first. Returns whether the page settled in time; `Err` if the browser refused the navigation
+/// (for example a request the scope guard failed).
+pub async fn navigate(b: &DevToolsBrowser, url: &str) -> Result<bool, String> {
+    let session = Some(b.page_session.as_str());
+    let base = |u: &str| u.split('#').next().unwrap_or(u).to_string();
+    let current = evaluate(b, "location.href").await.unwrap_or_default();
+    if url.contains('#') && current.as_str().map(base) == Some(base(url)) {
+        b.cdp
+            .call(session, "Page.navigate", json!({ "url": "about:blank" }))
+            .await?;
+    }
+    // Subscribed before the navigation, so its document request counts toward settling.
+    let mut events = b.cdp.events();
+    let reply = b
+        .cdp
+        .call(session, "Page.navigate", json!({ "url": url }))
+        .await?;
+    if let Some(error) = reply["errorText"].as_str().filter(|e| !e.is_empty()) {
+        return Err(format!("cannot open {url}: {error}"));
+    }
+    Ok(settle_on(&mut events, &b.page_session).await)
+}
+
 /// Evaluates `expression` in the page and returns its value, or the page's exception as `Err`.
 async fn evaluate(b: &DevToolsBrowser, expression: &str) -> Result<Value, String> {
     let reply = b

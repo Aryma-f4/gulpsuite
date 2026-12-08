@@ -7,14 +7,27 @@ use gulpsuite::proxy::Proxy;
 use gulpsuite::scanner::crawler::injection_points_for_request;
 use gulpsuite::scanner::js_crawl::capture::{self, RequestKind};
 use gulpsuite::scanner::js_crawl::page::{self, Snapshot};
-use gulpsuite::scanner::profile::InsertionKind;
+use gulpsuite::scanner::js_crawl::{crawl_page, js_crawl, JsCoverage};
+use gulpsuite::scanner::pause::PauseGate;
+use gulpsuite::scanner::profile::{InsertionKind, ScanProfile, Tier};
+use gulpsuite::scanner::session::{LoginMethod, ScanSession};
 use gulpsuite::scanner::Scope;
+use gulpsuite::ui::panels::scanner::{run_scan, CrawlItem, FoundBy, ScanJob, ScanUpdate};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+mod common;
+use common::login_fixture::start_login_origin;
+
+/// The browser tests in this file run one at a time: several headless Chromiums at once slow
+/// each other down enough to push settle timings out of their windows on CI.
+static BROWSER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const XSS: &str = "Cross-site scripting (reflected)";
 
 const SPA: &str = r##"<!doctype html><html><head><title>spa</title></head><body>
 <div id="app"></div>
@@ -101,6 +114,58 @@ const POPUP: &str = r#"<!doctype html><html><body>
 document.getElementById('open').addEventListener('click', () => window.open('/popup-target?from=button'));
 </script></body></html>"#;
 
+/// A single-page app with a hash router. `#/search` renders a search box whose button posts JSON
+/// to `/api/search`; the same view has controls that must never be used (delete, unsubscribe, a
+/// form that removes the account), and the nav has a logout link.
+const HASH_APP: &str = r##"<!doctype html><html><head><title>app</title></head><body>
+<nav><a href="#/">Home</a> <a href="#/search">Search</a> <a href="/logout">Log out</a></nav>
+<div id="view"></div>
+<script>
+function render() {
+  const route = location.hash.slice(1) || '/';
+  const view = document.getElementById('view');
+  if (route === '/search') {
+    view.innerHTML = `
+      <input id="q" value="shoes">
+      <button id="go">Find</button>
+      <button id="wipe">Delete everything</button>
+      <button id="unsub">Unsubscribe</button>
+      <form id="remove" action="/account/remove" method="post"><input name="id" value="7"></form>
+      <div id="out"></div>`;
+    document.getElementById('go').addEventListener('click', () =>
+      fetch('/api/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ q: document.getElementById('q').value, page: 1 }),
+      }).then((r) => r.text()).then((t) => { document.getElementById('out').textContent = t; }));
+    document.getElementById('wipe').addEventListener('click', () => fetch('/api/delete', { method: 'POST' }));
+    document.getElementById('unsub').addEventListener('click', () => fetch('/api/unsubscribe', { method: 'POST' }));
+  } else {
+    view.innerHTML = '<p>home</p>';
+  }
+}
+addEventListener('hashchange', render);
+render();
+</script></body></html>"##;
+
+/// Links to three pages; the test kills the browser when the crawl asks for the second.
+const DISCONNECT: &str = r#"<!doctype html><html><body>
+<a href="/first">First</a> <a href="/kill-me">Kill</a> <a href="/never">Never</a>
+</body></html>"#;
+
+/// A server-rendered page with one link, for the HTTP crawl.
+const PLAIN: &str = r#"<!doctype html><html><body><a href="/plain-next">Next</a></body></html>"#;
+
+/// The answer of `POST /api/search`: JSON that carries HTML, served as HTML, with `q` put in
+/// unescaped (a reflected XSS through a JSON API).
+fn search_answer(body: &str) -> String {
+    let q = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["q"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    format!(r#"{{"query":"{q}","html":"<p>results for {q}</p>"}}"#)
+}
+
 /// Serves the fixture pages and records every request target it sees.
 async fn fixture() -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -113,15 +178,36 @@ async fn fixture() -> (u16, Arc<Mutex<Vec<String>>>) {
         while let Ok((mut stream, _)) = listener.accept().await {
             let log = log.clone();
             tokio::spawn(async move {
-                let mut head = Vec::new();
+                let mut data = Vec::new();
                 let mut buf = [0; 4096];
-                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let at = loop {
+                    if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at;
+                    }
                     match stream.read(&mut buf).await {
                         Ok(0) | Err(_) => return,
-                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                        Ok(n) => data.extend_from_slice(&buf[..n]),
+                    }
+                };
+                let length = String::from_utf8_lossy(&data[..at])
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                while data.len() < at + 4 + length {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => data.extend_from_slice(&buf[..n]),
                     }
                 }
-                let head = String::from_utf8_lossy(&head);
+                let request = String::from_utf8_lossy(&data).into_owned();
+                let (head, rest) = request.split_at(at);
+                let request_body = &rest[4..];
+                let method = head.split_whitespace().next().unwrap_or_default();
                 let target = head.split_whitespace().nth(1).unwrap_or_default();
                 // The proxy may forward the absolute form; keep only path and query.
                 let target = match target.split_once("://") {
@@ -130,7 +216,15 @@ async fn fixture() -> (u16, Arc<Mutex<Vec<String>>>) {
                 }
                 .to_string();
                 log.lock().unwrap().push(target.clone());
+                let dynamic;
                 let body = match target.split('?').next().unwrap_or_default() {
+                    "/api/search" if method == "POST" => {
+                        dynamic = search_answer(request_body);
+                        dynamic.as_str()
+                    }
+                    "/app" => HASH_APP,
+                    "/disconnect" => DISCONNECT,
+                    "/plain" => PLAIN,
                     "/spa" => SPA,
                     "/polling" => POLLING,
                     "/scope" => SCOPE,
@@ -154,24 +248,31 @@ async fn fixture() -> (u16, Arc<Mutex<Vec<String>>>) {
     (port, seen)
 }
 
+/// The Chromium named by `GULPSUITE_TEST_CHROMIUM`.
+fn test_install() -> BrowserInstall {
+    let executable = PathBuf::from(
+        std::env::var("GULPSUITE_TEST_CHROMIUM").expect("set GULPSUITE_TEST_CHROMIUM"),
+    );
+    assert!(executable.is_absolute() && executable.is_file());
+    BrowserInstall {
+        executable,
+        revision: "test".into(),
+    }
+}
+
 struct Harness {
     browser: Option<DevToolsBrowser>,
     proxy: Proxy,
     origin: u16,
     seen: Arc<Mutex<Vec<String>>>,
     root: PathBuf,
+    _serial: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl Harness {
     async fn start(name: &str) -> Harness {
-        let executable = PathBuf::from(
-            std::env::var("GULPSUITE_TEST_CHROMIUM").expect("set GULPSUITE_TEST_CHROMIUM"),
-        );
-        assert!(executable.is_absolute() && executable.is_file());
-        let install = BrowserInstall {
-            executable,
-            revision: "test".into(),
-        };
+        let serial = BROWSER.lock().await;
+        let install = test_install();
         let (origin, seen) = fixture().await;
         let (proxy, _) = Proxy::new();
         proxy.set_intercept(false);
@@ -202,6 +303,7 @@ impl Harness {
             origin,
             seen,
             root,
+            _serial: serial,
         }
     }
 
@@ -588,5 +690,358 @@ async fn new_window_click_is_recorded_not_followed() {
     );
     let snapshot = page::snapshot(h.browser()).await.expect("snapshot");
     assert_eq!(snapshot.url, h.url("/popup-page"));
+    h.finish().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The crawl loop and its wiring into the scan.
+// ---------------------------------------------------------------------------------------------
+
+/// A proxy for a crawl, started on an ephemeral port, with its port and certificate pin.
+async fn crawl_proxy() -> (Proxy, u16, String) {
+    let (proxy, _) = Proxy::new();
+    proxy.set_intercept(false);
+    let port = proxy.ensure_started(0).await.unwrap();
+    let pin = proxy.browser_ca_pin().unwrap();
+    (proxy, port, pin)
+}
+
+/// Collects the crawl's items.
+fn item_log() -> (
+    Arc<Mutex<Vec<CrawlItem>>>,
+    impl Fn(CrawlItem) + Send + Sync + 'static,
+) {
+    let items = Arc::new(Mutex::new(Vec::new()));
+    let sink = items.clone();
+    (items, move |item: CrawlItem| sink.lock().unwrap().push(item))
+}
+
+/// A crawl-and-audit scan of the fixture through the browser crawl, as the launcher sets it up:
+/// one host in scope, the Fast tier (which probes JSON bodies), only the reflected XSS rule.
+fn browser_job(start: String, proxy: &Arc<Proxy>, browser: Result<BrowserInstall, String>) -> ScanJob {
+    let mut scope = fixture_scope();
+    scope.max_depth = 2;
+    scope.max_pages = 20;
+    let mut job = ScanJob::new(
+        vec![start],
+        scope,
+        ScanProfile::for_tier(Tier::Fast),
+        LoginMethod::None,
+        proxy.clone(),
+        PauseGate::new(),
+    );
+    job.enabled_checks = [XSS.to_string()].into_iter().collect();
+    job.browser_crawl = Some(browser);
+    job
+}
+
+/// The findings of a finished scan, and every progress line it logged.
+fn scan_outcome(rx: &std::sync::mpsc::Receiver<ScanUpdate>) -> (Vec<gulpsuite::scanner::Finding>, Vec<(String, u16)>, Vec<String>) {
+    let mut progress = Vec::new();
+    for update in rx.try_iter() {
+        match update {
+            ScanUpdate::Progress(text) => progress.push(text),
+            ScanUpdate::Done { findings, pages } => return (findings, pages, progress),
+            _ => {}
+        }
+    }
+    panic!("the scan never reported Done; progress: {progress:?}");
+}
+
+/// The endpoints behind the fixture app's logout link, destructive buttons and destructive form.
+const FORBIDDEN: [&str; 4] = ["/logout", "/api/delete", "/api/unsubscribe", "/account/remove"];
+
+/// Requests the fixture saw whose path starts with one of `forbidden`.
+fn forbidden_hits(seen: &[String], forbidden: &[&str]) -> Vec<String> {
+    seen.iter()
+        .filter(|t| forbidden.iter().any(|bad| t.starts_with(bad)))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn spa_api_endpoint_is_found_and_audited() {
+    let _serial = BROWSER.lock().await;
+    let (origin, seen) = fixture().await;
+    let proxy = Arc::new(Proxy::new().0);
+    let job = browser_job(
+        format!("http://127.0.0.1:{origin}/app"),
+        &proxy,
+        Ok(test_install()),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    tokio::time::timeout(Duration::from_secs(300), run_scan(job, tx))
+        .await
+        .expect("the scan finished in time");
+    let (findings, _, progress) = scan_outcome(&rx);
+    assert!(
+        !progress.iter().any(|p| p.starts_with("Browser crawl unavailable")),
+        "{progress:?}"
+    );
+    // The XSS sits behind a JSON API only the app's own script calls; no page links to it.
+    let xss = findings.iter().find(|f| {
+        f.name == XSS && f.url.contains("/api/search") && f.parameter.as_deref() == Some("q")
+    });
+    assert!(
+        xss.is_some(),
+        "no reflected XSS on /api/search q: {:#?}",
+        findings
+            .iter()
+            .map(|f| (&f.name, &f.url, &f.parameter))
+            .collect::<Vec<_>>()
+    );
+    // Neither the crawl nor the audit used the logout link or the destructive buttons. (The
+    // audit, as with the HTTP crawl, probes the forms it reads in a page's source, and the
+    // `/account/remove` form is written out in the app's script; the crawl alone is checked
+    // against it below.)
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(forbidden_hits(&seen, &FORBIDDEN[..3]), Vec::<String>::new());
+    proxy.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn logout_and_delete_endpoints_are_never_hit() {
+    let _serial = BROWSER.lock().await;
+    let (origin, seen) = fixture().await;
+    let (proxy, port, pin) = crawl_proxy().await;
+    let session = ScanSession::new(proxy.clone(), LoginMethod::None, PauseGate::new());
+    let mut scope = fixture_scope();
+    scope.max_depth = 3;
+    scope.max_pages = 20;
+    let (items, on_item) = item_log();
+    let app = format!("http://127.0.0.1:{origin}/app");
+    let coverage: JsCoverage = tokio::time::timeout(
+        Duration::from_secs(240),
+        js_crawl(
+            &[app.clone()],
+            &scope,
+            &session,
+            &test_install(),
+            port,
+            pin,
+            &on_item,
+            &PauseGate::new(),
+        ),
+    )
+    .await
+    .expect("the crawl finished in time")
+    .expect("the browser crawl ran");
+    // The crawl did reach the view with the dangerous controls and used the safe one.
+    let api = format!("http://127.0.0.1:{origin}/api/search");
+    assert!(
+        coverage
+            .requests
+            .iter()
+            .any(|r| r.method == "POST" && r.url == api && r.kind == RequestKind::Fetch),
+        "{:?}",
+        coverage.requests
+    );
+    let items = items.lock().unwrap().clone();
+    assert!(
+        items
+            .iter()
+            .any(|i| i.url == format!("{app}#/search") && i.found_by == FoundBy::Link),
+        "the hash route is a state of its own: {items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i.url == api && i.method == "POST" && i.found_by == FoundBy::Fetch),
+        "{items:?}"
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(forbidden_hits(&seen, &FORBIDDEN), Vec::<String>::new(), "{seen:?}");
+    proxy.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn browser_crawl_uses_the_logged_in_session() {
+    let _serial = BROWSER.lock().await;
+    let fixture = start_login_origin();
+    let seed = format!("http://127.0.0.1:{}/spa", fixture.port);
+    let mut scope = fixture_scope();
+    scope.max_depth = 2;
+    scope.max_pages = 10;
+    let logged_in = LoginMethod::Credentials {
+        login_url: None,
+        username: "alice".into(),
+        password: "s3cret".into(),
+    };
+    for (label, method, expect) in [
+        ("logged in", logged_in, true),
+        ("logged out", LoginMethod::None, false),
+    ] {
+        let (proxy, port, pin) = crawl_proxy().await;
+        let session = ScanSession::new(proxy.clone(), method, PauseGate::new());
+        session
+            .login(&scope, std::slice::from_ref(&seed))
+            .await
+            .expect("login");
+        let (_items, on_item) = item_log();
+        let coverage = tokio::time::timeout(
+            Duration::from_secs(240),
+            js_crawl(
+                std::slice::from_ref(&seed),
+                &scope,
+                &session,
+                &test_install(),
+                port,
+                pin,
+                &on_item,
+                &PauseGate::new(),
+            ),
+        )
+        .await
+        .expect("the crawl finished in time")
+        .expect("the browser crawl ran");
+        let found = coverage
+            .requests
+            .iter()
+            .any(|r| r.method == "POST" && r.url.ends_with("/api/search"));
+        assert_eq!(found, expect, "{label}: {:?}", coverage.requests);
+        proxy.stop().await;
+    }
+    assert!(fixture.logins.load(Ordering::SeqCst) >= 1);
+    assert_eq!(
+        fixture.logout_hits.load(Ordering::SeqCst),
+        0,
+        "the crawl requested the logout URL"
+    );
+}
+
+/// No browser needed: the install points nowhere, so the scan falls back to the HTTP crawl.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_browser_falls_back_to_http_crawl() {
+    let (origin, _seen) = fixture().await;
+    let proxy = Arc::new(Proxy::new().0);
+    let bogus = BrowserInstall {
+        executable: std::env::temp_dir().join("gulpsuite-no-such-chromium").join("chrome"),
+        revision: "missing".into(),
+    };
+    let mut job = browser_job(format!("http://127.0.0.1:{origin}/plain"), &proxy, Ok(bogus));
+    job.run_active = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    tokio::time::timeout(Duration::from_secs(120), run_scan(job, tx))
+        .await
+        .expect("the scan finished in time");
+    let (_, pages, progress) = scan_outcome(&rx);
+    let fallback = progress
+        .iter()
+        .find(|p| p.starts_with("Browser crawl unavailable: "))
+        .unwrap_or_else(|| panic!("no fallback message: {progress:?}"));
+    assert!(fallback.ends_with(". Using the HTTP crawl."), "{fallback}");
+    // The HTTP crawl followed the server-rendered link.
+    for path in ["/plain", "/plain-next"] {
+        let url = format!("http://127.0.0.1:{origin}{path}");
+        assert!(pages.iter().any(|(u, _)| *u == url), "{url} in {pages:?}");
+    }
+    proxy.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn stopping_the_scan_kills_the_browser() {
+    let _serial = BROWSER.lock().await;
+    let (origin, seen) = fixture().await;
+    let proxy = Arc::new(Proxy::new().0);
+    let job = browser_job(
+        format!("http://127.0.0.1:{origin}/polling"),
+        &proxy,
+        Ok(test_install()),
+    );
+    let gate = job.pause_gate.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let scan = tokio::spawn(run_scan(job, tx));
+    let polls = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.starts_with("/poll?"))
+            .count()
+    };
+    // The page is polling, so it is still settling.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while polls() < 3 {
+        assert!(Instant::now() < deadline, "the page never started polling");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    gate.stop();
+    let stopped = Instant::now();
+    // Within 2 s of the stop the browser is gone: its page (still settling, since it never stops
+    // polling) polls no more.
+    tokio::time::sleep(Duration::from_secs(2).saturating_sub(stopped.elapsed())).await;
+    let after = polls();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(polls(), after, "the page kept polling: the browser is still running");
+    // The stopped scan ends without auditing.
+    tokio::time::timeout(Duration::from_secs(10), scan)
+        .await
+        .expect("the scan ended after the stop")
+        .unwrap();
+    let (_, _, _) = scan_outcome(&rx);
+    proxy.stop().await;
+}
+
+/// Ends the browser process the way a crash would.
+fn kill(pid: u32) {
+    #[cfg(unix)]
+    let status = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status();
+    #[cfg(windows)]
+    let status = std::process::Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .status();
+    assert!(status.expect("kill the browser").success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn cdp_disconnect_ends_crawl_cleanly() {
+    let h = Harness::start("disconnect").await;
+    let session = ScanSession::new(h.proxy.clone(), LoginMethod::None, PauseGate::new());
+    let pid = h.browser().pid();
+    let seen = h.seen.clone();
+    let killer = tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < deadline {
+            if seen.lock().unwrap().iter().any(|t| t == "/kill-me") {
+                kill(pid);
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    });
+    let (_items, on_item) = item_log();
+    let mut scope = fixture_scope();
+    scope.max_depth = 2;
+    let coverage = tokio::time::timeout(
+        Duration::from_secs(120),
+        crawl_page(
+            h.browser(),
+            &[h.url("/disconnect")],
+            &scope,
+            &session,
+            &on_item,
+            &PauseGate::new(),
+        ),
+    )
+    .await
+    .expect("the crawl ended once the browser was gone")
+    .expect("a lost connection is not an error");
+    assert!(killer.await.unwrap(), "the crawl never asked for /kill-me");
+    assert!(
+        coverage.ended_early.is_some(),
+        "the lost browser is reported as the reason the crawl ended"
+    );
+    let pages: Vec<&str> = coverage.coverage.pages.iter().map(|(u, _)| u.as_str()).collect();
+    for path in ["/disconnect", "/first"] {
+        assert!(pages.contains(&h.url(path).as_str()), "{path} in {pages:?}");
+    }
+    assert!(!pages.contains(&h.url("/never").as_str()), "{pages:?}");
     h.finish().await;
 }

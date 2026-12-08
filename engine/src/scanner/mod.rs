@@ -358,19 +358,85 @@ pub async fn audit_address_insertion_points(
     prior_requests: u64,
     prior_errors: u64,
 ) -> AddressAudit {
-    use crate::ui::panels::scanner::{AuditStatus, RuleOutcome, RuleResult, ScanUpdate};
+    let points = page_points(ctx.session, url, &baseline.body, profile);
+    audit_points(
+        ctx,
+        url,
+        baseline,
+        points,
+        profile,
+        checks,
+        prior_requests,
+        prior_errors,
+    )
+    .await
+}
 
-    let rules_total = checks.len();
-    // Never fuzz the session itself: its cookies, anti-forgery fields or the login form.
+/// The insertion points a page offers (see [`crawler::injection_points`]), without the session's
+/// own (its cookies, anti-forgery fields, the login form), capped at the profile's per-page limit.
+pub fn page_points(
+    session: &crate::scanner::session::ScanSession,
+    url: &str,
+    body: &str,
+    profile: &crate::scanner::profile::ScanProfile,
+) -> Vec<crate::scanner::active::InjectionPoint> {
+    let points = crawler::injection_points(url, body, &profile.insertion_points);
+    session_safe_points(session, points, profile)
+}
+
+/// `points` without the session's own (never fuzz its cookies, anti-forgery fields or the login
+/// form), capped at the profile's per-page limit.
+pub fn session_safe_points(
+    session: &crate::scanner::session::ScanSession,
+    points: Vec<crate::scanner::active::InjectionPoint>,
+    profile: &crate::scanner::profile::ScanProfile,
+) -> Vec<crate::scanner::active::InjectionPoint> {
     let mut points = crate::scanner::session::filter_session_points(
-        crate::scanner::crawler::injection_points(url, &baseline.body, &profile.insertion_points),
-        &ctx.session.session_cookie_names(),
-        &ctx.session.login_targets(),
-        &ctx.session.login_fields(),
+        points,
+        &session.session_cookie_names(),
+        &session.login_targets(),
+        &session.login_fields(),
     );
     if let Some(cap) = profile.max_points_per_page {
         points.truncate(cap);
     }
+    points
+}
+
+/// What makes two insertion points the same probe target: how the value travels, the verb, the
+/// URL without its query, and the parameter name. Other parameters' values do not count.
+pub fn point_key(point: &crate::scanner::active::InjectionPoint) -> String {
+    use crate::scanner::active::InjectionMethod;
+    let verb = point.http_method.as_deref().unwrap_or(match point.method {
+        InjectionMethod::Form | InjectionMethod::JsonField => "POST",
+        _ => "GET",
+    });
+    let url = point.url.split(['?', '#']).next().unwrap_or_default();
+    format!(
+        "{:?} {} {url} {}",
+        point.method,
+        verb.to_ascii_uppercase(),
+        point.name
+    )
+}
+
+/// As [`audit_address_insertion_points`], with the insertion points given: the scan uses it for
+/// the requests the browser crawl recorded, whose points come from the request rather than from
+/// a page.
+#[allow(clippy::too_many_arguments)]
+pub async fn audit_points(
+    ctx: &AuditCtx<'_>,
+    url: &str,
+    baseline: &crate::scanner::http::Response,
+    points: Vec<crate::scanner::active::InjectionPoint>,
+    profile: &crate::scanner::profile::ScanProfile,
+    checks: &[crate::scanner::active::Check],
+    prior_requests: u64,
+    prior_errors: u64,
+) -> AddressAudit {
+    use crate::ui::panels::scanner::{AuditStatus, RuleOutcome, RuleResult, ScanUpdate};
+
+    let rules_total = checks.len();
     let insertion_points = points.len();
 
     let mut requests = prior_requests;
@@ -1143,6 +1209,22 @@ fn signal_payloads_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn point_keys_ignore_other_values_but_not_how_a_value_travels() {
+        use crate::scanner::active::{InjectionMethod, InjectionPoint};
+        let a = InjectionPoint::query("http://a.test/s?q=1&page=2", "q");
+        let b = InjectionPoint::query("http://a.test/s?page=9&q=x", "q");
+        assert_eq!(point_key(&a), point_key(&b));
+        let mut form = InjectionPoint::query("http://a.test/s", "q");
+        form.method = InjectionMethod::Form;
+        assert_ne!(point_key(&a), point_key(&form));
+        let mut put = InjectionPoint::json_field("http://a.test/s", "q");
+        let post = put.clone();
+        put.http_method = Some("PUT".into());
+        assert_ne!(point_key(&put), point_key(&post));
+        assert_ne!(point_key(&a), point_key(&InjectionPoint::query("http://a.test/t", "q")));
+    }
 
     #[test]
     fn signal_rules_respect_min_tier_and_strength() {

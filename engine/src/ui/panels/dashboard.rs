@@ -2320,8 +2320,9 @@ pub fn apply_command(app: &mut App, command: DashboardCommand) {
                     app.panels.scanner.session_state =
                         crate::scanner::session::SessionState::NotUsed;
                     app.panels.scanner.session = None;
-                    // A paused scan is blocked on the gate; release it so the thread can wind down.
-                    app.panels.scanner.pause_gate.resume();
+                    // Stop the scan: a paused one is released from the gate so the thread can
+                    // wind down, and a browser crawl ends and kills its browser.
+                    app.panels.scanner.pause_gate.stop();
                 }
                 app.status = "Task cancelled".into();
             }

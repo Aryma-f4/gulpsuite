@@ -19,6 +19,9 @@
 //! * `GET /news` is a public page whose header carries the login form, as many sites do.
 //! * `GET /?q=...` is a public search page that reflects `q` unescaped and also carries the login
 //!   form (useful with a form that posts to `/`).
+//! * `GET /spa` is a logged-in single-page app (`302 /login` without a valid `sid`): its
+//!   `#/search` route renders a button that sends `fetch POST /api/search` with a JSON body.
+//!   `POST /api/search` answers for a valid `sid` and is `401` otherwise.
 //! * `requests` counts every request the origin receives.
 //! * [`start_login_origin_posting_to`] serves the same site with a login form that posts to
 //!   another path: `GET /login` shows it and `POST <action>` logs in.
@@ -257,6 +260,27 @@ fn login_page(action: &str, token: &str, note: &str) -> String {
     )
 }
 
+/// The logged-in single-page app behind `GET /spa`: a hash router whose `#/search` view posts
+/// JSON to `/api/search`, and a logout link the crawl must leave alone.
+const SPA: &str = r##"<!doctype html><html><body>
+<nav><a href="#/">Home</a> <a href="#/search">Search</a> <a href="/logout">Log out</a></nav>
+<div id="view"></div>
+<script>
+function render() {
+  const view = document.getElementById('view');
+  if (location.hash === '#/search') {
+    view.innerHTML = '<button id="go">Find</button>';
+    document.getElementById('go').addEventListener('click', () =>
+      fetch('/api/search', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ q: 'shoes' }) }));
+  } else {
+    view.innerHTML = '<p>Welcome alice</p>';
+  }
+}
+addEventListener('hashchange', render);
+render();
+</script></body></html>"##;
+
 fn reply(stream: &mut TcpStream, status: &str, extra: &str, body: &str) {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -272,7 +296,13 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, shared: &Shared) {
     shared.requests.fetch_add(1, Ordering::SeqCst);
     let mut parts = request.lines().next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
-    let target = parts.next().unwrap_or("/").to_string();
+    let target = parts.next().unwrap_or("/");
+    // A proxy may forward the absolute form; keep only path and query.
+    let target = match target.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("/", |at| &rest[at..]),
+        None => target,
+    }
+    .to_string();
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
     let body = request.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
     let cookie = request
@@ -394,6 +424,24 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, shared: &Shared) {
                 );
             } else {
                 reply(&mut stream, "302 Found", "Location: /login\r\n", "");
+            }
+        }
+        ("GET", "/spa") => {
+            let valid = sid.as_ref().is_some_and(|s| st.sessions.contains(s));
+            drop(st);
+            if valid {
+                reply(&mut stream, "200 OK", "", SPA);
+            } else {
+                reply(&mut stream, "302 Found", "Location: /login\r\n", "");
+            }
+        }
+        ("POST", "/api/search") => {
+            let valid = sid.as_ref().is_some_and(|s| st.sessions.contains(s));
+            drop(st);
+            if valid {
+                reply(&mut stream, "200 OK", "", "{\"results\":[]}");
+            } else {
+                reply(&mut stream, "401 Unauthorized", "", "{}");
             }
         }
         ("GET", "/news") => {
