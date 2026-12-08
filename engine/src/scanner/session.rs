@@ -930,28 +930,39 @@ const CSRF_WORDS: [&str; 5] = [
     "__requestverificationtoken",
 ];
 
+/// Whether `text` holds a logout word as a whole word: it starts after a non-alphanumeric
+/// character (or the start) and ends before one, the end, or an upper-case letter (`endSession`).
+fn has_logout_word(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    LOGOUT_WORDS.iter().any(|word| {
+        lower.match_indices(word).any(|(at, _)| {
+            let end = at + word.len();
+            let starts = lower[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|before| !before.is_ascii_alphanumeric());
+            let ends = text[end..]
+                .chars()
+                .next()
+                .is_none_or(|after| !after.is_ascii_alphanumeric() || after.is_ascii_uppercase());
+            starts && ends
+        })
+    })
+}
+
 /// A URL whose path or query matches the logout pattern (the host is not searched). Following
 /// such a link with the scan's session would end it.
 pub fn is_logout_url(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let tail = rest.find(['/', '?']).map_or("", |at| &rest[at..]);
-    let tail = tail.split('#').next().unwrap_or("").to_ascii_lowercase();
-    LOGOUT_WORDS.iter().any(|word| tail.contains(word))
+    has_logout_word(tail.split('#').next().unwrap_or(""))
 }
 
 /// Link text or a label that matches the logout pattern ("Log out", "Sign-out", "LOGOUT"). Runs
-/// of whitespace read as a hyphen, and the match must start a word, so "catalog out" is not one.
+/// of whitespace read as a hyphen, and the match must be a whole word, so "catalog out" is not one.
 pub fn is_logout_text(text: &str) -> bool {
     let words: Vec<&str> = text.split_whitespace().collect();
-    let lower = words.join("-").to_ascii_lowercase();
-    LOGOUT_WORDS.iter().any(|word| {
-        lower.match_indices(word).any(|(at, _)| {
-            lower[..at]
-                .chars()
-                .next_back()
-                .is_none_or(|before| !before.is_ascii_alphanumeric())
-        })
-    })
+    has_logout_word(&words.join("-"))
 }
 
 /// A field name that carries an anti-forgery token, which a scan must not fuzz.
@@ -1016,10 +1027,19 @@ mod tests {
 
     #[test]
     fn logout_urls_are_recognised() {
-        for url in ["http://a.test/logout", "http://a.test/account/sign-out?x=1", "http://a.test/api/endSession", "/LogOff"] {
+        for url in ["http://a.test/logout", "http://a.test/account/sign-out?x=1", "http://a.test/api/endSession", "/LogOff", "/x/logout.php", "/api/endSessionNow"] {
             assert!(is_logout_url(url), "{url}");
         }
-        for url in ["http://a.test/blog/logging-in-tips", "http://a.test/catalog", "http://logout.test/home"] {
+        for url in [
+            "http://a.test/blog/logging-in-tips",
+            "http://a.test/catalog",
+            "http://logout.test/home",
+            "http://a.test/catalog-outlet",
+            "http://a.test/dialog-outline",
+            "http://a.test/blog-outreach",
+            "http://a.test/design-outlet",
+            "http://a.test/backlog-outstanding",
+        ] {
             assert!(!is_logout_url(url), "{url}");
         }
         assert!(is_logout_text("Log out"));

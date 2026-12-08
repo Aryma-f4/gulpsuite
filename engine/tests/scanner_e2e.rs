@@ -623,6 +623,57 @@ async fn crawler_does_not_follow_logout_links() {
 }
 
 #[tokio::test]
+async fn redirects_and_forms_to_logout_are_never_requested_and_reported_once() {
+    let requested = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = requested.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            let log = log.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = socket.read(&mut buf).await else { return };
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let target = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/").to_string();
+                log.lock().unwrap().push(target.clone());
+                let response = match target.as_str() {
+                    "/" => http(200, "text/html", "<a href=\"/hop\">a</a><a href=\"/p2\">b</a><form action=\"/logout\"><input name=\"a\"></form>"),
+                    "/hop" => "HTTP/1.1 302 Found\r\nLocation: /logout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    "/p2" => http(200, "text/html", "<a href=\"/logout\">x</a>"),
+                    _ => http(200, "text/html", "<p>ok</p>"),
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let (proxy, _events) = Proxy::new();
+    let skipped = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let watcher = skipped.clone();
+    crawler::crawl(
+        &format!("http://127.0.0.1:{port}/"),
+        &Scope::for_host("127.0.0.1"),
+        &proxy,
+        &move |event| {
+            if let crawler::Progress::Skipped { url, reason } = event {
+                watcher.lock().unwrap().push((url, reason));
+            }
+        },
+        &gulpsuite::scanner::pause::PauseGate::new(),
+    )
+    .await;
+
+    let requested = requested.lock().unwrap().clone();
+    assert!(requested.iter().any(|t| t == "/hop"), "{requested:?}");
+    assert!(!requested.iter().any(|t| t.starts_with("/logout")), "{requested:?}");
+    let logouts = skipped.lock().unwrap().iter().filter(|(_, r)| *r == "logout").count();
+    assert_eq!(logouts, 1, "{:?}", skipped.lock().unwrap());
+}
+
+#[tokio::test]
 async fn a_db_named_sqli_finding_comes_through_the_full_audit() {
     // The vulnerable /search endpoint errors with a MySQL banner, so the audit reports the SQLi
     // finding named by its database engine ("SQL injection – MySQL").

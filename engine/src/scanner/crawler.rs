@@ -439,6 +439,8 @@ pub async fn crawl(
     let mut queue: std::collections::VecDeque<(String, usize)> =
         std::collections::VecDeque::from([(seed.to_string(), 0)]);
     let mut seen: HashSet<String> = HashSet::new();
+    // Logout URLs already reported, so each is reported once however many pages link to it.
+    let mut logout_reported: HashSet<String> = HashSet::new();
 
     while let Some((url, depth)) = queue.pop_front() {
         if seen.len() >= scope.max_pages {
@@ -454,6 +456,14 @@ pub async fn crawl(
                 url: url.clone(),
                 reason: "outside the scope",
             });
+            continue;
+        }
+        // The one place every queued URL passes (links, forms, redirects, robots, sitemap):
+        // requesting a logout URL would end the session.
+        if super::session::is_logout_url(&url) {
+            if logout_reported.insert(url.clone()) {
+                on_progress(Progress::Skipped { url: url.clone(), reason: "logout" });
+            }
             continue;
         }
 
@@ -516,8 +526,11 @@ pub async fn crawl(
 
         let logout_anchors = logout_anchor_urls(&response.body, &url);
         for link in links(&response.body, &url) {
-            if super::session::is_logout_url(&link) || logout_anchors.contains(&link) {
-                on_progress(Progress::Skipped { url: link, reason: "logout" });
+            // A link whose text says logout, though its URL does not.
+            if logout_anchors.contains(&link) && scope.allows(&link) {
+                if logout_reported.insert(link.clone()) {
+                    on_progress(Progress::Skipped { url: link, reason: "logout" });
+                }
                 continue;
             }
             if !seen.contains(&super::http::path_of(&link)) && scope.allows(&link) {
