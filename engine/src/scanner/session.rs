@@ -1224,6 +1224,8 @@ mod tests {
             name: name.into(),
             method: InjectionMethod::Form,
             siblings: Vec::new(),
+            position: 0,
+            http_method: None,
         };
         let points = vec![
             InjectionPoint::cookie("http://a.test/", "sid"),
@@ -1253,6 +1255,8 @@ mod tests {
             name: name.into(),
             method: crate::scanner::active::InjectionMethod::Form,
             siblings: Vec::new(),
+            position: 0,
+            http_method: None,
         }
     }
 

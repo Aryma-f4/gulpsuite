@@ -3,5 +3,7 @@
 //!
 //!   * [`page`] drives one page: wait for the network to settle, read what is on it, click a
 //!     control, fill and submit a form.
+//!   * [`capture`] keeps the browser inside the scope and records the requests the app makes.
 
+pub mod capture;
 pub mod page;

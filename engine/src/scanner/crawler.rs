@@ -7,6 +7,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use super::active::{InjectionMethod, InjectionPoint};
 use super::http::{parse_response, Response};
+use super::js_crawl::capture::CapturedRequest;
 use super::profile::InsertionKind;
 use super::session::ScanSession;
 use super::{Coverage, Finding, Scope};
@@ -364,6 +365,72 @@ pub fn injection_points(url: &str, body: &str, kinds: &BTreeSet<InsertionKind>) 
     points
 }
 
+/// Injection points a request the app made in the browser offers, gated by the allowed insertion
+/// `kinds`: its query parameters (`Query`), the fields of a urlencoded body (`Form`, the other
+/// fields kept as siblings), and the top-level string, number and boolean properties of a JSON
+/// object body (`JsonField`, the other properties kept verbatim and in order). Body points keep
+/// the request's own verb. Ignored analytics/session names are skipped, and a name repeated in
+/// the query or body yields one point.
+pub fn injection_points_for_request(
+    req: &CapturedRequest,
+    kinds: &BTreeSet<InsertionKind>,
+) -> Vec<InjectionPoint> {
+    let mut points = Vec::new();
+    let usable = |name: &str, done: &mut HashSet<String>| {
+        !name.is_empty()
+            && !super::active::is_ignored_insertion_point(name)
+            && done.insert(name.to_string())
+    };
+    let verb = Some(req.method.to_ascii_uppercase()).filter(|verb| verb != "POST");
+
+    if kinds.contains(&InsertionKind::Query) {
+        let mut done = HashSet::new();
+        for (name, _) in req.query_pairs() {
+            if usable(&name, &mut done) {
+                points.push(InjectionPoint::query(&req.url, &name));
+            }
+        }
+    }
+
+    if kinds.contains(&InsertionKind::Form) {
+        if let Some(fields) = req.form_fields() {
+            let mut done = HashSet::new();
+            for (index, (name, _)) in fields.iter().enumerate() {
+                if !usable(name, &mut done) {
+                    continue;
+                }
+                let mut point = InjectionPoint::query(&req.url, name);
+                point.method = InjectionMethod::Form;
+                point.siblings = fields.clone();
+                point.siblings.remove(index);
+                point.http_method = verb.clone();
+                points.push(point);
+            }
+        }
+    }
+
+    if kinds.contains(&InsertionKind::Json) {
+        if let Some(members) = req.json_members() {
+            let mut done = HashSet::new();
+            for (index, (name, raw)) in members.iter().enumerate() {
+                let scalar = raw.starts_with(['"', '-', 't', 'f'])
+                    || raw.starts_with(|c: char| c.is_ascii_digit());
+                if !scalar || !usable(name, &mut done) {
+                    continue;
+                }
+                let mut point = InjectionPoint::json_field(&req.url, name);
+                point.siblings = members.clone();
+                point.siblings.remove(index);
+                point.position = index;
+                point.http_method = verb.clone();
+                points.push(point);
+            }
+        }
+    }
+
+    points
+}
+
 /// The `scheme://authority` of an absolute URL, dropping any path, query, or fragment.
 fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
@@ -568,6 +635,95 @@ mod tests {
         ]
         .into_iter()
         .collect()
+    }
+
+    fn captured(method: &str, url: &str, content_type: &str, body: &str) -> CapturedRequest {
+        CapturedRequest {
+            method: method.into(),
+            url: url.into(),
+            headers: vec![("Content-Type".into(), content_type.into())],
+            body: Some(body.into()),
+            kind: super::super::js_crawl::capture::RequestKind::Fetch,
+        }
+    }
+
+    #[test]
+    fn json_field_request_keeps_siblings() {
+        let req = captured(
+            "POST",
+            "http://a.test/api/search",
+            "application/json",
+            r#"{"q":"a","page":2,"safe":true,"filter":{"x":1},"tags":["a"],"none":null}"#,
+        );
+        let points = injection_points_for_request(&req, &only(InsertionKind::Json));
+        let names: Vec<&str> = points.iter().map(|p| p.name.as_str()).collect();
+        // Only string, number and boolean properties are probed.
+        assert_eq!(names, vec!["q", "page", "safe"]);
+        assert!(points.iter().all(|p| p.method == InjectionMethod::JsonField));
+        let q = &points[0];
+        assert_eq!(q.url, "http://a.test/api/search");
+        assert_eq!(q.siblings[0], ("page".to_string(), "2".to_string()));
+        let (_, _, _, raw) = q.request(r#"<x"y>"#).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("POST /api/search HTTP/1.1"), "{head}");
+        assert!(body.contains(r#""page":2"#), "{body}");
+        assert!(body.contains(r#""safe":true"#), "{body}");
+        assert!(body.contains(r#""q":"<x\"y>""#), "{body}");
+        assert_eq!(
+            body,
+            r#"{"q":"<x\"y>","page":2,"safe":true,"filter":{"x":1},"tags":["a"],"none":null}"#
+        );
+        // The probed property keeps its place among the others.
+        let (_, _, _, raw) = points[1].request("P").unwrap();
+        assert!(
+            raw.ends_with(r#"{"q":"a","page":"P","safe":true,"filter":{"x":1},"tags":["a"],"none":null}"#),
+            "{raw}"
+        );
+        // The real verb is kept.
+        let put = captured("PUT", "http://a.test/api/item", "application/json", r#"{"q":"a"}"#);
+        let (_, _, _, raw) = injection_points_for_request(&put, &only(InsertionKind::Json))[0]
+            .request("P")
+            .unwrap();
+        assert!(raw.starts_with("PUT /api/item HTTP/1.1"), "{raw}");
+        // Without the Json kind there are no JSON points.
+        assert!(injection_points_for_request(&req, &only(InsertionKind::Form)).is_empty());
+    }
+
+    #[test]
+    fn form_body_becomes_form_points() {
+        let req = captured(
+            "POST",
+            "http://a.test/login?next=%2Fhome",
+            "application/x-www-form-urlencoded",
+            "user=a+b&pass=x%26y&_ga=1",
+        );
+        let points = injection_points_for_request(&req, &all_kinds());
+        let summary: Vec<(InjectionMethod, &str)> =
+            points.iter().map(|p| (p.method, p.name.as_str())).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (InjectionMethod::Query, "next"),
+                (InjectionMethod::Form, "user"),
+                (InjectionMethod::Form, "pass"),
+            ]
+        );
+        let user = &points[1];
+        assert_eq!(user.url, "http://a.test/login?next=%2Fhome");
+        assert_eq!(
+            user.siblings,
+            vec![
+                ("pass".to_string(), "x&y".to_string()),
+                ("_ga".to_string(), "1".to_string())
+            ]
+        );
+        let (_, _, _, raw) = user.request("P").unwrap();
+        assert!(raw.starts_with("POST /login?next=%2Fhome HTTP/1.1"), "{raw}");
+        assert!(raw.ends_with("pass=x%26y&_ga=1&user=P"), "{raw}");
+        // A text/plain body is not a form, and the Form kind gates form points.
+        let text = captured("POST", "http://a.test/p", "text/plain", "a=1");
+        assert!(injection_points_for_request(&text, &all_kinds()).is_empty());
+        assert!(injection_points_for_request(&req, &only(InsertionKind::Query)).len() == 1);
     }
 
     #[test]

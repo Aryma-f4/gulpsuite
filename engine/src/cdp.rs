@@ -61,6 +61,27 @@ pub struct Cdp {
     _writer: tokio::task::JoinHandle<()>,
 }
 
+/// Sends commands on a [`Cdp`] connection from a spawned task. Cheap to clone, and it does not
+/// keep the connection alive: once the `Cdp` is dropped, calls fail with "DevTools connection
+/// closed".
+#[derive(Clone)]
+pub struct CdpHandle {
+    inner: std::sync::Weak<Inner>,
+}
+
+impl CdpHandle {
+    /// As [`Cdp::call`].
+    pub async fn call(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let inner = self.inner.upgrade().ok_or_else(|| CLOSED.to_string())?;
+        call_on(&inner, session_id, method, params).await
+    }
+}
+
 /// Removes a pending call when its future is dropped before a reply arrives.
 struct PendingGuard<'a> {
     inner: &'a Inner,
@@ -250,31 +271,13 @@ impl Cdp {
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
-        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut pending = self.inner.pending.lock().unwrap();
-            if self.inner.closed.load(Ordering::SeqCst) {
-                return Err(CLOSED.to_string());
-            }
-            pending.insert(id, tx);
-        }
-        let _guard = PendingGuard {
-            inner: &self.inner,
-            id,
-        };
-        let mut message = json!({ "id": id, "method": method, "params": params });
-        if let Some(session) = session_id {
-            message["sessionId"] = json!(session);
-        }
-        let frame = Frame::text(&message.to_string());
-        if self.inner.out.send(encode_client(&frame)).is_err() {
-            return Err(CLOSED.to_string());
-        }
-        match tokio::time::timeout(CALL_TIMEOUT, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(CLOSED.to_string()),
-            Err(_) => Err(format!("DevTools call {method} timed out")),
+        call_on(&self.inner, session_id, method, params).await
+    }
+
+    /// A handle for sending commands from a spawned task; see [`CdpHandle`].
+    pub fn handle(&self) -> CdpHandle {
+        CdpHandle {
+            inner: Arc::downgrade(&self.inner),
         }
     }
 
@@ -315,6 +318,38 @@ impl Drop for Cdp {
             .send(encode_client(&Frame::close(Some(1000), "")));
         // The writer flushes the queued close frame, then sees the closed flag and ends.
         self.inner.shut_down();
+    }
+}
+
+/// Sends a command on the connection and waits (up to 30 s) for its reply.
+async fn call_on(
+    inner: &Inner,
+    session_id: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut pending = inner.pending.lock().unwrap();
+        if inner.closed.load(Ordering::SeqCst) {
+            return Err(CLOSED.to_string());
+        }
+        pending.insert(id, tx);
+    }
+    let _guard = PendingGuard { inner, id };
+    let mut message = json!({ "id": id, "method": method, "params": params });
+    if let Some(session) = session_id {
+        message["sessionId"] = json!(session);
+    }
+    let frame = Frame::text(&message.to_string());
+    if inner.out.send(encode_client(&frame)).is_err() {
+        return Err(CLOSED.to_string());
+    }
+    match tokio::time::timeout(CALL_TIMEOUT, rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(CLOSED.to_string()),
+        Err(_) => Err(format!("DevTools call {method} timed out")),
     }
 }
 
@@ -631,6 +666,34 @@ mod tests {
         )
         .await;
         assert!(cdp.inner.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_handle_calls_until_the_connection_is_dropped() {
+        let (url, server) = fake_server().await;
+        let cdp = Cdp::connect(&url).await.unwrap();
+        let handle = cdp.handle();
+        let (mut stream, mut buf) = server.await.unwrap();
+        let call = {
+            let handle = handle.clone();
+            tokio::spawn(async move { handle.call(Some("S"), "H.one", json!({})).await })
+        };
+        let reqs = read_requests(&mut stream, &mut buf, 1).await;
+        assert_eq!(reqs[0]["sessionId"], "S");
+        send(
+            &mut stream,
+            json!({"id": reqs[0]["id"], "result": {"ok": true}}),
+        )
+        .await;
+        assert_eq!(call.await.unwrap().unwrap()["ok"], true);
+        drop(cdp);
+        assert_eq!(
+            handle
+                .call(None, "After.drop", json!({}))
+                .await
+                .unwrap_err(),
+            "DevTools connection closed"
+        );
     }
 
     #[test]

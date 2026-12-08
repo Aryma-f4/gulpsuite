@@ -4,9 +4,14 @@
 
 use gulpsuite::browser::{BrowserInstall, DevToolsBrowser, LaunchConfig};
 use gulpsuite::proxy::Proxy;
+use gulpsuite::scanner::crawler::injection_points_for_request;
+use gulpsuite::scanner::js_crawl::capture::{self, RequestKind};
 use gulpsuite::scanner::js_crawl::page::{self, Snapshot};
+use gulpsuite::scanner::profile::InsertionKind;
+use gulpsuite::scanner::Scope;
 use serde_json::json;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -50,6 +55,48 @@ const POLLING: &str = r#"<!doctype html><html><body>polling
 <script>setInterval(() => fetch('/poll?' + Date.now()), 200);</script>
 </body></html>"#;
 
+/// Tries to leave the scope (`localhost:<other>`, where `other` comes from the query) by a
+/// link, by scripts and by a new window.
+const SCOPE: &str = r#"<!doctype html><html><body>
+<a id="away" href="/">Away</a>
+<button id="script">Script</button>
+<button id="window">Window</button>
+<script>
+const target = 'http://localhost:' + new URLSearchParams(location.search).get('other') + '/';
+document.getElementById('away').href = target + 'link';
+document.getElementById('script').addEventListener('click', () => {
+  fetch(target + 'fetch').catch(() => {});
+  new Image().src = target + 'image';
+  // A worker is attached as its own target; it runs, and is guarded too.
+  const code = `fetch('${location.origin}/worker-ok'); fetch('${target}worker').catch(() => {});`;
+  new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+});
+document.getElementById('window').addEventListener('click', () => window.open(target + 'window'));
+</script></body></html>"#;
+
+const LOGOUT: &str = r#"<!doctype html><html><body>
+<button id="ping">Ping</button>
+<a id="bye" href="/user/logout?next=/">bye</a>
+<script>
+document.getElementById('ping').addEventListener('click', () => {
+  fetch('/logout', { method: 'POST' }).catch(() => {});
+  fetch('/still-here');
+});
+</script></body></html>"#;
+
+const API: &str = r#"<!doctype html><html><body>
+<button id="search">Search</button>
+<script>
+document.getElementById('search').addEventListener('click', () =>
+  fetch('/api/search', { method: 'POST', body: JSON.stringify({ q: 'x', page: 1 }) }));
+</script></body></html>"#;
+
+const POPUP: &str = r#"<!doctype html><html><body>
+<button id="open">Open</button>
+<script>
+document.getElementById('open').addEventListener('click', () => window.open('/popup-target?from=button'));
+</script></body></html>"#;
+
 /// Serves the fixture pages and records every request target it sees.
 async fn fixture() -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -82,6 +129,10 @@ async fn fixture() -> (u16, Arc<Mutex<Vec<String>>>) {
                 let body = match target.split('?').next().unwrap_or_default() {
                     "/spa" => SPA,
                     "/polling" => POLLING,
+                    "/scope" => SCOPE,
+                    "/session-page" => LOGOUT,
+                    "/api-page" => API,
+                    "/popup-page" => POPUP,
                     _ => "<!doctype html><html><body>ok</body></html>",
                 };
                 let _ = stream
@@ -311,5 +362,199 @@ async fn settle_gives_up_on_endless_polling() {
     assert!(!settled, "settled despite endless polling");
     assert!(took <= Duration::from_secs(11), "took {took:?}");
     assert!(took >= Duration::from_secs(9), "gave up early: {took:?}");
+    h.finish().await;
+}
+
+/// A listener that only counts the connections it accepts.
+async fn counting_listener() -> (u16, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    (port, accepted)
+}
+
+fn by_selector(selector: &str) -> page::Clickable {
+    page::Clickable {
+        selector: selector.into(),
+        label: selector.into(),
+        ..Default::default()
+    }
+}
+
+/// The scope a crawl of the fixture gets: its host, whatever the port.
+fn fixture_scope() -> Scope {
+    Scope::for_host("127.0.0.1")
+}
+
+/// The ids of the browser's page targets.
+async fn page_targets(b: &DevToolsBrowser) -> Vec<String> {
+    let targets = b
+        .cdp
+        .call(None, "Target.getTargets", json!({}))
+        .await
+        .expect("Target.getTargets");
+    targets["targetInfos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["type"] == "page")
+        .map(|t| t["targetId"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn out_of_scope_navigation_is_blocked() {
+    let h = Harness::start("scope").await;
+    let (other, accepted) = counting_listener().await;
+    let _guard = capture::enable_scope_guard(h.browser(), fixture_scope())
+        .await
+        .expect("scope guard");
+    h.open(&format!("/scope?other={other}")).await;
+    for control in ["#script", "#window", "#away"] {
+        page::click(h.browser(), &by_selector(control))
+            .await
+            .expect(control);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let seen = h.seen.lock().unwrap().clone();
+    assert!(
+        seen.iter().any(|t| t.starts_with("/scope?")),
+        "the in-scope page must still load: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|t| t == "/worker-ok"),
+        "the worker must still run: {seen:?}"
+    );
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        0,
+        "the out-of-scope host was contacted"
+    );
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn logout_request_is_blocked() {
+    let h = Harness::start("logout").await;
+    let _guard = capture::enable_scope_guard(h.browser(), fixture_scope())
+        .await
+        .expect("scope guard");
+    h.open("/session-page").await;
+    page::click(h.browser(), &by_selector("#ping"))
+        .await
+        .expect("ping");
+    page::click(h.browser(), &by_selector("#bye"))
+        .await
+        .expect("bye");
+    let seen = h.seen.lock().unwrap().clone();
+    assert!(seen.iter().any(|t| t == "/still-here"), "{seen:?}");
+    assert!(
+        !seen.iter().any(|t| t.contains("logout")),
+        "a logout URL was requested: {seen:?}"
+    );
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn xhr_json_call_is_captured() {
+    let h = Harness::start("capture").await;
+    let _guard = capture::enable_scope_guard(h.browser(), fixture_scope())
+        .await
+        .expect("scope guard");
+    let recorder = capture::Recorder::start(h.browser(), fixture_scope());
+    h.open("/api-page").await;
+    for _ in 0..2 {
+        page::click(h.browser(), &by_selector("#search"))
+            .await
+            .expect("search");
+    }
+    let captured = recorder.drain();
+    let documents: Vec<&str> = captured
+        .iter()
+        .filter(|r| r.kind == RequestKind::Document)
+        .map(|r| r.url.as_str())
+        .collect();
+    assert_eq!(documents, vec![h.url("/api-page")], "{captured:?}");
+    let calls: Vec<&capture::CapturedRequest> = captured
+        .iter()
+        .filter(|r| r.kind != RequestKind::Document)
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "two clicks, one request shape: {captured:?}"
+    );
+    let call = calls[0];
+    assert_eq!(call.kind, RequestKind::Fetch);
+    assert_eq!(call.method, "POST");
+    assert_eq!(call.url, h.url("/api/search"));
+    let body = call.body.as_deref().expect("the request body");
+    assert!(body.contains(r#""q":"x""#), "{body}");
+    let points = injection_points_for_request(call, &[InsertionKind::Json].into());
+    let q = points
+        .iter()
+        .find(|p| p.name == "q")
+        .expect("a JSON point for q");
+    assert_eq!(q.siblings, vec![("page".to_string(), "1".to_string())]);
+    assert!(recorder.drain().is_empty(), "drain clears");
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn new_window_click_is_recorded_not_followed() {
+    let h = Harness::start("popup").await;
+    let _guard = capture::enable_scope_guard(h.browser(), fixture_scope())
+        .await
+        .expect("scope guard");
+    let recorder = capture::Recorder::start(h.browser(), fixture_scope());
+    h.open("/popup-page").await;
+    // Headless Chromium keeps a blank tab of its own next to ours.
+    let ours = page_targets(h.browser()).await;
+    page::click(h.browser(), &by_selector("#open"))
+        .await
+        .expect("open");
+    let wanted = h.url("/popup-target?from=button");
+    let mut captured = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        captured.extend(recorder.drain());
+        if captured.iter().any(|r| r.url == wanted) && page_targets(h.browser()).await == ours {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let popup = captured
+        .iter()
+        .find(|r| r.url == wanted)
+        .unwrap_or_else(|| panic!("the new window's URL was not recorded: {captured:?}"));
+    assert_eq!(
+        (popup.kind, popup.method.as_str()),
+        (RequestKind::Document, "GET")
+    );
+    assert_eq!(
+        page_targets(h.browser()).await,
+        ours,
+        "the new window was not closed"
+    );
+    let seen = h.seen.lock().unwrap().clone();
+    assert!(
+        !seen.iter().any(|t| t.starts_with("/popup-target")),
+        "the new window was followed: {seen:?}"
+    );
+    let snapshot = page::snapshot(h.browser()).await.expect("snapshot");
+    assert_eq!(snapshot.url, h.url("/popup-page"));
     h.finish().await;
 }
