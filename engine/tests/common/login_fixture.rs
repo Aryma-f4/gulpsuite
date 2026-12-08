@@ -9,12 +9,15 @@
 //! * Any request with `?expire_after=N` makes the sessions die once, on the first authenticated
 //!   `/home` hit after N of them (the first such request wins). Later sessions live on.
 //! * While `reject_logins` is set, every `POST /login` fails as if the credentials were wrong.
+//! * `GET /profile` is a second logged-in page (`Profile of alice`) and `GET /account` a third
+//!   (`Account of alice`); both answer `302 /login` without a valid `sid`. [`Holds`] can stall
+//!   their replies so a test can line up two workers deterministically.
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 pub struct LoginFixture {
     pub port: u16,
@@ -26,6 +29,71 @@ pub struct LoginFixture {
     pub login_attempts: Arc<AtomicUsize>,
     /// Makes every later `POST /login` fail.
     pub reject_logins: Arc<AtomicBool>,
+    pub holds: Arc<Holds>,
+}
+
+/// Switches that stall `/profile` and `/account` replies until the test releases them.
+#[derive(Default)]
+pub struct Holds {
+    state: Mutex<HoldState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct HoldState {
+    /// The next `/profile` with a valid session waits until `release_profile`.
+    hold_next_profile: bool,
+    profile_held: bool,
+    /// `/profile` requests that carried a valid session.
+    valid_profiles: usize,
+    /// `/account` replies wait while this is set.
+    hold_account: bool,
+    /// `/account` requests received.
+    accounts: usize,
+}
+
+impl Holds {
+    fn update<T>(&self, change: impl FnOnce(&mut HoldState) -> T) -> T {
+        let mut state = self.state.lock().unwrap();
+        let out = change(&mut state);
+        self.changed.notify_all();
+        out
+    }
+
+    fn wait_while(&self, blocked: impl Fn(&HoldState) -> bool) {
+        let state = self.state.lock().unwrap();
+        drop(self.changed.wait_while(state, |s| blocked(s)).unwrap());
+    }
+
+    /// Stalls the next `/profile` that carries a valid session.
+    pub fn hold_next_profile(&self) {
+        self.update(|s| s.hold_next_profile = true);
+    }
+
+    pub fn release_profile(&self) {
+        self.update(|s| s.profile_held = false);
+    }
+
+    pub fn profile_held(&self) -> bool {
+        self.update(|s| s.profile_held)
+    }
+
+    pub fn valid_profiles(&self) -> usize {
+        self.update(|s| s.valid_profiles)
+    }
+
+    /// Stalls every `/account` reply (its session is judged on arrival) until released.
+    pub fn hold_account(&self) {
+        self.update(|s| s.hold_account = true);
+    }
+
+    pub fn release_account(&self) {
+        self.update(|s| s.hold_account = false);
+    }
+
+    pub fn accounts(&self) -> usize {
+        self.update(|s| s.accounts)
+    }
 }
 
 /// The counters and switches the request handler shares with the test.
@@ -34,6 +102,7 @@ struct Shared {
     logouts: Arc<AtomicUsize>,
     attempts: Arc<AtomicUsize>,
     reject: Arc<AtomicBool>,
+    holds: Arc<Holds>,
 }
 
 #[derive(Default)]
@@ -67,12 +136,14 @@ pub fn start_login_origin() -> LoginFixture {
         logout_hits: Arc::new(AtomicUsize::new(0)),
         login_attempts: Arc::new(AtomicUsize::new(0)),
         reject_logins: Arc::new(AtomicBool::new(false)),
+        holds: Arc::new(Holds::default()),
     };
     let shared = Arc::new(Shared {
         logins: fixture.logins.clone(),
         logouts: fixture.logout_hits.clone(),
         attempts: fixture.login_attempts.clone(),
         reject: fixture.reject_logins.clone(),
+        holds: fixture.holds.clone(),
     });
     let state = Arc::new(Mutex::new(State::default()));
     std::thread::spawn(move || {
@@ -214,6 +285,45 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, shared: &Shared) {
                     "200 OK",
                     "",
                     "<html><body>Welcome alice <a href=\"/logout\">Log out</a></body></html>",
+                );
+            } else {
+                reply(&mut stream, "302 Found", "Location: /login\r\n", "");
+            }
+        }
+        ("GET", "/profile") => {
+            let valid = sid.as_ref().is_some_and(|s| st.sessions.contains(s));
+            drop(st);
+            if valid {
+                let hold = shared.holds.update(|h| {
+                    h.valid_profiles += 1;
+                    let hold = std::mem::take(&mut h.hold_next_profile);
+                    h.profile_held |= hold;
+                    hold
+                });
+                if hold {
+                    shared.holds.wait_while(|h| h.profile_held);
+                }
+                reply(
+                    &mut stream,
+                    "200 OK",
+                    "",
+                    "<html><body>Profile of alice</body></html>",
+                );
+            } else {
+                reply(&mut stream, "302 Found", "Location: /login\r\n", "");
+            }
+        }
+        ("GET", "/account") => {
+            let valid = sid.as_ref().is_some_and(|s| st.sessions.contains(s));
+            drop(st);
+            shared.holds.update(|h| h.accounts += 1);
+            shared.holds.wait_while(|h| h.hold_account);
+            if valid {
+                reply(
+                    &mut stream,
+                    "200 OK",
+                    "",
+                    "<html><body>Account of alice</body></html>",
                 );
             } else {
                 reply(&mut stream, "302 Found", "Location: /login\r\n", "");

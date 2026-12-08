@@ -142,6 +142,8 @@ pub struct ScanSession {
     generation: AtomicU64,
     /// Held while logging in again: one re-login at a time.
     relogin: tokio::sync::Mutex<()>,
+    /// Why the last login failed or the session could not be renewed; cleared by a login.
+    login_error: Mutex<Option<String>>,
 }
 
 impl ScanSession {
@@ -163,6 +165,7 @@ impl ScanSession {
             requests: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             relogin: tokio::sync::Mutex::new(()),
+            login_error: Mutex::new(None),
         }
     }
 
@@ -172,6 +175,21 @@ impl ScanSession {
 
     pub fn state(&self) -> SessionState {
         *self.state.lock().expect("session state is not poisoned")
+    }
+
+    /// Why the last login or re-login failed, or why a lost session could not be renewed.
+    pub fn last_login_error(&self) -> Option<String> {
+        self.login_error
+            .lock()
+            .expect("login error is not poisoned")
+            .clone()
+    }
+
+    fn set_login_error(&self, error: Option<String>) {
+        *self
+            .login_error
+            .lock()
+            .expect("login error is not poisoned") = error;
     }
 
     /// Where state changes are reported, as [`ScanUpdate::Session`].
@@ -397,7 +415,11 @@ impl ScanSession {
             .expect("login info is not poisoned")
             .cookie_names
             .clear();
-        self.authenticate(scope, start_urls).await?;
+        if let Err(why) = self.authenticate(scope, start_urls).await {
+            self.set_login_error(Some(why.clone()));
+            return Err(why);
+        }
+        self.set_login_error(None);
         self.generation.fetch_add(1, Ordering::SeqCst);
         if !matches!(self.method, LoginMethod::None) {
             self.set_state(SessionState::LoggedIn);
@@ -702,8 +724,13 @@ impl ScanSession {
         }
         let resend = if self.is_logged_in().await {
             // Alive now, but a logged-out answer to a request sent before another worker logged
-            // in again is stale: send it with the new session.
-            suspicious && self.generation.load(Ordering::SeqCst) != generation
+            // in again is stale: send it with the new session. That worker may still be checking
+            // its new login (whose cookie made this check pass), so wait for any re-login in
+            // progress before comparing generations. The lock is free unless one is running.
+            suspicious && {
+                drop(self.relogin.lock().await);
+                self.generation.load(Ordering::SeqCst) != generation
+            }
         } else {
             self.recover(generation).await
         };
@@ -738,17 +765,33 @@ impl ScanSession {
             LoginMethod::Credentials { .. } | LoginMethod::Recorded(_)
         );
         let Some((scope, start_urls)) = target.filter(|_| can_relogin) else {
+            let why = if can_relogin {
+                "the session check failed and the scan never logged in, so it cannot log in again"
+            } else {
+                "the session check failed and this login method cannot log in again"
+            };
+            self.set_login_error(Some(why.to_string()));
             self.lose();
             return false;
         };
         self.set_state(SessionState::Relogging);
         for _ in 0..MAX_RELOGIN_FAILURES {
-            if self.authenticate(&scope, &start_urls).await.is_ok() && self.is_logged_in().await {
-                self.generation.fetch_add(1, Ordering::SeqCst);
-                self.set_state(SessionState::LoggedIn);
-                return true;
+            let outcome = match self.authenticate(&scope, &start_urls).await {
+                Ok(()) if self.is_logged_in().await => Ok(()),
+                Ok(()) => Err("logged in again, but the session check still fails".to_string()),
+                Err(why) => Err(why),
+            };
+            match outcome {
+                Ok(()) => {
+                    self.set_login_error(None);
+                    self.generation.fetch_add(1, Ordering::SeqCst);
+                    self.set_state(SessionState::LoggedIn);
+                    return true;
+                }
+                Err(why) => self.set_login_error(Some(why)),
             }
         }
+        // The last attempt's error stays as the reason.
         self.lose();
         false
     }

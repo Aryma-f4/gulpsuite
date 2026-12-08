@@ -560,6 +560,86 @@ mod scan_session {
         assert_eq!(fixture.logins.load(Ordering::SeqCst), 2);
     }
 
+    /// Polls `ready` until it holds; fails the test after ten seconds.
+    async fn wait_until(what: &str, ready: impl Fn() -> bool) {
+        for _ in 0..2000 {
+            if ready() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    /// Worker B's logged-out answer arrives while worker A is still verifying its re-login: the
+    /// new cookie is already in the jar (so B's own check passes) but the session has not been
+    /// declared renewed yet. B must still send its request again, and nobody logs in twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stale_answer_during_another_workers_relogin_is_resent() {
+        let fixture = start_login_origin();
+        let port = fixture.port;
+        let holds = fixture.holds.clone();
+        let login = format!("http://127.0.0.1:{port}/login");
+        let (session, _) = session_for(credentials(Some(login), "s3cret"));
+        session
+            .login(&Scope::for_host("127.0.0.1"), &[])
+            .await
+            .unwrap();
+        let profile = format!("http://127.0.0.1:{port}/profile");
+        session
+            .learn_check(std::slice::from_ref(&profile))
+            .await
+            .expect("a check");
+        let session = std::sync::Arc::new(session);
+        outside_get(port, "/logout").await;
+
+        // B's request goes out with the dead session; its 302 is stalled.
+        holds.hold_account();
+        let b = {
+            let session = session.clone();
+            tokio::spawn(async move {
+                session
+                    .send("127.0.0.1", port, &get(port, "/account"), false, 10_000)
+                    .await
+                    .unwrap()
+                    .1
+            })
+        };
+        wait_until("B's request", || holds.accounts() == 1).await;
+
+        // A finds the loss and logs in again; its verification check (the first `/profile` with
+        // a live session) is stalled, so the re-login is not finished.
+        holds.hold_next_profile();
+        let a = {
+            let session = session.clone();
+            tokio::spawn(async move {
+                session
+                    .send("127.0.0.1", port, &get(port, "/home"), false, 10_000)
+                    .await
+                    .unwrap()
+                    .1
+            })
+        };
+        wait_until("A's verification", || holds.profile_held()).await;
+        let profiles = holds.valid_profiles();
+
+        // Now B's stale 302 arrives and B's check runs with A's new cookie.
+        holds.release_account();
+        wait_until("B's check", || holds.valid_profiles() == profiles + 1).await;
+        let mut b = b;
+        let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut b).await;
+        if let Ok(body) = early {
+            panic!("B returned before A's re-login finished: {}", body.unwrap());
+        }
+        holds.release_profile();
+
+        let b = b.await.unwrap();
+        assert!(b.contains("Account of alice"), "{b}");
+        let a = a.await.unwrap();
+        assert!(a.contains("Welcome alice"), "{a}");
+        assert_eq!(fixture.logins.load(Ordering::SeqCst), 2);
+    }
+
     #[tokio::test]
     async fn current_session_loss_pauses() {
         let fixture = start_login_origin();
@@ -606,6 +686,8 @@ mod scan_session {
         assert_eq!(session.state(), SessionState::Lost);
         assert!(gate.is_paused());
         assert_eq!(fixture.logins.load(Ordering::SeqCst), 1);
+        let why = session.last_login_error().expect("a reason for the loss");
+        assert!(why.contains("cannot log in again"), "{why}");
         assert!(rx
             .try_iter()
             .any(|u| matches!(u, ScanUpdate::Session(SessionState::Lost))));
@@ -629,6 +711,8 @@ mod scan_session {
         assert_eq!(fixture.logins.load(Ordering::SeqCst), 1);
         // The first login plus three failed re-logins, then nothing more.
         assert_eq!(fixture.login_attempts.load(Ordering::SeqCst), 4);
+        let why = session.last_login_error().expect("the last re-login error");
+        assert!(why.contains("still shows a login form"), "{why}");
     }
 
     #[tokio::test]
