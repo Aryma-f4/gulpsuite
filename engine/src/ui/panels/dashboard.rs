@@ -848,6 +848,14 @@ fn session_text(scanner: &super::scanner::ScannerPanel) -> String {
     if let Some(why) = &scanner.login_error {
         return format!("Login failed: {why}");
     }
+    let renew_error = scanner
+        .renew_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let (SessionState::Lost, Some(why)) = (scanner.session_state, renew_error) {
+        return format!("Lost (paused): {why}");
+    }
     match scanner.session_state {
         SessionState::LoggedIn => "Logged in",
         SessionState::Relogging => "Re-logging in",
@@ -855,6 +863,11 @@ fn session_text(scanner: &super::scanner::ScannerPanel) -> String {
         SessionState::NotUsed => "Not used",
     }
     .to_string()
+}
+
+/// True for the scan task whose scan owns the session shown on the Summary.
+fn owns_session(app: &App, task: &Task) -> bool {
+    task.kind == TaskKind::Scan && app.panels.scanner.session_task == Some(task.id)
 }
 
 /// The banner over the Summary while the scan waits for the user to log in again.
@@ -875,25 +888,40 @@ fn session_lost_banner(app: &mut App, ui: &mut Ui) {
                     resume_lost_session(app);
                 }
             });
+            let why = app
+                .panels
+                .scanner
+                .renew_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(why) = why {
+                ui.label(format!("Could not log in again: {why}"));
+            }
         });
 }
 
 /// Resumes a scan that paused on a lost session: logs in again first (the browser session copies
 /// the proxy's cookies once more), because the next check would otherwise pause the scan at once.
-/// The login runs on the runtime, so the window stays responsive.
+/// The login runs on the runtime, so the window stays responsive. The gate only opens once the
+/// login worked; otherwise the scan stays paused and the reason is shown.
 fn resume_lost_session(app: &mut App) {
     let gate = app.panels.scanner.pause_gate.clone();
-    match app.panels.scanner.session.clone() {
-        Some(session) => {
-            app.runtime_handle().spawn(async move {
-                // A failed login surfaces when the next check loses the session again.
-                let _ = session.renew().await;
+    let Some(session) = app.panels.scanner.session.clone() else {
+        gate.resume();
+        return;
+    };
+    let reason = app.panels.scanner.renew_error.clone();
+    app.runtime_handle().spawn(async move {
+        match session.renew().await {
+            Ok(()) => {
+                *reason.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 gate.resume();
-            });
+            }
+            Err(why) => *reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(why),
         }
-        None => gate.resume(),
-    }
-    app.status = "Resuming the scan".into();
+    });
+    app.status = "Logging in again before resuming the scan".into();
 }
 
 fn summary(app: &mut App, ui: &mut Ui, task: &Task) {
@@ -911,7 +939,7 @@ fn summary(app: &mut App, ui: &mut Ui, task: &Task) {
         outer_margin: egui::Margin::symmetric(0, 8),
         shadow: egui::Shadow::NONE,
     };
-    if task.kind == TaskKind::Scan
+    if owns_session(app, task)
         && app.panels.scanner.session_state == crate::scanner::session::SessionState::Lost
     {
         session_lost_banner(app, ui);
@@ -978,7 +1006,7 @@ fn summary(app: &mut App, ui: &mut Ui, task: &Task) {
                     ui.label(egui::RichText::new("Configuration:").strong());
                     ui.label(&task.configuration);
                     ui.end_row();
-                    if task.kind == TaskKind::Scan {
+                    if owns_session(app, task) {
                         ui.label(egui::RichText::new("Session:").strong());
                         ui.label(session_text(&app.panels.scanner));
                         ui.end_row();
@@ -2139,7 +2167,7 @@ fn audit_log(app: &mut App, ui: &mut Ui, task: &Task) {
     }
 }
 
-fn apply_command(app: &mut App, command: DashboardCommand) {
+pub fn apply_command(app: &mut App, command: DashboardCommand) {
     match command {
         DashboardCommand::NewScan => {
             if app.panels.scanner.seed == "http://127.0.0.1:8080/" {
@@ -2242,7 +2270,15 @@ fn apply_command(app: &mut App, command: DashboardCommand) {
                             app.panels.scanner.seed = scope.clone();
                             app.panels.scanner.urls_to_scan = scope;
                         }
-                        app.panels.scanner.pause_gate.resume();
+                        if app.panels.scanner.session_state
+                            == crate::scanner::session::SessionState::Lost
+                            && app.panels.scanner.session_task == Some(id)
+                        {
+                            // The session must be renewed before the scan may run again.
+                            resume_lost_session(app);
+                        } else {
+                            app.panels.scanner.pause_gate.resume();
+                        }
                         // A live scan that was merely paused is unblocked above; only restart when
                         // there is no live scan left to resume.
                         if !(app.panels.scanner.running && app.scanner_updates.is_some()) {
@@ -2281,6 +2317,9 @@ fn apply_command(app: &mut App, command: DashboardCommand) {
                     .is_some_and(|task| task.kind == TaskKind::Scan)
                 {
                     app.panels.scanner.running = false;
+                    app.panels.scanner.session_state =
+                        crate::scanner::session::SessionState::NotUsed;
+                    app.panels.scanner.session = None;
                     // A paused scan is blocked on the gate; release it so the thread can wind down.
                     app.panels.scanner.pause_gate.resume();
                 }

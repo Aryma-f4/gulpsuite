@@ -1380,6 +1380,9 @@ impl App {
                 self.panels.scanner.findings = findings;
                 self.panels.scanner.pages = pages;
                 self.panels.scanner.running = false;
+                // A finished scan has no session left to renew; the login failure stays.
+                self.panels.scanner.session_state = crate::scanner::session::SessionState::NotUsed;
+                self.panels.scanner.session = None;
                 self.panels.scanner.progress = format!("Scan finished: {count} issue(s)");
                 self.status = format!("Scan finished: {count} issue(s)");
                 self.scanner_updates = None;

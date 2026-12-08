@@ -2131,47 +2131,12 @@ fn static_headers_build_static_method() {
 }
 
 #[test]
-fn legacy_credentials_migrate_to_credentials_mode() {
-    use gulpsuite::scanner::session::LoginMethod;
-    use gulpsuite::ui::panels::scanner::LoginMode;
-    let mut h = harness(false, 1440.0);
-    let panel = &mut h.state_mut().panels.scanner;
-    // A launcher saved before the login methods existed.
-    let saved = r#"{
-        "seed": "http://127.0.0.1:8080/",
-        "use_login_credentials": true,
-        "use_recorded_logins": false,
-        "login_credentials": [
-            {"label": "Admin login", "username": "alice", "password": "s3cret"},
-            {"label": "Other", "username": "bob", "password": "x"}
-        ],
-        "recorded_logins": []
-    }"#;
-    panel.migrate_legacy_login(saved);
-    assert_eq!(panel.login_mode, LoginMode::Credentials);
-    match panel.login_method(&[]) {
-        LoginMethod::Credentials { login_url, username, password } => {
-            assert_eq!(login_url, None);
-            assert_eq!(username, "alice");
-            assert_eq!(password, "s3cret");
-        }
-        _ => panic!("legacy credentials become the credentials method"),
-    }
-
-    // Credentials that were saved but switched off stay off.
-    let mut off = harness(false, 1440.0);
-    off.state_mut().panels.scanner.migrate_legacy_login(
-        r#"{"use_login_credentials": false, "login_credentials": [{"username": "alice", "password": "p"}]}"#,
-    );
-    assert_eq!(off.state().panels.scanner.login_mode, LoginMode::None);
-}
-
-#[test]
 fn lost_session_shows_banner_and_resume() {
     use gulpsuite::scanner::session::SessionState;
     let mut h = harness(false, 1440.0);
     let scan = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan).unwrap().id;
     h.state_mut().workspace.tasks.select(scan).unwrap();
+    h.state_mut().panels.scanner.session_task = Some(scan);
     h.run();
     assert!(
         h.query_by_label("Session lost. Log in again in the browser, then resume.").is_none(),
@@ -2194,4 +2159,99 @@ fn lost_session_shows_banner_and_resume() {
     h.state_mut().panels.scanner.login_error = Some("no login form".into());
     h.run();
     assert!(h.query_by_label("Login failed: no login form").is_some(), "the login failure stays on the Summary");
+}
+
+/// A session whose last login stored a target, so `renew()` can succeed (static headers need no
+/// network), or never logged in, so `renew()` fails.
+fn lost_scan(h: &mut Harness<'_, App>, logged_in_once: bool) -> TaskId {
+    use gulpsuite::scanner::session::{LoginMethod, ScanSession, SessionState};
+    let scan = h.state_mut().workspace.tasks.create(TaskKind::Scan, "5. Scan of live.test", "live.test", 3);
+    h.state_mut().workspace.tasks.start(scan).unwrap();
+    h.state_mut().workspace.tasks.pause(scan).unwrap();
+    let gate = h.state().panels.scanner.pause_gate.clone();
+    let proxy = (*h.state().proxy).clone();
+    let session = std::sync::Arc::new(ScanSession::new(
+        proxy,
+        LoginMethod::StaticHeaders(vec![("X-Token".into(), "t".into())]),
+        gate.clone(),
+    ));
+    if logged_in_once {
+        let scope = gulpsuite::scanner::Scope::for_host("a.test");
+        h.state().runtime_handle().block_on(session.login(&scope, &[])).unwrap();
+    }
+    let panel = &mut h.state_mut().panels.scanner;
+    panel.session = Some(session);
+    panel.session_task = Some(scan);
+    panel.session_state = SessionState::Lost;
+    // A live scan: its update channel is open (the sender is kept alive by leaking it).
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::mem::forget(tx);
+    panel.running = true;
+    h.state_mut().scanner_updates = Some(rx);
+    gate.pause();
+    h.state_mut().workspace.tasks.select(scan).unwrap();
+    scan
+}
+
+fn wait_until(h: &mut Harness<'_, App>, mut done: impl FnMut(&App) -> bool) -> bool {
+    for _ in 0..100 {
+        h.run_steps(3);
+        if done(h.state()) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn toolbar_resume_renews_the_session_before_the_gate_opens() {
+    // The command every Resume control sends, not just the banner button.
+    use gulpsuite::ui::panels::dashboard::{apply_command, DashboardCommand};
+    let mut h = harness(false, 1440.0);
+    let scan = lost_scan(&mut h, false);
+    apply_command(h.state_mut(), DashboardCommand::Resume(scan));
+    h.run_steps(3);
+    // The scan never logged in, so renewing fails: it stays paused and says why.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    h.run_steps(3);
+    let panel = &h.state().panels.scanner;
+    assert!(panel.pause_gate.is_paused(), "a failed renewal keeps the scan paused");
+    assert_eq!(panel.session_state, gulpsuite::scanner::session::SessionState::Lost);
+    assert!(h.query_by_label_contains("Lost (paused): the scan never logged in").is_some());
+    assert!(h.query_by_label_contains("Could not log in again").is_some());
+}
+
+#[test]
+fn resume_opens_the_gate_once_the_session_is_renewed() {
+    use gulpsuite::ui::panels::dashboard::{apply_command, DashboardCommand};
+    let mut h = harness(false, 1440.0);
+    let scan = lost_scan(&mut h, true);
+    apply_command(h.state_mut(), DashboardCommand::Resume(scan));
+    assert!(wait_until(&mut h, |app| !app.panels.scanner.pause_gate.is_paused()));
+}
+
+#[test]
+fn only_the_scan_that_owns_the_session_shows_it() {
+    use gulpsuite::scanner::session::SessionState;
+    let mut h = harness(false, 1440.0);
+    let owner = lost_scan(&mut h, true);
+    let other = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan && t.id != owner).unwrap().id;
+    let banner = "Session lost. Log in again in the browser, then resume.";
+    h.state_mut().workspace.tasks.select(other).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label(banner).is_none(), "another scan task shows no banner");
+    assert!(h.query_by_label("Session:").is_none(), "nor a Session row");
+    h.state_mut().workspace.tasks.select(owner).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label(banner).is_some());
+
+    // The scan finishes: no banner, no live session.
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.state_mut().scanner_updates = Some(rx);
+    tx.send(gulpsuite::ui::panels::scanner::ScanUpdate::Done { findings: vec![], pages: vec![] }).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().panels.scanner.session_state, SessionState::NotUsed);
+    assert!(h.state().panels.scanner.session.is_none());
+    assert!(h.query_by_label(banner).is_none());
 }

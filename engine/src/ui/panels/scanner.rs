@@ -718,24 +718,6 @@ pub enum LoginMode {
     StaticHeaders,
 }
 
-/// The login settings of a launcher saved before the login methods existed: a checkbox and a list
-/// of credentials. Read from the old JSON by [`ScannerPanel::migrate_legacy_login`].
-#[derive(Default, serde::Deserialize)]
-struct LegacyLogin {
-    #[serde(default)]
-    use_login_credentials: bool,
-    #[serde(default)]
-    login_credentials: Vec<LegacyCredential>,
-}
-
-#[derive(serde::Deserialize)]
-struct LegacyCredential {
-    #[serde(default)]
-    username: String,
-    #[serde(default)]
-    password: String,
-}
-
 /// A saved recording as the replayer's, for the scan session to play.
 fn recording_of(saved: &crate::project::SavedRecording) -> crate::replay::Recording {
     crate::replay::Recording {
@@ -990,6 +972,11 @@ pub struct ScannerPanel {
     pub session: Option<Arc<crate::scanner::session::ScanSession>>,
     /// Why the running (or last) scan's login failed, kept after the scan ends.
     pub login_error: Option<String>,
+    /// The task that owns the live (or last) scan's session: only its Summary shows the session.
+    pub session_task: Option<crate::workspace::TaskId>,
+    /// Why renewing the session on Resume failed; written by the renewing task, shown on the
+    /// Summary and banner, cleared when a renewal succeeds or a scan starts.
+    pub renew_error: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl ScannerPanel {
@@ -1022,24 +1009,6 @@ impl ScannerPanel {
                     .filter(|(name, _)| !name.is_empty())
                     .collect(),
             ),
-        }
-    }
-
-    /// Reads the login settings of a launcher saved before the login methods: a launcher that
-    /// used login credentials logs in with its first credential. Anything else is left alone.
-    pub fn migrate_legacy_login(&mut self, saved_json: &str) {
-        let Ok(legacy) = serde_json::from_str::<LegacyLogin>(saved_json) else {
-            return;
-        };
-        if let Some(first) = legacy
-            .login_credentials
-            .into_iter()
-            .next()
-            .filter(|_| legacy.use_login_credentials)
-        {
-            self.login_mode = LoginMode::Credentials;
-            self.login_username = first.username;
-            self.login_password = first.password;
         }
     }
 
@@ -1132,6 +1101,8 @@ impl Default for ScannerPanel {
             session_check_regex: false,
             session: None,
             login_error: None,
+            session_task: None,
+            renew_error: Arc::new(std::sync::Mutex::new(None)),
             resource_pool_mode: 0,
             resource_pool_name: "Default resource pool".into(),
             resource_pool_concurrency: 10,
@@ -3859,6 +3830,11 @@ pub(crate) fn start(app: &mut App) {
     app.panels.scanner.live_counters = Counters::default();
     app.panels.scanner.session_state = crate::scanner::session::SessionState::NotUsed;
     app.panels.scanner.login_error = None;
+    *app.panels
+        .scanner
+        .renew_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
     app.panels.scanner.audit_items.clear();
     app.panels.scanner.running = true;
     app.panels.scanner.completed_steps = 0;
@@ -3867,6 +3843,7 @@ pub(crate) fn start(app: &mut App) {
     app.status = format!("Scanning {seed}");
     let task_id = app.workspace_adapter.begin_scan(&mut app.workspace, &seed);
     let _ = app.workspace.tasks.select(task_id);
+    app.panels.scanner.session_task = Some(task_id);
     if let Some(task) = app.workspace.tasks.get_mut(task_id) {
         task.configuration = format!(
             "{} - {}",
