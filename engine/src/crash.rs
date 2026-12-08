@@ -77,17 +77,23 @@ pub fn redact(text: &str) -> String {
         .replace_all(&out, REDACTED)
         .into_owned();
     // Runs of 24+ hex/base64 characters. `/` is part of the base64 alphabet but also separates
-    // path segments, so a run containing `/` is only redacted when it looks like base64 (has a
-    // digit, an uppercase and a lowercase letter); plain lowercase paths such as
-    // `engine/src/ui/panels/intruder` survive. Runs without `/` are always redacted.
+    // path segments. A run containing `/` is redacted whole when it looks like base64 (has a
+    // digit, an uppercase and a lowercase letter); otherwise each `/`-separated segment is
+    // judged on its own and redacted when it has 24+ characters. Paths made of short segments,
+    // such as `engine/src/ui/panels/intruder`, survive.
     regex(&TOKEN, r"[A-Za-z0-9+/]{24,}={0,2}")
         .replace_all(&out, |caps: &regex::Captures| {
             let run = &caps[0];
-            let path_like = run.contains('/')
-                && !(run.chars().any(|c| c.is_ascii_digit())
-                    && run.chars().any(|c| c.is_ascii_uppercase())
-                    && run.chars().any(|c| c.is_ascii_lowercase()));
-            if path_like { run.to_string() } else { REDACTED.to_string() }
+            let base64_like = run.chars().any(|c| c.is_ascii_digit())
+                && run.chars().any(|c| c.is_ascii_uppercase())
+                && run.chars().any(|c| c.is_ascii_lowercase());
+            if base64_like {
+                return REDACTED.to_string();
+            }
+            run.split('/')
+                .map(|seg| if seg.chars().count() >= 24 { REDACTED } else { seg })
+                .collect::<Vec<_>>()
+                .join("/")
         })
         .into_owned()
 }
@@ -660,6 +666,16 @@ mod tests {
             redact("k=QWxhZGRpbjpvcGVuIHNlc2FtZQ/QWxhZGRpbjpvcGVuIHNlc2FtZQ9=="),
             "k=<redacted>"
         );
+    }
+
+    #[test]
+    fn hex_segment_in_slashed_run_is_redacted() {
+        assert_eq!(
+            redact("GET /v1/tokens/0123456789abcdef0123456789abcdef ok"),
+            "GET /v1/tokens/<redacted> ok"
+        );
+        assert_eq!(redact("/rustc/0123456789abcdef0123456789abcdef0123/library/x.rs"), "/rustc/<redacted>/library/x.rs");
+        assert_eq!(redact("k=abcdefghijklmnopqrstuvwxyz/abcdefghijklmnopqrstuvwxyz"), "k=<redacted>/<redacted>");
     }
 
     #[test]
