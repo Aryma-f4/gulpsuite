@@ -38,6 +38,7 @@ Designed for bug bounty hunters, penetration testers, red teams, and AppSec engi
 ## What's New (Unreleased)
 
 - **Logged-in scans** ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)): scan as a signed-in user with the browser's current session, a username and password, a recorded login, or a token header. The scan checks its session as it goes, logs in again when it can, pauses when it cannot, and never requests logout links. See [Logged-in scans](docs/logged-in-scans.md).
+- **JavaScript crawl** ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)): scans crawl single-page apps with the bundled headless Chromium. It clicks and fills forms with safe values, audits the app's XHR and `fetch` calls with their real method and body, stays in scope, and never clicks logout or destructive controls. The new **Crawl paths** tab shows every path it took. If the browser cannot start, the scan falls back to the HTTP crawl. See [Browser crawl](docs/vulnerability-classes.md#browser-crawl-javascript).
 
 See the [Unreleased changelog](CHANGELOG.md#unreleased).
 
