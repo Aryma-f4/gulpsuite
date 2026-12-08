@@ -42,7 +42,7 @@ const FILL_JS: &str = r#"(selector) => {
     const proto = field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     Object.getOwnPropertyDescriptor(proto, 'value').set.call(field, value);
   };
-  const text = new Set(['', 'text', 'search', 'password', 'tel', 'textarea']);
+  const text = new Set(['text', 'search', 'password', 'tel', 'textarea']);
   const radioGroups = new Set();
   for (const field of fields) {
     if (field.disabled || field.readOnly) continue;
@@ -50,6 +50,9 @@ const FILL_JS: &str = r#"(selector) => {
     if (field instanceof HTMLSelectElement) {
       if (field.options.length === 0) continue;
       field.selectedIndex = 0;
+    } else if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)) {
+      // <object>, <output>, form-associated custom elements: no value setter of ours applies.
+      continue;
     } else if (type === 'checkbox') {
       field.checked = true;
     } else if (type === 'radio') {
@@ -80,15 +83,17 @@ const FILL_JS: &str = r#"(selector) => {
   return true;
 }"#;
 
-/// Words that mark a control as destructive or as spending money.
-const NEVER_CLICK_WORDS: [&str; 9] = [
-    "delete",
-    "remove",
+/// Stems of the words that mark a control as destructive or as spending money: the spec's
+/// `delete|remove|destroy|unsubscribe|deactivate|pay|purchase|checkout|buy` with a trailing
+/// `e` dropped, so `deletion`, `Removing` and `purchasing` match too.
+const NEVER_CLICK_STEMS: [&str; 9] = [
+    "delet",
+    "remov",
     "destroy",
-    "unsubscribe",
-    "deactivate",
+    "unsubscrib",
+    "deactivat",
     "pay",
-    "purchase",
+    "purchas",
     "checkout",
     "buy",
 ];
@@ -297,7 +302,9 @@ pub async fn click(b: &DevToolsBrowser, c: &Clickable) -> Result<(), String> {
 
 /// Fills a form with safe values — text `gulp`, email `test@example.com`, number `1`, the first
 /// `<select>` option, checkboxes ticked — submits it, and waits for the requests it causes to
-/// settle. Hidden, file and read-only fields keep their values. `Err` if the form is gone.
+/// settle. Hidden, file and read-only fields keep their values, and elements other than
+/// `<input>`, `<textarea>` and `<select>` (`<object>`, custom elements) are left alone. `Err` if
+/// the form is gone or the fill script throws.
 pub async fn fill_and_submit(b: &DevToolsBrowser, f: &FormInfo) -> Result<(), String> {
     let mut events = b.cdp.events();
     if call_with_selector(b, FILL_JS, &f.selector).await? != json!(true) {
@@ -314,36 +321,20 @@ pub async fn fill_and_submit(b: &DevToolsBrowser, f: &FormInfo) -> Result<(), St
 /// spend money. `attrs` is its text, `id`, `name`, `class`, `href`, `aria-label` and `title`
 /// joined together.
 ///
-/// It matches the logout pattern ([`is_logout_text`]), or one of `delete`, `remove`, `destroy`,
-/// `unsubscribe`, `deactivate`, `pay`, `purchase`, `checkout`, `buy` as a whole word, ignoring
-/// case. Words are split at anything that is not a letter or digit and at a lower-to-upper case
-/// change, so `deleteAccount`, `btn-buy` and `REMOVE_ITEM` match while `buyer`, `display` and
-/// `payload` do not.
+/// It matches the logout pattern ([`is_logout_text`]); or, anywhere and ignoring case, one of
+/// `delet`, `remov`, `destroy`, `unsubscrib`, `deactivat`, `pay`, `purchas`, `checkout`, `buy`
+/// (the spec's words with a trailing `e` dropped); or `check out`, `check-out` or `check_out` (a
+/// run of whitespace counts as one space). Matching inside longer words is deliberate: `payment`,
+/// `deletion` and `Unsubscribed` must match, and a false positive (`payload`, `buyer`) only costs
+/// coverage, while a miss could pay for or delete something on the target.
 pub fn never_click(attrs: &str) -> bool {
+    let lower = attrs.to_lowercase();
+    let spaced = lower.split_whitespace().collect::<Vec<_>>().join(" ");
     is_logout_text(attrs)
-        || words(attrs).any(|word| NEVER_CLICK_WORDS.contains(&word.to_lowercase().as_str()))
-}
-
-/// Splits text into words at non-alphanumeric characters and camelCase boundaries.
-fn words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .flat_map(|run| {
-            let mut parts = Vec::new();
-            let mut start = 0;
-            let mut previous: Option<char> = None;
-            for (at, c) in run.char_indices() {
-                if c.is_uppercase()
-                    && previous.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit())
-                {
-                    parts.push(&run[start..at]);
-                    start = at;
-                }
-                previous = Some(c);
-            }
-            parts.push(&run[start..]);
-            parts
-        })
-        .filter(|word| !word.is_empty())
+        || NEVER_CLICK_STEMS.iter().any(|word| lower.contains(word))
+        || ["check out", "check-out", "check_out"]
+            .iter()
+            .any(|split| spaced.contains(split))
 }
 
 /// A hash of a page's state that ignores order and repeats: two snapshots with the same links
@@ -403,17 +394,20 @@ mod tests {
             "REMOVE_ITEM",
             "Checkout",
             "onPay",
+            "Proceed to payment",
+            r#"href="/payments/new""#,
+            "Complete purchases",
+            "Confirm deletion",
+            "Unsubscribed",
+            "Removing…",
+            "Stop purchasing",
+            r#"id="CheckOut""#,
+            "Check out",
+            "check-out",
         ] {
             assert!(never_click(attrs), "{attrs}");
         }
-        for attrs in [
-            "Search",
-            "Next page",
-            "buyer guide",
-            "display",
-            "payload",
-            "Catalog",
-        ] {
+        for attrs in ["Search", "Next page", "Catalog", "Check our prices"] {
             assert!(!never_click(attrs), "{attrs}");
         }
     }

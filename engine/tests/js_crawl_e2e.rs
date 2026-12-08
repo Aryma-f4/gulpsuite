@@ -14,6 +14,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const SPA: &str = r##"<!doctype html><html><head><title>spa</title></head><body>
 <div id="app"></div>
 <script>
+// A form-associated custom element that looks like a text field, as some UI kits make them.
+customElements.define('gulp-field', class extends HTMLElement {
+  static formAssociated = true;
+  constructor() { super(); this.attachInternals(); }
+  get name() { return this.getAttribute('name'); }
+  get type() { return 'text'; }
+});
 const app = document.getElementById('app');
 app.innerHTML = `
   <nav><a href="/js-link">JS link</a> <a href="#top">Top</a></nav>
@@ -26,6 +33,8 @@ app.innerHTML = `
     <input type="number" name="n">
     <select name="s"><option value="first">First</option><option value="second">Second</option></select>
     <input type="checkbox" name="c" value="ticked">
+    <object name="o"></object>
+    <gulp-field name="custom"></gulp-field>
     <button type="submit">Go</button>
   </form>`;
 document.getElementById('more').addEventListener('click', () => {
