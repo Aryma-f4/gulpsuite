@@ -365,6 +365,7 @@ pub async fn audit_address_insertion_points(
         crate::scanner::crawler::injection_points(url, &baseline.body, &profile.insertion_points),
         &ctx.session.session_cookie_names(),
         &ctx.session.login_targets(),
+        &ctx.session.login_fields(),
     );
     if let Some(cap) = profile.max_points_per_page {
         points.truncate(cap);
@@ -838,9 +839,9 @@ pub async fn audit_one_address(
     )));
 
     // A baseline we can diff every probe against. Without it there is nothing to audit. The login
-    // page and the URL its form submits to are never audited: probing them would log in or out.
+    // page is never audited; the login fields sent to its form's action are filtered instead.
     let baseline_request = crate::scanner::active::InjectionPoint::baseline_request(url)
-        .filter(|_| !ctx.session.is_login_target(url));
+        .filter(|_| !ctx.session.is_login_page(url));
     let Some((b_host, b_port, b_tls, b_raw)) = baseline_request else {
         let _ = ctx.tx.send(ScanUpdate::AuditItem(audit_item_update(
             url, 0, 0, rules_total, 0, 0, 0, AuditStatus::Skipped, Vec::new(),

@@ -4065,10 +4065,10 @@ pub(crate) fn start(app: &mut App) {
                         Vec::new(),
                     )));
 
-                    // The login page and the URL its form submits to are never audited.
+                    // The login page is never audited (the login fields sent elsewhere are filtered).
                     let baseline_request =
                         crate::scanner::active::InjectionPoint::baseline_request(url)
-                            .filter(|_| !session.is_login_target(url));
+                            .filter(|_| !session.is_login_page(url));
                     let Some((host, port, tls, raw)) = baseline_request else {
                         let _ = tx.send(ScanUpdate::AuditItem(crate::scanner::audit_item_update(
                             url,

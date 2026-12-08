@@ -13,6 +13,8 @@
 //!   (`Account of alice`); both answer `302 /login` without a valid `sid`. [`Holds`] can stall
 //!   their replies so a test can line up two workers deterministically.
 //! * `GET /news` is a public page whose header carries the login form, as many sites do.
+//! * `GET /?q=...` is a public search page that reflects `q` unescaped and also carries the login
+//!   form (useful with a form that posts to `/`).
 //! * [`start_login_origin_posting_to`] serves the same site with a login form that posts to
 //!   another path: `GET /login` shows it and `POST <action>` logs in.
 
@@ -195,6 +197,26 @@ fn read_request(stream: &mut TcpStream) -> String {
     String::from_utf8_lossy(&data).to_string()
 }
 
+/// Minimal percent-decoding, enough for the payloads a scan sends.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn form_value(body: &str, name: &str) -> Option<String> {
     body.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
@@ -350,6 +372,14 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, shared: &Shared) {
             st.tokens.insert(token.clone());
             drop(st);
             let page = login_page(shared.action, &token, "<a href=\"/home\">Home</a>");
+            reply(&mut stream, "200 OK", "", &page);
+        }
+        ("GET", "/") => {
+            let token = st.fresh("csrf");
+            st.tokens.insert(token.clone());
+            drop(st);
+            let q = percent_decode(&form_value(query, "q").unwrap_or_default());
+            let page = login_page(shared.action, &token, &format!("<p>results for {q}</p>"));
             reply(&mut stream, "200 OK", "", &page);
         }
         ("GET", "/start") => {

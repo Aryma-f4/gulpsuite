@@ -825,4 +825,55 @@ mod scan_session {
             "only the login itself may post to the form's action"
         );
     }
+
+    #[tokio::test]
+    async fn a_page_the_login_form_posts_to_is_still_audited() {
+        // The login form posts to `/`, which is also a search page reflecting `q` unescaped.
+        let fixture = crate::common::login_fixture::start_login_origin_posting_to("/");
+        let port = fixture.port;
+        let login = format!("http://127.0.0.1:{port}/login");
+        let (session, proxy) = session_for(credentials(Some(login), "s3cret"));
+        let session = std::sync::Arc::new(session);
+        session
+            .login(&Scope::for_host("127.0.0.1"), &[])
+            .await
+            .unwrap();
+        assert_eq!(fixture.logins.load(Ordering::SeqCst), 1);
+
+        let gate = PauseGate::new();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let ctx = gulpsuite::scanner::AuditCtx {
+            proxy: &proxy,
+            session: &session,
+            pause_gate: &gate,
+            concurrency: 4,
+            delay_ms: 0,
+            tx: &tx,
+            markers: None,
+        };
+        let profile = gulpsuite::scanner::profile::ScanProfile::for_tier(
+            gulpsuite::scanner::profile::Tier::Balanced,
+        );
+        let checks = [gulpsuite::scanner::active::cross_site_scripting()];
+        let url = format!("http://127.0.0.1:{port}/?q=x");
+        let audit = gulpsuite::scanner::audit_one_address(&ctx, &url, &profile, &checks).await;
+
+        assert!(
+            audit
+                .findings
+                .iter()
+                .any(|f| f.parameter.as_deref() == Some("q")),
+            "the search parameter on `/` must still be audited, got {:?}",
+            audit
+                .findings
+                .iter()
+                .map(|f| (&f.name, &f.parameter))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            fixture.login_attempts.load(Ordering::SeqCst),
+            1,
+            "the login form's fields must not be fuzzed"
+        );
+    }
 }
