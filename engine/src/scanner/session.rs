@@ -486,10 +486,7 @@ impl ScanSession {
     async fn authenticate(&self, scope: &Scope, start_urls: &[String]) -> Result<(), String> {
         match &self.method {
             LoginMethod::None | LoginMethod::StaticHeaders(_) => Ok(()),
-            LoginMethod::CurrentSession => {
-                self.copy_proxy_cookies(scope);
-                Ok(())
-            }
+            LoginMethod::CurrentSession => self.copy_proxy_cookies(scope, start_urls),
             LoginMethod::Credentials {
                 login_url,
                 username,
@@ -593,11 +590,30 @@ impl ScanSession {
         self.note_names(&names);
     }
 
-    fn copy_proxy_cookies(&self, scope: &Scope) {
+    /// Copies the proxy's cookies for the scan's hosts into the scan's jar: a cookie whose domain
+    /// matches a host in the scope or a start URL's host (one for `example.com` also serves
+    /// `www.example.com`), and, with subdomains in scope, one an in-scope subdomain set. The
+    /// scope's paths do not filter cookies, which are mostly set for `/`. Fails when nothing is
+    /// copied: the scan would otherwise run logged out without saying so.
+    fn copy_proxy_cookies(&self, scope: &Scope, start_urls: &[String]) -> Result<(), String> {
+        let mut targets: Vec<String> = scope.hosts.clone();
+        targets.extend(
+            start_urls
+                .iter()
+                .filter_map(|url| crate::scanner::split(url))
+                .map(|(host, _)| host.to_ascii_lowercase()),
+        );
         let mut names = Vec::new();
         for cookie in self.proxy.cookies().all() {
-            let host = cookie.domain.trim_start_matches('.').to_string();
-            if !scope.allows(&format!("http://{host}/")) {
+            let host = cookie.domain.trim_start_matches('.').to_ascii_lowercase();
+            let serves = |target: &String| {
+                scope.allows_host(target)
+                    && (crate::cookies::Cookie::domain_matches(&host, target)
+                        || (scope.include_subdomains
+                            && host.ends_with(&format!(".{target}"))
+                            && scope.allows_host(&host)))
+            };
+            if !targets.iter().any(serves) {
                 continue;
             }
             let mut header = format!("{}={}; Path={}", cookie.name, cookie.value, cookie.path);
@@ -617,10 +633,22 @@ impl ScanSession {
                 names.push(cookie.name);
             }
         }
+        if names.is_empty() {
+            let host = start_urls
+                .iter()
+                .find_map(|url| crate::scanner::split(url))
+                .map(|(host, _)| host)
+                .or_else(|| scope.hosts.first().cloned())
+                .unwrap_or_else(|| "the scan's hosts".to_string());
+            return Err(format!(
+                "No cookies for {host} in the proxy. Log in with Gulpsuite's browser first."
+            ));
+        }
         self.info
             .lock()
             .expect("login info is not poisoned")
             .cookie_names = names;
+        Ok(())
     }
 
     /// Fetches `url` (or submits `form` to it) and follows up to [`MAX_REDIRECTS`] redirects,
@@ -1216,6 +1244,84 @@ mod tests {
     fn session(method: LoginMethod) -> ScanSession {
         let (proxy, _events) = Proxy::new();
         ScanSession::new(proxy, method, PauseGate::new())
+    }
+
+    /// A browser-session scan whose proxy holds `cookies`, each a host and a `Set-Cookie` value.
+    fn browser_session_with(cookies: &[(&str, &str)]) -> ScanSession {
+        let s = session(LoginMethod::CurrentSession);
+        for (host, header) in cookies {
+            s.proxy.cookies().store(host, header);
+        }
+        s
+    }
+
+    /// Logs in, the way the scan does before its crawl.
+    fn log_in(s: &ScanSession, scope: &Scope, start_urls: &[&str]) -> Result<(), String> {
+        let start_urls: Vec<String> = start_urls.iter().map(|url| url.to_string()).collect();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(s.login(scope, &start_urls))
+    }
+
+    /// The `name=value` pairs in the scan's own jar, sorted.
+    fn scan_cookies(s: &ScanSession) -> Vec<String> {
+        let mut pairs: Vec<String> = s.jar().all().iter().map(|c| c.pair()).collect();
+        pairs.sort();
+        pairs
+    }
+
+    #[test]
+    fn the_browser_session_copies_a_parent_domain_cookie_for_a_www_scope() {
+        let s = browser_session_with(&[
+            ("example.test", "sid=1; Domain=example.test; Path=/"),
+            ("other.test", "elsewhere=1; Path=/"),
+        ]);
+        let scope = Scope::for_host("www.example.test");
+        log_in(&s, &scope, &["https://www.example.test/"]).unwrap();
+        assert_eq!(scan_cookies(&s), ["sid=1"]);
+        let request = "GET / HTTP/1.1\r\nHost: www.example.test\r\n\r\n";
+        assert!(s
+            .prepare(request, "www.example.test", true)
+            .contains("sid=1"));
+    }
+
+    #[test]
+    fn the_browser_session_ignores_the_scope_paths() {
+        let s = browser_session_with(&[("app.test", "sid=1; Path=/")]);
+        let scope = Scope::from_spec("app.test, /path:/api/", "", 3, 10);
+        log_in(&s, &scope, &["http://app.test/api/items"]).unwrap();
+        assert_eq!(scan_cookies(&s), ["sid=1"]);
+    }
+
+    #[test]
+    fn the_browser_session_copies_in_scope_subdomain_cookies_but_not_excluded_ones() {
+        let s = browser_session_with(&[
+            ("api.app.test", "token=1; Path=/"),
+            ("admin.app.test", "admin=1; Path=/"),
+            ("app.test.evil", "evil=1; Path=/"),
+        ]);
+        let scope = Scope::from_spec("app.test", "admin.app.test", 3, 10);
+        log_in(&s, &scope, &["http://app.test/"]).unwrap();
+        assert_eq!(scan_cookies(&s), ["token=1"]);
+    }
+
+    #[test]
+    fn the_browser_session_fails_without_a_cookie_for_the_scan() {
+        let message =
+            "No cookies for app.test in the proxy. Log in with Gulpsuite's browser first.";
+        let empty = session(LoginMethod::CurrentSession);
+        let scope = Scope::for_host("app.test");
+        assert_eq!(
+            log_in(&empty, &scope, &["http://app.test:8080/"]),
+            Err(message.to_string())
+        );
+        let elsewhere = browser_session_with(&[("other.test", "sid=1; Path=/")]);
+        assert_eq!(
+            log_in(&elsewhere, &scope, &["http://app.test:8080/"]),
+            Err(message.to_string())
+        );
     }
 
     #[test]

@@ -23,7 +23,9 @@ The scan logs in before the crawl. If the login fails, the scan stops before it 
 1. Open the built-in browser and log in to the site.
 2. Start the scan with **Use the browser's current session**.
 
-The scan copies the in-scope cookies the proxy has seen into its own jar. It cannot log in again by itself: if the session ends, the scan pauses until you log in again in the browser and resume.
+The scan copies into its own jar the cookies the proxy has seen for the scan's hosts: every cookie whose domain matches a host in the scope or a start URL's host (a cookie for `example.com` also counts for a `www.example.com` scope), and, when subdomains are in scope, cookies set by an in-scope subdomain. Paths in the scope do not filter cookies, and excluded hosts are left out. If the proxy holds no such cookie, the login fails with `No cookies for <host> in the proxy. Log in with Gulpsuite's browser first.` and the scan does not run.
+
+It cannot log in again by itself: if the session ends, the scan pauses until you log in again in the browser and resume.
 
 ### Username and password
 
