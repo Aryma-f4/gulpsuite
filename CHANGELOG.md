@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 ### Added
 - **Logged-in scans** ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)). The launcher's **Application login** step offers four ways to log in: the browser's current session, a username and password, a recorded login, or fixed headers such as a token or a `Cookie` header. The browser's current session uses the proxy's cookies for the scan's hosts, and the scan does not start without one. Each scan keeps its own cookies, so it never changes the session you browse with. See [Logged-in scans](docs/logged-in-scans.md).
@@ -19,7 +19,7 @@
 ## 0.2.9
 
 ### Changed
-- Fewer false positives from missing security headers ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)). Severities now follow Burp rather than ZAP: a missing Strict-Transport-Security header is Low, and missing Content-Security-Policy, X-Frame-Options, X-Content-Type-Options, Referrer-Policy and Permissions-Policy headers are informational. HSTS is reported only on HTTPS pages, since browsers ignore it over HTTP, and X-Frame-Options is not reported when the Content-Security-Policy sets `frame-ancestors`.
+- Fewer false positives from missing security headers ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)). Severities now follow Burp rather than stricter scanners: a missing Strict-Transport-Security header is Low, and missing Content-Security-Policy, X-Frame-Options, X-Content-Type-Options, Referrer-Policy and Permissions-Policy headers are informational. HSTS is reported only on HTTPS pages, since browsers ignore it over HTTP, and X-Frame-Options is not reported when the Content-Security-Policy sets `frame-ancestors`.
 - Cookie flags (`Secure`, `HttpOnly`, `SameSite`) are read from the cookie's attributes. A cookie whose name or value contains one of those words no longer hides a missing flag.
 - A manual **Do passive scan** reports host-wide issues once per site, like Live audit, instead of once per page.
 

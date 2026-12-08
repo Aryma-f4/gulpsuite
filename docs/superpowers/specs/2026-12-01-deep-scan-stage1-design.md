@@ -5,7 +5,7 @@ Status: approved design, awaiting spec review
 
 ## Background
 
-Other Burp-style suites built on the OWASP ZAP engine offer Lightweight, Fast, Balanced and Deep scan configurations, a live audit view, logged-in scans with a session guard, and a JavaScript crawl.
+Other Burp-style open-source suites offer Lightweight, Fast, Balanced and Deep scan configurations, a live audit view, logged-in scans with a session guard, and a JavaScript crawl.
 
 Such suites are typically AGPL-3.0; Gulpsuite is MIT Rust. No third-party code is copied or translated. Gulpsuite reimplements the behaviour natively in Rust on its own scanner, using only public descriptions of the desired behaviour.
 
