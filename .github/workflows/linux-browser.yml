@@ -3,17 +3,24 @@ name: Linux bundled browser
 # GitHub issue #5: on Ubuntu 23.10+ the bundled Chromium could not start, because AppArmor
 # restricts the unprivileged user namespaces its sandbox needs. This proves, on every change to
 # the browser launcher or the Linux packaging, that the installed package starts the bundled
-# Chromium with its sandbox on under that restriction.
+# Chromium with its sandbox on under that restriction, and that the JavaScript-aware scanner crawl
+# drives that same installed Chromium over DevTools.
 
 on:
   push:
     paths:
       - engine/src/browser.rs
+      - engine/src/cdp.rs
+      - engine/src/scanner/js_crawl/**
+      - engine/tests/js_crawl_e2e.rs
       - packaging/**
       - .github/workflows/linux-browser.yml
   pull_request:
     paths:
       - engine/src/browser.rs
+      - engine/src/cdp.rs
+      - engine/src/scanner/js_crawl/**
+      - engine/tests/js_crawl_e2e.rs
       - packaging/**
       - .github/workflows/linux-browser.yml
   workflow_dispatch:
@@ -81,6 +88,12 @@ jobs:
           sudo aa-status | grep -F gulpsuite-chromium
       - name: Smoke test the installed Chromium through the proxy (HTTP and HTTPS)
         run: xvfb-run -a python packaging/smoke.py --install-root /opt/gulpsuite --platform linux-x64 --engine-tests
+      - name: JavaScript crawl end to end with the installed Chromium
+        # Same installed browser and restriction as the smoke test above. The file's browser tests
+        # take a shared lock, so they run one Chromium at a time.
+        env:
+          GULPSUITE_TEST_CHROMIUM: /opt/gulpsuite/resources/chromium/chrome
+        run: cargo test --locked --release --manifest-path engine/Cargo.toml --test js_crawl_e2e -- --include-ignored --nocapture
       - name: Removing the package unloads the profile
         run: |
           sudo apt-get remove -y gulpsuite

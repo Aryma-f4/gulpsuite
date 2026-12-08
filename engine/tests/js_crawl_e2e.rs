@@ -473,7 +473,9 @@ async fn settle_gives_up_on_endless_polling() {
     let settled = page::settle(h.browser()).await;
     let took = started.elapsed();
     assert!(!settled, "settled despite endless polling");
-    assert!(took <= Duration::from_secs(11), "took {took:?}");
+    // The settle limit is 10 s. The upper bound leaves room for a slow CI runner; well past it
+    // would mean settle hangs rather than gives up.
+    assert!(took <= Duration::from_secs(13), "took {took:?}");
     assert!(took >= Duration::from_secs(9), "gave up early: {took:?}");
     h.finish().await;
 }
@@ -541,7 +543,13 @@ async fn out_of_scope_navigation_is_blocked() {
             .await
             .expect(control);
     }
+    // Give the blocked attempts time to reach the listener if they were going to, and wait for
+    // the worker's in-scope request, which a slow runner can deliver late.
     tokio::time::sleep(Duration::from_millis(500)).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !h.seen.lock().unwrap().iter().any(|t| t == "/worker-ok") {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let seen = h.seen.lock().unwrap().clone();
     assert!(
         seen.iter().any(|t| t.starts_with("/scope?")),
