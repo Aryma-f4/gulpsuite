@@ -232,7 +232,7 @@ impl ScanSession {
             }
             // Fetching a logout URL with the session would end it.
             let usable = scope.as_ref().is_none_or(|scope| scope.allows(url))
-                && !looks_like_logout(url)
+                && !is_logout_url(url)
                 && !tried.contains(&url);
             if !usable {
                 continue;
@@ -908,23 +908,84 @@ fn looks_like_login_path(path: &str) -> bool {
     WORDS.iter().any(|word| path.contains(word))
 }
 
-/// A URL whose path or query matches the logout pattern; such a page is never a check candidate.
-fn looks_like_logout(url: &str) -> bool {
-    const WORDS: [&str; 9] = [
-        "logout",
-        "log-out",
-        "signout",
-        "sign-out",
-        "logoff",
-        "log-off",
-        "signoff",
-        "endsession",
-        "end-session",
-    ];
+/// The logout pattern, matched case-insensitively.
+const LOGOUT_WORDS: [&str; 9] = [
+    "logout",
+    "log-out",
+    "signout",
+    "sign-out",
+    "logoff",
+    "log-off",
+    "signoff",
+    "endsession",
+    "end-session",
+];
+
+/// Names that mark a field as an anti-forgery token.
+const CSRF_WORDS: [&str; 5] = [
+    "csrf",
+    "xsrf",
+    "_token",
+    "authenticity_token",
+    "__requestverificationtoken",
+];
+
+/// A URL whose path or query matches the logout pattern (the host is not searched). Following
+/// such a link with the scan's session would end it.
+pub fn is_logout_url(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let tail = rest.find(['/', '?']).map_or("", |at| &rest[at..]);
-    let tail = tail.to_ascii_lowercase();
-    WORDS.iter().any(|word| tail.contains(word))
+    let tail = tail.split('#').next().unwrap_or("").to_ascii_lowercase();
+    LOGOUT_WORDS.iter().any(|word| tail.contains(word))
+}
+
+/// Link text or a label that matches the logout pattern ("Log out", "Sign-out", "LOGOUT"). Runs
+/// of whitespace read as a hyphen, and the match must start a word, so "catalog out" is not one.
+pub fn is_logout_text(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let lower = words.join("-").to_ascii_lowercase();
+    LOGOUT_WORDS.iter().any(|word| {
+        lower.match_indices(word).any(|(at, _)| {
+            lower[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|before| !before.is_ascii_alphanumeric())
+        })
+    })
+}
+
+/// A field name that carries an anti-forgery token, which a scan must not fuzz.
+pub fn is_csrf_field(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    CSRF_WORDS.iter().any(|word| lower.contains(word))
+}
+
+/// Compares two URLs ignoring a fragment and an empty trailing `?`.
+fn same_url(a: &str, b: &str) -> bool {
+    fn clean(url: &str) -> &str {
+        let url = url.split('#').next().unwrap_or("");
+        url.strip_suffix('?').unwrap_or(url)
+    }
+    clean(a) == clean(b)
+}
+
+/// Drops the insertion points a scan must leave alone: a session cookie (matched by exact name),
+/// an anti-forgery field, and any field of the login form itself (a POST to `login_url`).
+pub fn filter_session_points(
+    points: Vec<crate::scanner::active::InjectionPoint>,
+    session_cookie_names: &[String],
+    login_url: Option<&str>,
+) -> Vec<crate::scanner::active::InjectionPoint> {
+    use crate::scanner::active::InjectionMethod;
+    points
+        .into_iter()
+        .filter(|point| {
+            let session_cookie = session_cookie_names.iter().any(|name| *name == point.name);
+            let login_form = point.method == InjectionMethod::Form
+                && login_url.is_some_and(|login| same_url(&point.url, login));
+            !(session_cookie || is_csrf_field(&point.name) || login_form)
+        })
+        .collect()
 }
 
 /// Adds the names of the cookies a response sets to `names`.
@@ -951,6 +1012,55 @@ mod tests {
     fn session(method: LoginMethod) -> ScanSession {
         let (proxy, _events) = Proxy::new();
         ScanSession::new(proxy, method, PauseGate::new())
+    }
+
+    #[test]
+    fn logout_urls_are_recognised() {
+        for url in ["http://a.test/logout", "http://a.test/account/sign-out?x=1", "http://a.test/api/endSession", "/LogOff"] {
+            assert!(is_logout_url(url), "{url}");
+        }
+        for url in ["http://a.test/blog/logging-in-tips", "http://a.test/catalog", "http://logout.test/home"] {
+            assert!(!is_logout_url(url), "{url}");
+        }
+        assert!(is_logout_text("Log out"));
+        assert!(is_logout_text("Sign-Out"));
+        assert!(!is_logout_text("catalog out"));
+        assert!(!is_logout_text("Home"));
+    }
+
+    #[test]
+    fn csrf_fields_are_recognised() {
+        for name in ["csrf", "XSRF-TOKEN", "csrf_token", "authenticity_token", "__RequestVerificationToken", "form_token"] {
+            assert!(is_csrf_field(name), "{name}");
+        }
+        for name in ["q", "username", "id"] {
+            assert!(!is_csrf_field(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn session_cookie_is_not_an_insertion_point() {
+        use crate::scanner::active::{InjectionMethod, InjectionPoint};
+        let login_field = |name: &str| InjectionPoint {
+            url: "http://a.test/login".into(),
+            name: name.into(),
+            method: InjectionMethod::Form,
+            siblings: Vec::new(),
+        };
+        let points = vec![
+            InjectionPoint::cookie("http://a.test/", "sid"),
+            InjectionPoint::cookie("http://a.test/", "theme"),
+            InjectionPoint::query("http://a.test/p", "csrf_token"),
+            InjectionPoint::query("http://a.test/p", "q"),
+            login_field("user"),
+            InjectionPoint { url: "http://a.test/other".into(), ..login_field("user") },
+        ];
+        let kept = filter_session_points(points, &["sid".to_string()], Some("http://a.test/login?"));
+        let kept: Vec<(&str, &str)> = kept.iter().map(|p| (p.url.as_str(), p.name.as_str())).collect();
+        assert_eq!(
+            kept,
+            vec![("http://a.test/", "theme"), ("http://a.test/p", "q"), ("http://a.test/other", "user")]
+        );
     }
 
     const REQ: &str = "GET /x HTTP/1.1\r\nHost: app.test\r\n\r\n";

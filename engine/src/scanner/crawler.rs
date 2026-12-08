@@ -99,6 +99,43 @@ pub fn links(body: &str, base: &str) -> Vec<String> {
     found
 }
 
+/// The URLs of anchors whose visible text says logout ("Log out", "Sign out").
+pub fn logout_anchor_urls(body: &str, base: &str) -> HashSet<String> {
+    let mut found = HashSet::new();
+    let lower = body.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(start) = lower[cursor..].find("<a ") {
+        let from = cursor + start;
+        let Some(tag_end) = lower[from..].find('>') else { break };
+        let text_start = from + tag_end + 1;
+        let text_end = lower[text_start..].find("</a").map_or(lower.len(), |at| text_start + at);
+        cursor = text_start;
+        let Some(href) = attribute(&body[from..from + tag_end], "href") else { continue };
+        let text = strip_tags(&body[text_start..text_end]);
+        if super::session::is_logout_text(&text) {
+            if let Some(url) = resolve(base, &href) {
+                found.insert(url);
+            }
+        }
+    }
+    found
+}
+
+/// The text of an HTML fragment with its tags removed.
+fn strip_tags(html: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Pulls every form and its fields out of an HTML body.
 pub fn forms(body: &str, base: &str) -> Vec<Vec<(String, String)>> {
     forms_with_actions(body, base)
@@ -477,7 +514,12 @@ pub async fn crawl(
             continue;
         }
 
+        let logout_anchors = logout_anchor_urls(&response.body, &url);
         for link in links(&response.body, &url) {
+            if super::session::is_logout_url(&link) || logout_anchors.contains(&link) {
+                on_progress(Progress::Skipped { url: link, reason: "logout" });
+                continue;
+            }
             if !seen.contains(&super::http::path_of(&link)) && scope.allows(&link) {
                 queue.push_back((link, depth + 1));
             }
