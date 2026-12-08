@@ -136,3 +136,57 @@ fn an_explicit_cookie_header_wins_over_the_jar() {
 
     runtime.block_on(proxy.stop());
 }
+
+/// `ScanSession` keeps its own jar: cookies set during a scan are replayed by the session and do
+/// not leak into the proxy's jar.
+mod scan_session {
+    use gulpsuite::proxy::Proxy;
+    use gulpsuite::scanner::pause::PauseGate;
+    use gulpsuite::scanner::session::{LoginMethod, ScanSession};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn start_cookie_origin() -> u16 {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let Ok(n) = socket.read(&mut buf).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let target = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let (extra, body) = if target.starts_with("/set") {
+                        ("Set-Cookie: sid=abc; Path=/\r\n".to_string(), "set".to_string())
+                    } else {
+                        let cookie = req
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                            .unwrap_or("")
+                            .to_string();
+                        (String::new(), cookie)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn send_stores_set_cookie_and_replays_it() {
+        let port = start_cookie_origin().await;
+        let (proxy, _events) = Proxy::new();
+        let session = ScanSession::new(proxy.clone(), LoginMethod::None, PauseGate::new());
+        let req = |p: &str| format!("GET {p} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+
+        session.send("127.0.0.1", port, &req("/set"), false, 3000).await.unwrap();
+        let (_, body) = session.send("127.0.0.1", port, &req("/echo"), false, 3000).await.unwrap();
+        assert!(body.contains("sid=abc"), "{body}");
+        assert!(proxy.cookies().is_empty());
+    }
+}

@@ -16,6 +16,7 @@ pub mod passive;
 pub mod pause;
 pub mod profile;
 pub mod retirejs_data;
+pub mod session;
 
 use std::collections::BTreeMap;
 
