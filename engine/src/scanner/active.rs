@@ -1682,8 +1682,12 @@ pub async fn audit_origin_cve_probes(
         .ok()
         .map(|(_, t)| crate::scanner::http::parse_response(&t));
 
-    // 1. Next.js Middleware Authorization Bypass (`CVE-2025-29927`) on any 401/403 page
-    for (page_url, status) in pages.iter().filter(|(_, s)| *s == 401 || *s == 403).take(3) {
+    // 1. Next.js Middleware Authorization Bypass (`CVE-2025-29927`) on any 401/403 page. A page
+    // that reads as a logout or a destructive action is never probed.
+    let protected = pages.iter().filter(|(url, s)| {
+        (*s == 401 || *s == 403) && !crate::scanner::js_crawl::page::never_follow(url)
+    });
+    for (page_url, status) in protected.take(3) {
         let path = crate::scanner::http::path_of(page_url);
         let bypass_req = format!(
             "GET {path} HTTP/1.1\r\n\

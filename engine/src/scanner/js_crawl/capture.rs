@@ -30,6 +30,9 @@ pub struct CapturedRequest {
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
     pub kind: RequestKind,
+    /// The scope guard failed it in the browser (see [`guard_allows`]): it never reached the
+    /// server, and the audit must not send it either.
+    pub blocked: bool,
 }
 
 /// What made the request, as DevTools reports it.
@@ -197,10 +200,10 @@ fn value_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-/// Whether the scope guard lets the browser make a request to `url`: an `http(s)` URL inside
-/// the scope that is not a logout URL, or a `data:`/`blob:` URL (which never reaches the
-/// network). Everything else is failed.
-pub fn guard_allows(scope: &Scope, url: &str) -> bool {
+/// Whether the scope guard lets the browser make a `method` request to `url`: an `http(s)` URL
+/// inside the scope that is not a logout URL nor a [`destructive_request`], or a `data:`/`blob:`
+/// URL (which never reaches the network). Everything else is failed.
+pub fn guard_allows(scope: &Scope, method: &str, url: &str) -> bool {
     let scheme = url
         .split(':')
         .next()
@@ -208,9 +211,21 @@ pub fn guard_allows(scope: &Scope, url: &str) -> bool {
         .to_ascii_lowercase();
     match scheme.as_str() {
         "data" | "blob" => true,
-        "http" | "https" => scope.allows(url) && !is_logout_url(url),
+        "http" | "https" => {
+            scope.allows(url) && !is_logout_url(url) && !destructive_request(method, url)
+        }
         _ => false,
     }
+}
+
+/// A request the browser must never send, whatever its target says: any DELETE, and any other
+/// non-GET request to a URL that reads as destructive ([`super::page::never_follow`]). A GET
+/// is left to the crawl, which never follows such a link but always loads the start URLs the
+/// user gave. This is the backstop for a control that reads as harmless, such as an icon-only
+/// trash button that sends `fetch(url, { method: 'DELETE' })`.
+pub fn destructive_request(method: &str, url: &str) -> bool {
+    method.eq_ignore_ascii_case("DELETE")
+        || (!method.eq_ignore_ascii_case("GET") && super::page::never_follow(url))
 }
 
 /// Whether a request is one to record: in scope and not a logout URL.
@@ -226,9 +241,12 @@ fn captured(request: &Value, kind: RequestKind) -> CapturedRequest {
         .flatten()
         .map(|(name, value)| (name.clone(), value.as_str().unwrap_or_default().to_string()))
         .collect();
+    let method = request["method"].as_str().unwrap_or("GET").to_string();
+    let url = request["url"].as_str().unwrap_or_default().to_string();
     CapturedRequest {
-        method: request["method"].as_str().unwrap_or("GET").to_string(),
-        url: request["url"].as_str().unwrap_or_default().to_string(),
+        blocked: destructive_request(&method, &url),
+        method,
+        url,
         headers,
         body: request["postData"].as_str().map(str::to_string),
         kind,
@@ -439,7 +457,8 @@ async fn guard_loop(
                 };
                 let new_window = new_windows.get(&session).cloned();
                 let url = params["request"]["url"].as_str().unwrap_or_default();
-                let allow = new_window.is_none() && guard_allows(&scope, url);
+                let method = params["request"]["method"].as_str().unwrap_or("GET");
+                let allow = new_window.is_none() && guard_allows(&scope, method, url);
                 let cdp = cdp.clone();
                 let id = id.to_string();
                 tokio::spawn(async move {
@@ -699,6 +718,7 @@ mod tests {
             },
             body: body.map(str::to_string),
             kind: RequestKind::Fetch,
+            blocked: false,
         }
     }
 
@@ -838,7 +858,21 @@ mod tests {
             "data:text/plain,hi",
             "blob:http://127.0.0.1:8080/7f0c",
         ] {
-            assert!(guard_allows(&scope, allowed), "{allowed}");
+            assert!(guard_allows(&scope, "GET", allowed), "{allowed}");
+        }
+        // Destructive requests: any DELETE, and any other non-GET to a URL that reads as
+        // destructive. A GET is the crawl's business (a start URL such as /checkout/ must load).
+        for (method, url, allowed) in [
+            ("DELETE", "http://127.0.0.1/items/7", false),
+            ("delete", "http://127.0.0.1/api/things?id=1", false),
+            ("POST", "http://127.0.0.1/account/delete?id=7", false),
+            ("PUT", "http://127.0.0.1/cart/checkout", false),
+            ("GET", "http://127.0.0.1/account/delete?id=7", true),
+            ("GET", "http://127.0.0.1/checkout/", true),
+            ("POST", "http://127.0.0.1/api/search", true),
+            ("PUT", "http://127.0.0.1/api/profile", true),
+        ] {
+            assert_eq!(guard_allows(&scope, method, url), allowed, "{method} {url}");
         }
         for blocked in [
             "http://localhost:8080/",
@@ -851,8 +885,29 @@ mod tests {
             "chrome://settings",
             "",
         ] {
-            assert!(!guard_allows(&scope, blocked), "{blocked}");
+            assert!(!guard_allows(&scope, "GET", blocked), "{blocked}");
         }
+    }
+
+    #[test]
+    fn requests_the_guard_fails_are_recorded_as_blocked() {
+        let scope = Scope::for_host("a.test");
+        let event = |method: &str, url: &str| {
+            json!({
+                "requestId": "1",
+                "type": "Fetch",
+                "request": { "url": url, "method": method, "headers": {} },
+            })
+        };
+        let (delete, _) =
+            captured_from_network(&event("DELETE", "http://a.test/items/7"), &scope).unwrap();
+        assert!(delete.blocked);
+        let (post, _) =
+            captured_from_network(&event("POST", "http://a.test/account/remove"), &scope).unwrap();
+        assert!(post.blocked);
+        let (search, _) =
+            captured_from_network(&event("POST", "http://a.test/api/search"), &scope).unwrap();
+        assert!(!search.blocked);
     }
 
     #[test]

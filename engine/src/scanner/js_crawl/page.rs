@@ -133,6 +133,13 @@ pub struct FormInfo {
     /// The absolute URL it submits to.
     pub action: String,
     pub fields: Vec<(String, String)>,
+    /// The form's `id`, `name` and `class`, joined.
+    pub attrs: String,
+    /// The text and attributes of each submit control the form owns (its buttons and submit or
+    /// image inputs, `form=` ones outside it included), each joined.
+    pub submits: Vec<String>,
+    /// Its hidden fields, as (name, value).
+    pub hidden: Vec<(String, String)>,
 }
 
 /// Waits until the page has had no request in flight for 500 ms. Returns `false` if that has
@@ -282,6 +289,19 @@ pub async fn snapshot(b: &DevToolsBrowser) -> Result<Snapshot, String> {
                 .flatten()
                 .map(|pair| (string(&pair[0]), string(&pair[1])))
                 .collect(),
+            attrs: string(&item["attrs"]),
+            submits: item["submits"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(string)
+                .collect(),
+            hidden: item["hidden"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|pair| (string(&pair[0]), string(&pair[1])))
+                .collect(),
         })
         .collect();
     let labels: Vec<String> = clickables
@@ -372,6 +392,40 @@ pub fn never_follow(url: &str) -> bool {
     crate::scanner::session::is_logout_url(url) || never_click(tail)
 }
 
+/// Whether a hidden field turns a form post into a DELETE, PUT or PATCH, as frameworks read
+/// `_method`, `X-HTTP-Method-Override` and the like: a field whose name holds `method`, whatever
+/// the case, and whose value is one of those verbs (a JSON string's quotes allowed).
+pub fn overrides_method(name: &str, value: &str) -> bool {
+    let verb = value.trim().trim_matches('"').trim().to_ascii_lowercase();
+    name.to_ascii_lowercase().contains("method")
+        && ["delete", "put", "patch"].contains(&verb.as_str())
+}
+
+/// Whether a form must never be submitted or fuzzed, whatever its action says: [`never_click`]
+/// matches its `id`, `name` or `class` (`attrs`), the text or attributes of one of its submit
+/// controls (`submits`), or one of its hidden fields as `name=value`; or a hidden field
+/// [`overrides_method`] to DELETE, PUT or PATCH. A Rails `button_to "Delete"` is a POST to
+/// `/items/5` carrying `_method=delete`; a "Deactivate account" button can sit on a form that
+/// posts to `/profile`. The value of an anti-forgery field is random and is not read, so a token
+/// that happens to spell `pay` does not count.
+pub fn destructive_controls(attrs: &str, submits: &[String], hidden: &[(String, String)]) -> bool {
+    never_click(attrs)
+        || submits.iter().any(|submit| never_click(submit))
+        || hidden.iter().any(|(name, value)| {
+            overrides_method(name, value)
+                || if crate::scanner::session::is_csrf_field(name) {
+                    never_click(name)
+                } else {
+                    never_click(&format!("{name}={value}"))
+                }
+        })
+}
+
+/// [`destructive_controls`] for a form the browser read.
+pub fn destructive_form(form: &FormInfo) -> bool {
+    destructive_controls(&form.attrs, &form.submits, &form.hidden)
+}
+
 /// A hash of a page's state that ignores order and repeats: two snapshots with the same links
 /// and the same labels are the same state. Deterministic within one process.
 pub fn fingerprint(links: &[String], labels: &[String]) -> u64 {
@@ -435,6 +489,72 @@ mod tests {
             fingerprint(&strings(&["x"]), &[]),
             fingerprint(&[], &strings(&["x"]))
         );
+    }
+
+    fn form(attrs: &str, submits: &[&str], hidden: &[(&str, &str)]) -> FormInfo {
+        FormInfo {
+            selector: "form".into(),
+            action: "http://a.test/items/5".into(),
+            fields: Vec::new(),
+            attrs: attrs.into(),
+            submits: submits.iter().map(|s| s.to_string()).collect(),
+            hidden: hidden
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn destructive_forms_are_recognised_by_their_controls_and_hidden_fields() {
+        // Rails `button_to "Delete"`: the action reads as harmless.
+        assert!(destructive_form(&form(
+            " button_to",
+            &["Delete    "],
+            &[("_method", "delete"), ("authenticity_token", "x")]
+        )));
+        // A method override alone, whatever the button says.
+        for (name, value) in [
+            ("_method", "DELETE"),
+            ("_method", "put"),
+            ("_method", " Patch "),
+            ("X-HTTP-Method-Override", "delete"),
+            ("x_http_method", "PUT"),
+        ] {
+            assert!(
+                destructive_form(&form("", &["Save"], &[(name, value)])),
+                "{name}={value}"
+            );
+        }
+        // Submit controls: text, value, class, or a `formaction` that reads as destructive.
+        for submit in [
+            "Deactivate account",
+            " Pay now",
+            "Go    btn-remove",
+            "Go       /orders/9/delete",
+        ] {
+            assert!(destructive_form(&form("", &[submit], &[])), "{submit}");
+        }
+        // One destructive control among several is enough.
+        assert!(destructive_form(&form("", &["Save", "Delete"], &[])));
+        assert!(destructive_form(&form("delete-form", &["Go"], &[])));
+        assert!(destructive_form(&form(
+            "",
+            &["Go"],
+            &[("action", "remove")]
+        )));
+        // Harmless forms, and a token that happens to spell a stem.
+        assert!(!destructive_form(&form("search", &["Find"], &[])));
+        assert!(!destructive_form(&form(
+            "",
+            &["Save"],
+            &[("_method", "post")]
+        )));
+        assert!(!destructive_form(&form(
+            "",
+            &["Save"],
+            &[("authenticity_token", "xPaYbUy3")]
+        )));
     }
 
     #[test]

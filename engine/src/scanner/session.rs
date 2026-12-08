@@ -1057,7 +1057,10 @@ const CSRF_WORDS: [&str; 5] = [
 
 /// Whether `text` holds a logout word as a whole word: it starts after a non-alphanumeric
 /// character (or the start) and ends before one, the end, or an upper-case letter (`endSession`).
+/// An underscore reads as a hyphen, so `sign_out` (Devise's `/users/sign_out`), `log_out` and
+/// `end_session` match too.
 fn has_logout_word(text: &str) -> bool {
+    let text = text.replace('_', "-");
     let lower = text.to_ascii_lowercase();
     LOGOUT_WORDS.iter().any(|word| {
         lower.match_indices(word).any(|(at, _)| {
@@ -1232,6 +1235,17 @@ mod tests {
         ] {
             assert!(!is_logout_url(url), "{url}");
         }
+        // An underscore separates words like a hyphen: Devise's `/users/sign_out` and friends.
+        for url in [
+            "http://a.test/users/sign_out",
+            "http://a.test/log_out",
+            "http://a.test/oauth/end_session?x=1",
+            "http://a.test/a?do=log_off",
+        ] {
+            assert!(is_logout_url(url), "{url}");
+        }
+        assert!(!is_logout_url("http://a.test/catalog_outlet"));
+        assert!(is_logout_text("Sign_out"));
         assert!(is_logout_text("Log out"));
         assert!(is_logout_text("Sign-Out"));
         assert!(!is_logout_text("catalog out"));

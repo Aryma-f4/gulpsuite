@@ -163,6 +163,56 @@ const DISCONNECT: &str = r#"<!doctype html><html><body>
 /// A server-rendered page with one link, for the HTTP crawl.
 const PLAIN: &str = r#"<!doctype html><html><body><a href="/plain-next">Next</a></body></html>"#;
 
+/// Forms whose action reads as harmless but which destroy data or spend money: a Rails
+/// `button_to "Delete"` (a POST carrying `_method=delete`), submit controls labelled
+/// "Deactivate account", "Pay now" and "Remove" (the last one outside its form, tied to it by
+/// `form=`), and a `_method=patch` update. Only the search form is safe to submit.
+const FORMS: &str = r#"<!doctype html><html><body>
+<form class="button_to" method="post" action="/items/5"><input type="hidden" name="_method" value="delete"><button type="submit">Delete</button><input type="hidden" name="authenticity_token" value="t0k3n"></form>
+<form method="post" action="/profile"><input name="nick"><button>Deactivate account</button></form>
+<form method="post" action="/cart"><input name="qty"><input type="submit" value="Pay now"></form>
+<form method="post" action="/widgets/3"><input type="hidden" name="_method" value="patch"><input name="title"><button>Save</button></form>
+<form id="far" method="post" action="/orders/9"><input name="note"></form>
+<button form="far" type="submit">Remove</button>
+<form method="get" action="/find"><input name="q"><button>Find</button></form>
+</body></html>"#;
+
+/// The endpoints behind [`FORMS`]' destructive forms.
+const FORM_TARGETS: [&str; 5] = ["/items/5", "/profile", "/cart", "/widgets/3", "/orders/9"];
+
+/// Icon-only buttons, whose labels say nothing: one deletes with `fetch(…, {method:'DELETE'})`,
+/// the other posts to a URL that reads as destructive.
+const TRASH: &str = r#"<!doctype html><html><body>
+<button id="trash" class="btn"><i class="fa-x"></i></button>
+<button id="close" class="btn"><i class="fa-y"></i></button>
+<script>
+document.getElementById('trash').addEventListener('click', () => fetch('/items/7', { method: 'DELETE' }).catch(() => {}));
+document.getElementById('close').addEventListener('click', () => fetch('/account/delete?id=7', { method: 'POST' }).catch(() => {}));
+</script></body></html>"#;
+
+/// Opens an alert as it loads (which would block every script the crawl runs until it is
+/// answered), and guards an action with `confirm()`.
+const DIALOGS: &str = r#"<!doctype html><html><body>
+<a href="/after-alert">Next</a>
+<button id="archive">Archive</button>
+<script>
+document.getElementById('archive').addEventListener('click', () => {
+  if (confirm('Archive everything?')) fetch('/confirmed', { method: 'POST' });
+});
+alert('Welcome');
+</script></body></html>"#;
+
+/// The file name `/file.bin` is served as an attachment under.
+const DOWNLOAD_NAME: &str = "gulpsuite-e2e-crawl-download.bin";
+
+/// Links to a file served as an attachment, then to a page after it.
+const DOWNLOAD: &str = r#"<!doctype html><html><body>
+<a href="/file.bin">Get the file</a> <a href="/after-download">Next</a>
+</body></html>"#;
+
+/// A page that sets cookies, one of them named like the user's own.
+const COOKIE_PAGE: &str = r#"<!doctype html><html><body>cookies</body></html>"#;
+
 /// The answer of `POST /api/search`: JSON that carries HTML, served as HTML, with `q` put in
 /// unescaped (a reflected XSS through a JSON API).
 fn search_answer(body: &str) -> String {
@@ -175,15 +225,50 @@ fn search_answer(body: &str) -> String {
 
 /// Serves the fixture pages and records every request target it sees.
 async fn fixture() -> (u16, Arc<Mutex<Vec<String>>>) {
+    let f = fixture_full().await;
+    (f.port, f.seen)
+}
+
+/// The fixture server and what it saw.
+struct Fixture {
+    port: u16,
+    /// The target (path and query) of every request.
+    seen: Arc<Mutex<Vec<String>>>,
+    /// The head (request line and headers) of every request.
+    heads: Arc<Mutex<Vec<String>>>,
+}
+
+impl Fixture {
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    /// The request lines of the requests sent with `method`.
+    fn with_method(&self, method: &str) -> Vec<String> {
+        self.heads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|head| head.lines().next())
+            .filter(|line| line.split_whitespace().next() == Some(method))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+async fn fixture_full() -> Fixture {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let heads = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
+    let head_log = heads.clone();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let log = log.clone();
+            let head_log = head_log.clone();
             tokio::spawn(async move {
                 let mut data = Vec::new();
                 let mut buf = [0; 4096];
@@ -223,8 +308,10 @@ async fn fixture() -> (u16, Arc<Mutex<Vec<String>>>) {
                 }
                 .to_string();
                 log.lock().unwrap().push(target.clone());
+                head_log.lock().unwrap().push(head.to_string());
                 let dynamic;
-                let body = match target.split('?').next().unwrap_or_default() {
+                let path = target.split('?').next().unwrap_or_default();
+                let body = match path {
                     "/api/search" if method == "POST" => {
                         dynamic = search_answer(request_body);
                         dynamic.as_str()
@@ -238,12 +325,33 @@ async fn fixture() -> (u16, Arc<Mutex<Vec<String>>>) {
                     "/session-page" => LOGOUT,
                     "/api-page" => API,
                     "/popup-page" => POPUP,
+                    "/forms" => FORMS,
+                    "/trash" => TRASH,
+                    "/dialogs" => DIALOGS,
+                    "/download-page" => DOWNLOAD,
+                    "/cookie-page" => COOKIE_PAGE,
+                    "/file.bin" => "binary payload",
                     _ => "<!doctype html><html><body>ok</body></html>",
+                };
+                let extra = match path {
+                    "/file.bin" => {
+                        format!("Content-Disposition: attachment; filename=\"{DOWNLOAD_NAME}\"\r\n")
+                    }
+                    "/cookie-page" => {
+                        "Set-Cookie: user=overwritten; Path=/\r\nSet-Cookie: planted=1; Path=/\r\n"
+                            .to_string()
+                    }
+                    _ => String::new(),
+                };
+                let content_type = if path == "/file.bin" {
+                    "application/octet-stream"
+                } else {
+                    "text/html"
                 };
                 let _ = stream
                     .write_all(
                         format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{extra}Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         )
                         .as_bytes(),
@@ -252,7 +360,7 @@ async fn fixture() -> (u16, Arc<Mutex<Vec<String>>>) {
             });
         }
     });
-    (port, seen)
+    Fixture { port, seen, heads }
 }
 
 /// The Chromium named by `GULPSUITE_TEST_CHROMIUM`.
@@ -570,6 +678,7 @@ async fn out_of_scope_navigation_is_blocked() {
     for (url, refused) in [
         (format!("ws://localhost:{other}/ws"), true),
         (format!("ws://127.0.0.1:{}/logout", h.origin), true),
+        (format!("ws://127.0.0.1:{}/users/sign_out", h.origin), true),
         (format!("ws://127.0.0.1:{}/live", h.origin), false),
         ("/relative-live".to_string(), false),
     ] {
@@ -1168,4 +1277,203 @@ async fn cdp_disconnect_ends_crawl_cleanly() {
     }
     assert!(!pages.contains(&h.url("/never").as_str()), "{pages:?}");
     h.finish().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Destructive actions: never submitted, sent, followed, audited or re-fetched.
+// ---------------------------------------------------------------------------------------------
+
+/// Runs a browser crawl (and audit, when `run_active`) of `start` the way the launcher does, and
+/// returns its progress lines and crawl items.
+async fn browser_scan(start: String, run_active: bool) -> (Vec<String>, Vec<CrawlItem>) {
+    let proxy = Arc::new(Proxy::new().0);
+    let mut job = browser_job(start, &proxy, Ok(test_install()));
+    job.run_active = run_active;
+    let (tx, rx) = std::sync::mpsc::channel();
+    tokio::time::timeout(Duration::from_secs(300), run_scan(job, tx))
+        .await
+        .expect("the scan finished in time");
+    let updates: Vec<ScanUpdate> = rx.try_iter().collect();
+    let mut progress = Vec::new();
+    let mut items = Vec::new();
+    let mut done = false;
+    for update in updates {
+        match update {
+            ScanUpdate::Progress(text) => progress.push(text),
+            ScanUpdate::CrawlItem(item) => items.push(item),
+            ScanUpdate::Done { .. } => done = true,
+            _ => {}
+        }
+    }
+    assert!(done, "the scan never reported Done; progress: {progress:?}");
+    proxy.stop().await;
+    (progress, items)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn destructive_forms_are_never_submitted() {
+    let _serial = BROWSER.lock().await;
+    let f = fixture_full().await;
+    let (progress, _) = browser_scan(f.url("/forms"), true).await;
+    let seen = f.seen.lock().unwrap().clone();
+    // Neither the crawl (which fills and submits forms) nor the audit (which fuzzes them) used a
+    // form whose submit control or hidden fields read as destructive.
+    assert_eq!(
+        forbidden_hits(&seen, &FORM_TARGETS),
+        Vec::<String>::new(),
+        "{seen:?}\n{progress:?}"
+    );
+    assert!(
+        seen.iter().any(|t| t == "/find?q=gulp"),
+        "the safe form is still submitted: {seen:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn an_icon_only_delete_button_sends_no_delete() {
+    let _serial = BROWSER.lock().await;
+    let f = fixture_full().await;
+    let (_, items) = browser_scan(f.url("/trash"), true).await;
+    // The crawl did click the buttons: the app's requests were recorded.
+    assert!(
+        items
+            .iter()
+            .any(|i| i.method == "DELETE" && i.url == f.url("/items/7")),
+        "{items:?}"
+    );
+    // But the browser never sent them, and the audit never replayed them.
+    assert_eq!(f.with_method("DELETE"), Vec::<String>::new());
+    let seen = f.seen.lock().unwrap().clone();
+    assert_eq!(
+        forbidden_hits(&seen, &["/account/delete", "/items/7"]),
+        Vec::<String>::new(),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn a_start_url_with_a_destructive_stem_is_crawled() {
+    let _serial = BROWSER.lock().await;
+    let f = fixture_full().await;
+    let (proxy, port, pin) = crawl_proxy().await;
+    let session = ScanSession::new(proxy.clone(), LoginMethod::None, PauseGate::new());
+    let (_items, on_item) = item_log();
+    let seed = f.url("/checkout/");
+    let coverage = tokio::time::timeout(
+        Duration::from_secs(120),
+        js_crawl(
+            std::slice::from_ref(&seed),
+            &fixture_scope(),
+            &session,
+            &test_install(),
+            port,
+            pin,
+            &on_item,
+            &PauseGate::new(),
+        ),
+    )
+    .await
+    .expect("the crawl finished in time")
+    .expect("the browser crawl ran");
+    assert!(
+        f.seen.lock().unwrap().iter().any(|t| t == "/checkout/"),
+        "the start URL the user gave was not visited"
+    );
+    assert!(
+        coverage.coverage.pages.iter().any(|(u, _)| *u == seed),
+        "{:?}",
+        coverage.coverage.pages
+    );
+    proxy.stop().await;
+}
+
+/// No browser needed: the HTTP crawl skips destructive links, and a start URL it skips is not
+/// reported as unreachable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_http_crawl_never_follows_destructive_links() {
+    let f = fixture_full().await;
+    let (proxy, mut events) = Proxy::new();
+    let proxy = Arc::new(proxy);
+    let mut job = browser_job(f.url("/app"), &proxy, Err("not used".into()));
+    job.browser_crawl = None;
+    job.run_active = false;
+    job.start_urls.push(f.url("/logout"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    tokio::time::timeout(Duration::from_secs(120), run_scan(job, tx))
+        .await
+        .expect("the scan finished in time");
+    let (_, pages, _) = scan_outcome(&rx);
+    assert!(pages.iter().any(|(u, _)| *u == f.url("/app")), "{pages:?}");
+    let seen = f.seen.lock().unwrap().clone();
+    assert_eq!(
+        forbidden_hits(&seen, &FORBIDDEN),
+        Vec::<String>::new(),
+        "{seen:?}"
+    );
+    let mut unreachable = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let gulpsuite::proxy::Event::Tx {
+            target, status: 0, ..
+        } = event
+        {
+            unreachable.push(target);
+        }
+    }
+    assert_eq!(
+        unreachable,
+        Vec::<String>::new(),
+        "a skipped start URL is not unreachable"
+    );
+    proxy.stop().await;
+}
+
+/// No browser needed: the CVE-2025-29927 probe and the Deep stored-XSS re-fetch leave destructive
+/// pages alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn destructive_pages_are_never_probed_or_refetched() {
+    use gulpsuite::scanner::active::{audit_origin_cve_probes, MarkerLog, StoredMarker};
+    let f = fixture_full().await;
+    let proxy = Proxy::new().0;
+    let gate = PauseGate::new();
+    let session = Arc::new(ScanSession::new(
+        proxy.clone(),
+        LoginMethod::None,
+        gate.clone(),
+    ));
+    let bad = f.url("/account/delete?id=7");
+    let pages = vec![(bad.clone(), 403), (f.url("/plain"), 403)];
+    audit_origin_cve_probes(&f.url("/"), &pages, &session, &gate).await;
+    let markers: MarkerLog = Arc::new(Mutex::new(vec![StoredMarker {
+        token: "gsx-test".into(),
+        url: f.url("/plain"),
+        parameter: "q".into(),
+        payload: "<b>gsx-test</b>".into(),
+        active: "<b>gsx-test</b>".into(),
+    }]));
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let ctx = gulpsuite::scanner::AuditCtx {
+        proxy: &proxy,
+        session: &session,
+        pause_gate: &gate,
+        concurrency: 1,
+        delay_ms: 0,
+        tx: &tx,
+        markers: Some(&markers),
+    };
+    let refetch = vec![(bad.clone(), 200), (f.url("/plain"), 200)];
+    gulpsuite::scanner::refetch_for_stored_markers(&ctx, &refetch, &markers).await;
+    let seen = f.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter().filter(|t| *t == "/plain").count(),
+        2,
+        "both passes ran: {seen:?}"
+    );
+    assert_eq!(
+        forbidden_hits(&seen, &["/account/delete"]),
+        Vec::<String>::new(),
+        "{seen:?}"
+    );
 }

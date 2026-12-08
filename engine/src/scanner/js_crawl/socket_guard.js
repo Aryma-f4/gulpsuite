@@ -13,8 +13,10 @@
   Object.defineProperty(self, '__gulpsuiteSocketGuard', { value: true });
 
   const alphanumeric = (c) => c !== undefined && /[a-z0-9]/i.test(c);
-  // A logout word that starts and ends a word: "/logout", "?a=sign-out", "/logOutNow".
-  const isLogout = (text) => {
+  // A logout word that starts and ends a word: "/logout", "?a=sign-out", "/logOutNow". An
+  // underscore reads as a hyphen: "/users/sign_out".
+  const isLogout = (raw) => {
+    const text = raw.replace(/_/g, '-');
     const lower = text.toLowerCase();
     return scope.logoutWords.some((word) => {
       for (let at = lower.indexOf(word); at !== -1; at = lower.indexOf(word, at + 1)) {

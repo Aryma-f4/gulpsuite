@@ -4207,8 +4207,17 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
         if pause_gate.is_stopped() {
             break;
         }
+        // `covered`: the start URLs the crawl tried; one it skipped (out of scope, a logout URL)
+        // is not unreachable.
         let (coverage, covered): (crate::scanner::Coverage, Vec<String>) = match round {
-            None => (browser_coverage.take().unwrap_or_default(), target_urls.clone()),
+            None => (
+                browser_coverage.take().unwrap_or_default(),
+                target_urls
+                    .iter()
+                    .filter(|url| crawlable_seed(&login_scope, url))
+                    .cloned()
+                    .collect(),
+            ),
             Some(start_url) => {
                 let Some((u_host, _)) = crate::scanner::split(start_url) else {
                     continue;
@@ -4236,7 +4245,11 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
                     &pause_gate,
                 )
                 .await;
-                (coverage, vec![start_url.clone()])
+                let covered = crawlable_seed(&u_scope, start_url)
+                    .then(|| start_url.clone())
+                    .into_iter()
+                    .collect();
+                (coverage, covered)
             }
         };
         if coverage.pages.is_empty() {
@@ -4483,6 +4496,13 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
                     }
                 }
 
+                // Forms that destroy data or spend money offer no insertion points; say so.
+                for form in crate::scanner::crawler::forms_with_actions(&parsed_base.body, url)
+                    .into_iter()
+                    .filter(|form| form.destructive)
+                {
+                    report_skipped(&tx, &mut skipped, &form.action);
+                }
                 let points = drop_destructive(
                     crate::scanner::page_points(&session, url, &parsed_base.body, &profile),
                     &tx,
@@ -4519,7 +4539,12 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
                 break;
             }
             let url = request.url.as_str();
-            if crate::scanner::js_crawl::page::never_follow(url) {
+            // Never replayed: a DELETE, a request the browser was not allowed to send, or one to
+            // a logout or destructive URL.
+            if request.blocked
+                || request.method.eq_ignore_ascii_case("DELETE")
+                || crate::scanner::js_crawl::page::never_follow(url)
+            {
                 report_skipped(&tx, &mut skipped, url);
                 continue;
             }
@@ -4737,23 +4762,39 @@ fn report_skipped(
     }
 }
 
-/// `points` without those whose request would log out or change data, each such target logged
-/// once.
+/// `points` without those whose request would log out or change data (a logout or destructive
+/// URL, a DELETE, or a body that overrides its method to DELETE, PUT or PATCH), each such target
+/// logged once.
 fn drop_destructive(
     points: Vec<crate::scanner::active::InjectionPoint>,
     tx: &std::sync::mpsc::Sender<ScanUpdate>,
     skipped: &mut std::collections::HashSet<String>,
 ) -> Vec<crate::scanner::active::InjectionPoint> {
+    use crate::scanner::js_crawl::page::{never_follow, overrides_method};
     points
         .into_iter()
         .filter(|point| {
-            let destructive = crate::scanner::js_crawl::page::never_follow(&point.url);
+            let destructive = never_follow(&point.url)
+                || point
+                    .http_method
+                    .as_deref()
+                    .is_some_and(|verb| verb.eq_ignore_ascii_case("DELETE"))
+                || point
+                    .siblings
+                    .iter()
+                    .any(|(name, value)| overrides_method(name, value));
             if destructive {
                 report_skipped(tx, skipped, &point.url);
             }
             !destructive
         })
         .collect()
+}
+
+/// Whether a crawl tries a start URL: one out of the scope or that reads as a logout is skipped.
+/// The destructive filter is for discovered links only; a start URL the user gave is visited.
+fn crawlable_seed(scope: &crate::scanner::Scope, url: &str) -> bool {
+    scope.allows(url) && !crate::scanner::session::is_logout_url(url)
 }
 
 /// Records a start URL the crawl could not reach in the proxy history, so the user sees why the

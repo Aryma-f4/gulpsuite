@@ -84,7 +84,7 @@ Re-logins and losses are also listed in the task's Event log.
 
 So that a scan does not end its own session or lock the account, a logged-in scan:
 
-- never follows or requests logout links: paths or link text matching `logout`, `log-out`, `signout`, `sign-out`, `logoff`, `log-off`, `signoff`, `endsession` or `end-session`, in any letter case;
+- never follows or requests logout links: paths or link text matching `logout`, `log-out`, `signout`, `sign-out`, `logoff`, `log-off`, `signoff`, `endsession` or `end-session`, in any letter case and with `_` read as `-` (so `/users/sign_out` and `end_session` count);
 - never uses the session cookies, or fields that carry an anti-forgery token (such as `csrf` or `authenticity_token`), as insertion points;
 - never audits the login page, and never fuzzes the login fields where the login submits them.
 

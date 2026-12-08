@@ -149,11 +149,14 @@ pub fn forms(body: &str, base: &str) -> Vec<Vec<(String, String)>> {
 
 /// A form on a page: where it submits, whether it submits as GET (the HTML default, and what a
 /// missing or unknown `method` means) or POST, and its named fields with their default values.
+/// `destructive` marks a form that must never be submitted or fuzzed
+/// ([`super::js_crawl::page::destructive_controls`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HtmlForm {
     pub action: String,
     pub get: bool,
     pub fields: Vec<(String, String)>,
+    pub destructive: bool,
 }
 
 /// Every form on the page that has at least one named field.
@@ -177,10 +180,103 @@ pub fn forms_with_actions(body: &str, base: &str) -> Vec<HtmlForm> {
             .is_some_and(|method| method.trim().eq_ignore_ascii_case("post"));
         let fields = form_fields(&chunk[form_tag_end..]);
         if !fields.is_empty() {
-            found.push(HtmlForm { action, get, fields });
+            let attrs = ["id", "name", "class"]
+                .map(|name| attribute(form_tag, name).unwrap_or_default())
+                .join(" ");
+            let submits = submit_controls(body, chunk, attribute(form_tag, "id").as_deref());
+            let destructive = super::js_crawl::page::destructive_controls(
+                &attrs,
+                &submits,
+                &hidden_fields(&chunk[form_tag_end..]),
+            );
+            found.push(HtmlForm {
+                action,
+                get,
+                fields,
+                destructive,
+            });
         }
     }
     found
+}
+
+/// Each start tag named `tag` (`<button`, `<input`) in `html`, with the text up to its closing
+/// tag for a `<button`.
+fn start_tags<'a>(html: &'a str, tag: &str) -> Vec<(&'a str, String)> {
+    let lower = html.to_ascii_lowercase();
+    let mut found = Vec::new();
+    let mut at = 0usize;
+    while let Some(pos) = lower[at..].find(tag) {
+        let start = at + pos;
+        let Some(end) = html[start..].find('>').map(|end| start + end) else {
+            break;
+        };
+        at = end + 1;
+        // `<button` must not match `<buttonish-element`.
+        if lower[start + tag.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            continue;
+        }
+        let text = if tag == "<button" {
+            let close = lower[at..]
+                .find("</button")
+                .map_or(html.len(), |pos| at + pos);
+            strip_tags(&html[at..close])
+        } else {
+            String::new()
+        };
+        found.push((&html[start..end], text));
+    }
+    found
+}
+
+/// The submit controls a form owns, each as its start tag and text: the buttons and submit or
+/// image inputs inside it (`chunk`), and, when the form has an `id`, those anywhere on the page
+/// (`body`) tied to it by `form="<id>"`.
+fn submit_controls(body: &str, chunk: &str, id: Option<&str>) -> Vec<String> {
+    let is_submit = |tag: &str| {
+        attribute(tag, "type").is_some_and(|kind| {
+            matches!(
+                kind.trim().to_ascii_lowercase().as_str(),
+                "submit" | "image"
+            )
+        })
+    };
+    let owned = |tag: &str| {
+        id.filter(|id| !id.is_empty())
+            .is_some_and(|id| attribute(tag, "form").as_deref() == Some(id))
+    };
+    let mut controls = Vec::new();
+    for (html, inside) in [(chunk, true), (body, false)] {
+        for (tag, text) in start_tags(html, "<button") {
+            if inside || owned(tag) {
+                controls.push(format!("{tag} {text}"));
+            }
+        }
+        for (tag, _) in start_tags(html, "<input") {
+            if is_submit(tag) && (inside || owned(tag)) {
+                controls.push(tag.to_string());
+            }
+        }
+    }
+    controls
+}
+
+/// The named hidden fields of a form, as (name, value).
+fn hidden_fields(chunk: &str) -> Vec<(String, String)> {
+    start_tags(chunk, "<input")
+        .into_iter()
+        .filter(|(tag, _)| {
+            attribute(tag, "type").is_some_and(|kind| kind.trim().eq_ignore_ascii_case("hidden"))
+        })
+        .filter_map(|(tag, _)| {
+            let name = attribute(tag, "name").filter(|name| !name.is_empty())?;
+            Some((name, attribute(tag, "value").unwrap_or_default()))
+        })
+        .collect()
 }
 
 /// Named `<input>`, `<textarea>` and `<select>` fields, in document order, with the value each
@@ -307,7 +403,11 @@ pub fn injection_points(url: &str, body: &str, kinds: &BTreeSet<InsertionKind>) 
     }
 
     if kinds.contains(&InsertionKind::Form) {
-        for form in forms_with_actions(body, url) {
+        // A form that destroys data or spends money is never fuzzed, whatever its action says.
+        for form in forms_with_actions(body, url)
+            .into_iter()
+            .filter(|form| !form.destructive)
+        {
             for (index, (name, _)) in form.fields.iter().enumerate() {
                 if super::active::is_ignored_insertion_point(name) {
                     continue;
@@ -554,7 +654,8 @@ pub async fn crawl(
     let mut queue: std::collections::VecDeque<(String, usize)> =
         std::collections::VecDeque::from([(seed.to_string(), 0)]);
     let mut seen: HashSet<String> = HashSet::new();
-    // Logout URLs already reported, so each is reported once however many pages link to it.
+    // Logout and destructive URLs already reported, so each is reported once however many pages
+    // link to it.
     let mut logout_reported: HashSet<String> = HashSet::new();
 
     while let Some((url, depth)) = queue.pop_front() {
@@ -578,6 +679,17 @@ pub async fn crawl(
         if super::session::is_logout_url(&url) {
             if logout_reported.insert(url.clone()) {
                 on_progress(Progress::Skipped { url: url.clone(), reason: "logout" });
+            }
+            continue;
+        }
+        // Nor is a link that reads as destructive or as spending money followed. The start URL
+        // the user gave is always fetched.
+        if depth > 0 && super::js_crawl::page::never_follow(&url) {
+            if logout_reported.insert(url.clone()) {
+                on_progress(Progress::Skipped {
+                    url: url.clone(),
+                    reason: "destructive",
+                });
             }
             continue;
         }
@@ -694,6 +806,7 @@ mod tests {
             headers: vec![("Content-Type".into(), content_type.into())],
             body: Some(body.into()),
             kind: super::super::js_crawl::capture::RequestKind::Fetch,
+            blocked: false,
         }
     }
 
@@ -897,6 +1010,31 @@ mod tests {
         assert_eq!(found.len(), 1);
         let names: Vec<&str> = found[0].iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, vec!["csrf", "user", "pass", "remember"], "submit button should be dropped");
+    }
+
+    #[test]
+    fn destructive_forms_offer_no_injection_points() {
+        let body = r#"
+            <form class="button_to" method="post" action="/items/5"><input type="hidden" name="_method" value="delete"><button type="submit">Delete</button><input type="hidden" name="authenticity_token" value="xPaY"></form>
+            <form method="post" action="/profile"><input name="nick"><button class="btn">Deactivate <b>account</b></button></form>
+            <form method="post" action="/cart"><input name="qty"><input type="submit" value="Pay now"></form>
+            <form method="post" action="/widgets/3"><input type="hidden" name="_method" value="patch"><input name="title"><button>Save</button></form>
+            <form id="far" method="post" action="/orders/9"><input name="note"></form>
+            <button form="far" type="submit">Remove</button>
+            <form method="post" action="/notes"><input name="text"><button formaction="/notes/delete">Go</button></form>
+            <form method="post" action="/comments"><input name="body"><input type="hidden" name="authenticity_token" value="xPaY"><button>Post</button></form>
+            <form method="get" action="/find"><input name="q"><button>Find</button></form>"#;
+        let points = injection_points("http://a.test/", body, &only(InsertionKind::Form));
+        let mut targets: Vec<&str> = points
+            .iter()
+            .map(|p| p.url.split('?').next().unwrap_or_default())
+            .collect();
+        targets.dedup();
+        assert_eq!(
+            targets,
+            vec!["http://a.test/comments", "http://a.test/find"],
+            "{points:?}"
+        );
     }
 
     #[test]

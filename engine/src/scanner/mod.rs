@@ -1004,6 +1004,10 @@ pub async fn refetch_for_stored_markers(
         if *status == 0 || *status >= 400 {
             continue;
         }
+        // A page that reads as a logout or a destructive action is never requested again.
+        if crate::scanner::js_crawl::page::never_follow(page_url) {
+            continue;
+        }
         let Some((h, p, tls, raw)) =
             crate::scanner::active::InjectionPoint::baseline_request(page_url)
         else {

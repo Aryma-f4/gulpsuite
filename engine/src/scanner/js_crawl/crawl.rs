@@ -254,8 +254,10 @@ struct Crawl<'a> {
 
 impl Crawl<'_> {
     async fn run(&mut self) {
+        // The start URLs the user gave are always visited: the destructive filter is for links
+        // the crawl discovers.
         for seed in self.seeds {
-            self.enqueue(seed, 0, FoundBy::Link);
+            self.queue_url(seed, 0, FoundBy::Link);
         }
         self.seed_from_site_files().await;
         while let Some(next) = self.queue.pop_front() {
@@ -269,13 +271,19 @@ impl Crawl<'_> {
         }
     }
 
-    /// Queues `url` at `depth` unless it is out of scope, a logout or destructive URL
-    /// ([`page::never_follow`]), too deep, or known.
+    /// Queues a URL the crawl discovered, at `depth`, unless it is a logout or destructive URL
+    /// ([`page::never_follow`]) or [`Crawl::queue_url`] refuses it.
     fn enqueue(&mut self, url: &str, depth: usize, found_by: FoundBy) {
+        if !page::never_follow(url) {
+            self.queue_url(url, depth, found_by);
+        }
+    }
+
+    /// Queues `url` at `depth` unless it is out of scope, too deep, or known.
+    fn queue_url(&mut self, url: &str, depth: usize, found_by: FoundBy) {
         if depth > self.scope.max_depth
             || !url.starts_with("http")
             || !self.scope.allows(url)
-            || page::never_follow(url)
             || !self.known.insert(state_key(url))
         {
             return;
@@ -401,10 +409,12 @@ impl Crawl<'_> {
     }
 
     /// Whether a form may be filled and submitted: not a login form (a wrong password can end
-    /// the session), not to a logout or destructive or out-of-scope URL, and not one already
-    /// submitted.
+    /// the session), not to a logout or destructive or out-of-scope URL, not one whose submit
+    /// controls or hidden fields read as destructive ([`page::destructive_form`]), and not one
+    /// already submitted.
     fn may_submit(&mut self, form: &page::FormInfo) -> bool {
         if form.fields.iter().any(|(_, kind)| kind == "password")
+            || page::destructive_form(form)
             || page::never_click(&form.action)
             || is_logout_url(&form.action)
             || !self.scope.allows(&form.action)
