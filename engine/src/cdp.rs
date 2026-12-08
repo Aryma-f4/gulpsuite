@@ -12,9 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSED: &str = "DevTools connection closed";
 
 /// A protocol event (a message with no `id`).
@@ -32,7 +33,9 @@ struct Inner {
     pending: Mutex<Pending>,
     closed: AtomicBool,
     out: mpsc::UnboundedSender<Vec<u8>>,
-    events: broadcast::Sender<CdpEvent>,
+    /// Dropped on shutdown so event receivers see `RecvError::Closed`.
+    events: Mutex<Option<broadcast::Sender<CdpEvent>>>,
+    closed_tx: watch::Sender<bool>,
 }
 
 impl Inner {
@@ -43,6 +46,8 @@ impl Inner {
             self.closed.store(true, Ordering::SeqCst);
             pending.drain().collect()
         };
+        self.events.lock().unwrap().take();
+        self.closed_tx.send_replace(true);
         for (_, sender) in drained {
             let _ = sender.send(Err(CLOSED.to_string()));
         }
@@ -52,6 +57,20 @@ impl Inner {
 /// A DevTools connection.
 pub struct Cdp {
     inner: Arc<Inner>,
+    reader: tokio::task::JoinHandle<()>,
+    writer: tokio::task::JoinHandle<()>,
+}
+
+/// Removes a pending call when its future is dropped before a reply arrives.
+struct PendingGuard<'a> {
+    inner: &'a Inner,
+    id: u64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.inner.pending.lock().unwrap().remove(&self.id);
+    }
 }
 
 fn random_bytes<const N: usize>() -> [u8; N] {
@@ -86,15 +105,26 @@ fn parse_ws_url(url: &str) -> Result<(String, u16, String), String> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (
-            h,
-            p.parse::<u16>().map_err(|_| format!("bad port in {url}"))?,
-        ),
-        None => (authority, 80),
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (host, after) = v6
+            .split_once(']')
+            .ok_or_else(|| format!("bad host in {url}"))?;
+        let port = match after.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().map_err(|_| format!("bad port in {url}"))?,
+            None => 80,
+        };
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (
+                h,
+                p.parse::<u16>().map_err(|_| format!("bad port in {url}"))?,
+            ),
+            None => (authority, 80),
+        }
     };
-    if host.is_empty() {
-        return Err(format!("missing host in {url}"));
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return Err(format!("DevTools endpoint must be loopback, got {host:?}"));
     }
     Ok((host.to_string(), port, path.to_string()))
 }
@@ -102,6 +132,12 @@ fn parse_ws_url(url: &str) -> Result<(String, u16, String), String> {
 impl Cdp {
     /// Connects to `ws://host:port/devtools/...` and completes the WebSocket handshake.
     pub async fn connect(ws_url: &str) -> Result<Cdp, String> {
+        tokio::time::timeout(CONNECT_TIMEOUT, Self::connect_inner(ws_url))
+            .await
+            .map_err(|_| "DevTools connect timed out".to_string())?
+    }
+
+    async fn connect_inner(ws_url: &str) -> Result<Cdp, String> {
         let (host, port, path) = parse_ws_url(ws_url)?;
         let mut stream = TcpStream::connect((host.as_str(), port))
             .await
@@ -112,8 +148,13 @@ impl Cdp {
             use base64::Engine;
             base64::engine::general_purpose::STANDARD.encode(random_bytes::<16>())
         };
+        let host_header = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
         let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {host_header}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
         stream
             .write_all(request.as_bytes())
@@ -140,7 +181,7 @@ impl Cdp {
             buffer.extend_from_slice(&chunk[..n]);
         };
         let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
-        if !head.lines().next().unwrap_or("").contains(" 101") {
+        if head.lines().next().unwrap_or("").split_whitespace().nth(1) != Some("101") {
             return Err(format!(
                 "DevTools handshake refused: {}",
                 head.lines().next().unwrap_or("")
@@ -160,29 +201,46 @@ impl Cdp {
             pending: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             out: out_tx,
-            events,
+            events: Mutex::new(Some(events)),
+            closed_tx: watch::channel(false).0,
         });
 
         // Writer task.
-        let writer_inner = inner.clone();
-        tokio::spawn(async move {
-            while let Some(bytes) = out_rx.recv().await {
-                if write_half.write_all(&bytes).await.is_err() {
-                    break;
+        // It holds only a `Weak` so it cannot keep the connection state alive, and it also ends
+        // when the connection is marked closed (queued frames are flushed first).
+        let writer_inner = Arc::downgrade(&inner);
+        let mut closed_rx = inner.closed_tx.subscribe();
+        let writer = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    next = out_rx.recv() => {
+                        let Some(bytes) = next else { break };
+                        if write_half.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = async { let _ = closed_rx.wait_for(|closed| *closed).await.is_ok(); } => break,
                 }
             }
             let _ = write_half.shutdown().await;
-            writer_inner.shut_down();
+            if let Some(inner) = writer_inner.upgrade() {
+                inner.shut_down();
+            }
         });
 
         // Reader task.
         let reader_inner = inner.clone();
-        tokio::spawn(async move {
+        let reader = tokio::spawn(async move {
             read_loop(read_half, buffer, &reader_inner).await;
             reader_inner.shut_down();
         });
 
-        Ok(Cdp { inner })
+        Ok(Cdp {
+            inner,
+            reader,
+            writer,
+        })
     }
 
     /// Sends a command and waits (up to 30 s) for its reply.
@@ -201,28 +259,46 @@ impl Cdp {
             }
             pending.insert(id, tx);
         }
+        let _guard = PendingGuard {
+            inner: &self.inner,
+            id,
+        };
         let mut message = json!({ "id": id, "method": method, "params": params });
         if let Some(session) = session_id {
             message["sessionId"] = json!(session);
         }
         let frame = Frame::text(&message.to_string());
         if self.inner.out.send(encode_client(&frame)).is_err() {
-            self.inner.pending.lock().unwrap().remove(&id);
             return Err(CLOSED.to_string());
         }
         match tokio::time::timeout(CALL_TIMEOUT, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(CLOSED.to_string()),
-            Err(_) => {
-                self.inner.pending.lock().unwrap().remove(&id);
-                Err(format!("DevTools call {method} timed out"))
-            }
+            Err(_) => Err(format!("DevTools call {method} timed out")),
         }
     }
 
     /// Subscribes to protocol events.
+    ///
+    /// `RecvError::Lagged` means events were dropped because the receiver fell behind; consumers
+    /// must resync (for example a settle loop resets its in-flight count). `RecvError::Closed`
+    /// is returned once the connection has closed.
     pub fn events(&self) -> broadcast::Receiver<CdpEvent> {
-        self.inner.events.subscribe()
+        match self.inner.events.lock().unwrap().as_ref() {
+            Some(sender) => sender.subscribe(),
+            None => broadcast::channel(1).1,
+        }
+    }
+
+    /// Resolves once the connection is closed; usable in `select!`.
+    pub async fn closed(&self) {
+        let mut rx = self.inner.closed_tx.subscribe();
+        let _ = rx.wait_for(|closed| *closed).await.is_ok();
+    }
+
+    #[cfg(test)]
+    fn tasks_finished(&self) -> bool {
+        self.reader.is_finished() && self.writer.is_finished()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -232,10 +308,13 @@ impl Cdp {
 
 impl Drop for Cdp {
     fn drop(&mut self) {
+        self.reader.abort();
         let _ = self
             .inner
             .out
             .send(encode_client(&Frame::close(Some(1000), "")));
+        // The writer flushes the queued close frame, then sees the closed flag and ends.
+        self.inner.shut_down();
     }
 }
 
@@ -314,7 +393,10 @@ fn dispatch(inner: &Inner, payload: &[u8]) {
             let _ = sender.send(result);
         }
     } else if let Some(method) = value.get("method").and_then(Value::as_str) {
-        let _ = inner.events.send(CdpEvent {
+        let Some(events) = inner.events.lock().unwrap().clone() else {
+            return;
+        };
+        let _ = events.send(CdpEvent {
             method: method.to_string(),
             params: value.get("params").cloned().unwrap_or(Value::Null),
             session_id: value
@@ -480,6 +562,87 @@ mod tests {
         };
         assert_eq!(pong.opcode, opcode::PONG);
         assert_eq!(pong.payload, b"hi");
+    }
+
+    async fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+        for _ in 0..100 {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        done()
+    }
+
+    #[tokio::test]
+    async fn server_close_ends_tasks_and_wakes_event_readers() {
+        let (url, server) = fake_server().await;
+        let cdp = Cdp::connect(&url).await.unwrap();
+        let mut events = cdp.events();
+        let (stream, _buf) = server.await.unwrap();
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(2), cdp.closed())
+            .await
+            .expect("closed() resolves");
+        let got = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("recv must not hang");
+        assert!(
+            matches!(got, Err(broadcast::error::RecvError::Closed)),
+            "{got:?}"
+        );
+        assert!(
+            wait_until(|| cdp.tasks_finished()).await,
+            "reader and writer must end"
+        );
+        assert!(cdp.is_closed());
+    }
+
+    #[tokio::test]
+    async fn dropping_cdp_ends_the_connection() {
+        let (url, server) = fake_server().await;
+        let cdp = Cdp::connect(&url).await.unwrap();
+        let (mut stream, mut buf) = server.await.unwrap();
+        drop(cdp);
+        // The server sees the close frame and then EOF: the socket halves were released.
+        let eof = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let mut chunk = [0u8; 256];
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+        })
+        .await;
+        assert!(eof.is_ok(), "socket must be closed after drop");
+        let (frames, _) = ws::decode(&buf).unwrap();
+        assert_eq!(frames[0].opcode, opcode::CLOSE);
+    }
+
+    #[tokio::test]
+    async fn cancelled_call_removes_its_pending_entry() {
+        let (url, server) = fake_server().await;
+        let cdp = Cdp::connect(&url).await.unwrap();
+        let _server = server.await.unwrap();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(50),
+            cdp.call(None, "Never.replies", json!({})),
+        )
+        .await;
+        assert!(cdp.inner.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_loopback_urls_are_accepted() {
+        assert_eq!(
+            parse_ws_url("ws://[::1]:9222/devtools/browser/x").unwrap(),
+            ("::1".into(), 9222, "/devtools/browser/x".into())
+        );
+        assert!(parse_ws_url("ws://127.0.0.1:1/x").is_ok());
+        assert!(parse_ws_url("ws://localhost:1/x").is_ok());
+        assert!(parse_ws_url("ws://example.com:9222/x").is_err());
+        assert!(parse_ws_url("ws://10.0.0.1:9222/x").is_err());
     }
 
     #[tokio::test]
