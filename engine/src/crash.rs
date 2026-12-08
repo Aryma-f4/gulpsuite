@@ -76,8 +76,19 @@ pub fn redact(text: &str) -> String {
     let out = regex(&EMAIL, r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
         .replace_all(&out, REDACTED)
         .into_owned();
+    // Runs of 24+ hex/base64 characters. `/` is part of the base64 alphabet but also separates
+    // path segments, so a run containing `/` is only redacted when it looks like base64 (has a
+    // digit, an uppercase and a lowercase letter); plain lowercase paths such as
+    // `engine/src/ui/panels/intruder` survive. Runs without `/` are always redacted.
     regex(&TOKEN, r"[A-Za-z0-9+/]{24,}={0,2}")
-        .replace_all(&out, REDACTED)
+        .replace_all(&out, |caps: &regex::Captures| {
+            let run = &caps[0];
+            let path_like = run.contains('/')
+                && !(run.chars().any(|c| c.is_ascii_digit())
+                    && run.chars().any(|c| c.is_ascii_uppercase())
+                    && run.chars().any(|c| c.is_ascii_lowercase()));
+            if path_like { run.to_string() } else { REDACTED.to_string() }
+        })
         .into_owned()
 }
 
@@ -122,14 +133,14 @@ pub fn build_panic_report(
     message: &str,
     backtrace: &str,
 ) -> String {
-    let message = redact(&truncate_chars(message, MAX_MESSAGE_CHARS));
-    let location = redact(location);
+    // Redact first so a secret straddling the limit is never left as a fragment.
+    let message = truncate_chars(&redact(message), MAX_MESSAGE_CHARS);
     format_panic_report(
         version,
         os,
         arch,
         thread,
-        &location,
+        location,
         &message,
         &redact(backtrace),
     )
@@ -383,6 +394,21 @@ fn launch_crash_window(path: &Path) {
     }
 }
 
+/// Writes a panic report. A main-thread panic ends the process, so the running marker is removed
+/// too; otherwise the next launch would offer a second "closed unexpectedly" report for it.
+fn record_panic(
+    dir: &Path,
+    text: &str,
+    now: OffsetDateTime,
+    main_thread: bool,
+) -> io::Result<PathBuf> {
+    let path = write_report(dir, text, now)?;
+    if main_thread {
+        end_session(dir);
+    }
+    Ok(path)
+}
+
 fn handle_panic(info: &std::panic::PanicHookInfo<'_>, dir: &Path, spawn_crash_window: bool) {
     let payload = info.payload();
     let message = payload
@@ -406,10 +432,11 @@ fn handle_panic(info: &std::panic::PanicHookInfo<'_>, dir: &Path, spawn_crash_wi
         &message,
         &backtrace,
     );
-    let Ok(path) = write_report(dir, &text, OffsetDateTime::now_utc()) else {
+    let is_main = thread == "main";
+    let Ok(path) = record_panic(dir, &text, OffsetDateTime::now_utc(), is_main) else {
         return;
     };
-    if thread == "main" && spawn_crash_window {
+    if is_main && spawn_crash_window {
         launch_crash_window(&path);
     } else {
         push_background(path);
@@ -597,11 +624,53 @@ mod tests {
 
     #[test]
     fn hook_survives_multibyte_message() {
-        let message = redact(&truncate_chars(&"é€😀".repeat(2000), 1000));
+        let message = truncate_chars(&redact(&"é€😀".repeat(2000)), 1000);
         let text = format_panic_report("0.3.0", "macos", "aarch64", "main", "a.rs:1:1", &message, "f");
         assert!(std::str::from_utf8(text.as_bytes()).is_ok());
         let built = build_panic_report("0.3.0", "macos", "aarch64", "t", "a.rs:1:1", &"é€😀".repeat(2000), "f");
         assert!(built.contains("Message:\n"));
+    }
+
+    #[test]
+    fn message_is_redacted_before_truncation() {
+        let raw = format!("{}SECRET0123456789abcdefghijklmnopqrstuvwx tail", "a ".repeat(495));
+        let built = build_panic_report("0.3.0", "m", "a", "t", "a.rs:1:1", &raw, "f");
+        let msg = built
+            .split("Message:\n")
+            .nth(1)
+            .unwrap()
+            .split("\n\nBacktrace:")
+            .next()
+            .unwrap();
+        assert!(!msg.contains("SECRET"), "{msg}");
+        assert!(msg.chars().count() <= MAX_MESSAGE_CHARS);
+        let email = format!("{}x.y@example.org", "a ".repeat(497));
+        let built = build_panic_report("0.3.0", "m", "a", "t", "a.rs:1:1", &email, "f");
+        assert!(!built.contains("x.y@") && !built.contains("example"));
+    }
+
+    #[test]
+    fn paths_in_location_and_backtrace_survive() {
+        let frame = "   3: gulpsuite::ui::app::update\n             at engine/src/ui/panels/intruder.rs:120:9\n   4: x\n             at /Users/dsi/projects/reverse/gulpsuite/engine/src/crash.rs:42:5";
+        let loc = "engine/src/ui/panels/intruder.rs:120:9";
+        let built = build_panic_report("0.3.0", "m", "a", "t", loc, "boom", frame);
+        assert!(built.contains(&format!("Location: {loc}\n")));
+        assert!(built.contains(frame));
+        assert_eq!(
+            redact("k=QWxhZGRpbjpvcGVuIHNlc2FtZQ/QWxhZGRpbjpvcGVuIHNlc2FtZQ9=="),
+            "k=<redacted>"
+        );
+    }
+
+    #[test]
+    fn main_thread_panic_removes_running_marker() {
+        let dir = temp_dir("mainpanic");
+        assert!(start_session(&dir, t0()).is_none());
+        record_panic(&dir, "r", t0(), false).unwrap();
+        assert!(dir.join(MARKER_NAME).exists());
+        record_panic(&dir, "r", t0(), true).unwrap();
+        assert!(start_session(&dir, t0()).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
