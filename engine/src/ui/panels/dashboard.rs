@@ -841,6 +841,61 @@ fn detail_pane(app: &mut App, ui: &mut Ui, commands: &mut Vec<DashboardCommand>)
     });
 }
 
+/// What the Summary's `Session:` row says: the login failure when the scan could not log in,
+/// else the state of the scan's session.
+fn session_text(scanner: &super::scanner::ScannerPanel) -> String {
+    use crate::scanner::session::SessionState;
+    if let Some(why) = &scanner.login_error {
+        return format!("Login failed: {why}");
+    }
+    match scanner.session_state {
+        SessionState::LoggedIn => "Logged in",
+        SessionState::Relogging => "Re-logging in",
+        SessionState::Lost => "Lost (paused)",
+        SessionState::NotUsed => "Not used",
+    }
+    .to_string()
+}
+
+/// The banner over the Summary while the scan waits for the user to log in again.
+fn session_lost_banner(app: &mut App, ui: &mut Ui) {
+    let theme = app.theme.clone();
+    egui::Frame::new()
+        .fill(theme.color("ui.background.2"))
+        .stroke(egui::Stroke::new(1.0, theme.color("ui.icon.warning")))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Session lost. Log in again in the browser, then resume.")
+                        .strong(),
+                );
+                if ui.button("Resume").clicked() {
+                    resume_lost_session(app);
+                }
+            });
+        });
+}
+
+/// Resumes a scan that paused on a lost session: logs in again first (the browser session copies
+/// the proxy's cookies once more), because the next check would otherwise pause the scan at once.
+/// The login runs on the runtime, so the window stays responsive.
+fn resume_lost_session(app: &mut App) {
+    let gate = app.panels.scanner.pause_gate.clone();
+    match app.panels.scanner.session.clone() {
+        Some(session) => {
+            app.runtime_handle().spawn(async move {
+                // A failed login surfaces when the next check loses the session again.
+                let _ = session.renew().await;
+                gate.resume();
+            });
+        }
+        None => gate.resume(),
+    }
+    app.status = "Resuming the scan".into();
+}
+
 fn summary(app: &mut App, ui: &mut Ui, task: &Task) {
     let theme = app.theme.clone();
     let available = ui.available_height().max(420.0);
@@ -856,6 +911,11 @@ fn summary(app: &mut App, ui: &mut Ui, task: &Task) {
         outer_margin: egui::Margin::symmetric(0, 8),
         shadow: egui::Shadow::NONE,
     };
+    if task.kind == TaskKind::Scan
+        && app.panels.scanner.session_state == crate::scanner::session::SessionState::Lost
+    {
+        session_lost_banner(app, ui);
+    }
     ui.columns(2, |columns| {
         card.show(&mut columns[0], |ui| {
             ui.set_min_height((available - 36.0).max(300.0));
@@ -918,6 +978,11 @@ fn summary(app: &mut App, ui: &mut Ui, task: &Task) {
                     ui.label(egui::RichText::new("Configuration:").strong());
                     ui.label(&task.configuration);
                     ui.end_row();
+                    if task.kind == TaskKind::Scan {
+                        ui.label(egui::RichText::new("Session:").strong());
+                        ui.label(session_text(&app.panels.scanner));
+                        ui.end_row();
+                    }
                     ui.label(egui::RichText::new(task_activity_label(task)).strong());
                     let mut active = task.state == TaskState::Running;
                     let can_toggle = task_can_toggle(task) || task.kind == TaskKind::Scan;

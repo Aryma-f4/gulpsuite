@@ -200,6 +200,8 @@ impl WorkspaceAdapter {
             ScanUpdate::AuditItem(_) => {}
             // counters live on panels.scanner.live_counters; Task 10 renders them
             ScanUpdate::Counters { .. } => {}
+            // Kept on the scanner panel for the Summary; the `Progress` before it is logged.
+            ScanUpdate::LoginFailed(_) => {}
             // The state itself is kept on the scanner panel; re-logins and losses are logged. The
             // reason of a loss arrives just before, as a `Progress`.
             ScanUpdate::Session(state) => {

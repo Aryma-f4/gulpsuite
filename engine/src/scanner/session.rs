@@ -431,6 +431,21 @@ impl ScanSession {
         Ok(())
     }
 
+    /// Logs in again with the scope and start URLs of the last login, for a scan the user resumes
+    /// after it lost its session: the browser session copies the proxy's cookies again, and
+    /// credentials and recordings log in anew.
+    pub async fn renew(&self) -> Result<(), String> {
+        let target = self
+            .target
+            .lock()
+            .expect("login target is not poisoned")
+            .clone();
+        let Some((scope, start_urls)) = target else {
+            return Err("the scan never logged in".to_string());
+        };
+        self.login(&scope, &start_urls).await
+    }
+
     /// One login with the configured method, without touching the session state. A re-login
     /// adds to the session cookie names rather than clearing them, so the audit never sees an
     /// empty list while it runs.

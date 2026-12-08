@@ -1359,6 +1359,9 @@ impl App {
                     panels::scanner::ScanUpdate::Session(state) => {
                         self.panels.scanner.session_state = state;
                     }
+                    panels::scanner::ScanUpdate::LoginFailed(why) => {
+                        self.panels.scanner.login_error = Some(why);
+                    }
                 }
             }
             if let Some((findings, pages)) = done {

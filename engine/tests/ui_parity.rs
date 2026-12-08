@@ -99,7 +99,7 @@ fn dashboard_actions_change_task_state() {
 
     harness.get_by_label("Application login").click();
     harness.run();
-    assert!(harness.query_by_label("Use login credentials").is_some());
+    assert!(harness.query_by_label("Use the browser's current session").is_some());
 
     harness.get_by_label("Resource pool").click();
     harness.run();
@@ -2079,4 +2079,119 @@ fn loading_a_saved_config_with_edited_knobs_honours_them() {
     // Matching the tier default keeps the plain tier.
     p.apply_saved_profile(&SavedProfile { name: "y".into(), tier: 2, strength: 2, threshold: 1 });
     assert_eq!(p.preset_name(), "Balanced");
+}
+
+#[test]
+fn login_step_offers_five_modes() {
+    use gulpsuite::ui::panels::scanner::{draw_launcher_step_app_login, LoginMode};
+    let ctx = eframe::egui::Context::default();
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(900.0, 700.0))
+        .build_ui_state(|ui, app: &mut App| draw_launcher_step_app_login(app, ui), App::with_context(&ctx));
+    h.run();
+    for label in [
+        "No login",
+        "Use the browser's current session",
+        "Username and password",
+        "Recorded login",
+        "Headers or token",
+    ] {
+        assert!(h.query_by_label(label).is_some(), "launcher offers {label:?}");
+    }
+    // The session check only matters once there is a login to check.
+    assert!(h.query_by_label("Session check").is_none());
+    h.state_mut().panels.scanner.login_mode = LoginMode::CurrentSession;
+    h.run();
+    assert!(h.query_by_label("Session check").is_some());
+    assert!(h.query_by_label("Automatic").is_some());
+    assert!(h.query_by_label("Use this check").is_some());
+    h.state_mut().panels.scanner.session_check_manual = true;
+    h.run();
+    assert!(h.query_by_label("Regex").is_some());
+}
+
+#[test]
+fn static_headers_build_static_method() {
+    use gulpsuite::scanner::session::LoginMethod;
+    use gulpsuite::ui::panels::scanner::LoginMode;
+    let mut h = harness(false, 1440.0);
+    let panel = &mut h.state_mut().panels.scanner;
+    panel.login_mode = LoginMode::StaticHeaders;
+    panel.static_headers = "Authorization: Bearer abc:def\n\nX-Api-Key:  k1 \nnot a header".into();
+    match panel.login_method(&[]) {
+        LoginMethod::StaticHeaders(headers) => assert_eq!(
+            headers,
+            vec![
+                ("Authorization".to_string(), "Bearer abc:def".to_string()),
+                ("X-Api-Key".to_string(), "k1".to_string()),
+            ]
+        ),
+        _ => panic!("static headers mode builds the static headers method"),
+    }
+}
+
+#[test]
+fn legacy_credentials_migrate_to_credentials_mode() {
+    use gulpsuite::scanner::session::LoginMethod;
+    use gulpsuite::ui::panels::scanner::LoginMode;
+    let mut h = harness(false, 1440.0);
+    let panel = &mut h.state_mut().panels.scanner;
+    // A launcher saved before the login methods existed.
+    let saved = r#"{
+        "seed": "http://127.0.0.1:8080/",
+        "use_login_credentials": true,
+        "use_recorded_logins": false,
+        "login_credentials": [
+            {"label": "Admin login", "username": "alice", "password": "s3cret"},
+            {"label": "Other", "username": "bob", "password": "x"}
+        ],
+        "recorded_logins": []
+    }"#;
+    panel.migrate_legacy_login(saved);
+    assert_eq!(panel.login_mode, LoginMode::Credentials);
+    match panel.login_method(&[]) {
+        LoginMethod::Credentials { login_url, username, password } => {
+            assert_eq!(login_url, None);
+            assert_eq!(username, "alice");
+            assert_eq!(password, "s3cret");
+        }
+        _ => panic!("legacy credentials become the credentials method"),
+    }
+
+    // Credentials that were saved but switched off stay off.
+    let mut off = harness(false, 1440.0);
+    off.state_mut().panels.scanner.migrate_legacy_login(
+        r#"{"use_login_credentials": false, "login_credentials": [{"username": "alice", "password": "p"}]}"#,
+    );
+    assert_eq!(off.state().panels.scanner.login_mode, LoginMode::None);
+}
+
+#[test]
+fn lost_session_shows_banner_and_resume() {
+    use gulpsuite::scanner::session::SessionState;
+    let mut h = harness(false, 1440.0);
+    let scan = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan).unwrap().id;
+    h.state_mut().workspace.tasks.select(scan).unwrap();
+    h.run();
+    assert!(
+        h.query_by_label("Session lost. Log in again in the browser, then resume.").is_none(),
+        "no banner while the session is fine"
+    );
+    assert!(h.query_by_label("Not used").is_some(), "the Summary says the session is not used");
+
+    h.state_mut().panels.scanner.session_state = SessionState::Lost;
+    h.state().panels.scanner.pause_gate.pause();
+    h.run();
+    assert!(h.query_by_label("Session lost. Log in again in the browser, then resume.").is_some());
+    assert!(h.query_by_label("Lost (paused)").is_some());
+    h.get_by_label("Resume").click();
+    h.run();
+    assert!(!h.state().panels.scanner.pause_gate.is_paused(), "Resume un-pauses the gate");
+
+    h.state_mut().panels.scanner.session_state = SessionState::LoggedIn;
+    h.run();
+    assert!(h.query_by_label("Logged in").is_some());
+    h.state_mut().panels.scanner.login_error = Some("no login form".into());
+    h.run();
+    assert!(h.query_by_label("Login failed: no login form").is_some(), "the login failure stays on the Summary");
 }

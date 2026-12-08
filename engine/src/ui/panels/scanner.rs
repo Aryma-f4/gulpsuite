@@ -707,18 +707,76 @@ fn icon_button(
     .inner
 }
 
-#[derive(Clone, Debug)]
-pub struct AppLoginCredential {
-    pub label: String,
-    pub username: String,
-    pub password: String,
+/// How the launcher's Application login step logs a scan in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoginMode {
+    #[default]
+    None,
+    CurrentSession,
+    Credentials,
+    Recorded,
+    StaticHeaders,
 }
 
-#[derive(Clone, Debug)]
-pub struct RecordedLoginSequence {
-    pub label: String,
-    pub events_count: usize,
-    pub script: String,
+/// The login settings of a launcher saved before the login methods existed: a checkbox and a list
+/// of credentials. Read from the old JSON by [`ScannerPanel::migrate_legacy_login`].
+#[derive(Default, serde::Deserialize)]
+struct LegacyLogin {
+    #[serde(default)]
+    use_login_credentials: bool,
+    #[serde(default)]
+    login_credentials: Vec<LegacyCredential>,
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyCredential {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+}
+
+/// A saved recording as the replayer's, for the scan session to play.
+fn recording_of(saved: &crate::project::SavedRecording) -> crate::replay::Recording {
+    crate::replay::Recording {
+        name: saved.name.clone(),
+        host: saved.host.clone(),
+        steps: saved
+            .steps
+            .iter()
+            .map(|step| crate::replay::Step {
+                method: step.method.clone(),
+                url: step.url.clone(),
+                request: step.request.clone(),
+                response: step.response.clone(),
+                status: step.status,
+            })
+            .collect(),
+    }
+}
+
+/// The login recordings the launcher can offer: the replayer's current one.
+fn saved_recordings(app: &App) -> Vec<crate::project::SavedRecording> {
+    app.panels
+        .replayer
+        .recording
+        .iter()
+        .map(|recording| crate::project::SavedRecording {
+            name: recording.name.clone(),
+            host: recording.host.clone(),
+            steps: recording
+                .steps
+                .iter()
+                .map(|step| crate::project::SavedStep {
+                    method: step.method.clone(),
+                    url: step.url.clone(),
+                    request: step.request.clone(),
+                    response: step.response.clone(),
+                    status: step.status,
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -858,15 +916,18 @@ pub struct ScannerPanel {
     pub profile: crate::scanner::profile::ScanProfile,
     pub save_config_name: String,
     pub use_browser_for_crawl: bool,
-    pub use_login_credentials: bool,
-    pub use_recorded_logins: bool,
-    pub login_credentials: Vec<AppLoginCredential>,
-    pub new_cred_label: String,
-    pub new_cred_user: String,
-    pub new_cred_pass: String,
-    pub recorded_logins: Vec<RecordedLoginSequence>,
-    pub new_rec_label: String,
-    pub new_rec_script: String,
+    pub login_mode: LoginMode,
+    pub login_url: String,
+    pub login_username: String,
+    pub login_password: String,
+    /// `SavedRecording.name` of the recording to log in with.
+    pub login_recording: Option<String>,
+    /// "Name: value" per line.
+    pub static_headers: String,
+    pub session_check_manual: bool,
+    pub session_check_url: String,
+    pub session_check_pattern: String,
+    pub session_check_regex: bool,
     pub resource_pool_mode: usize,
     pub resource_pool_name: String,
     pub resource_pool_concurrency: usize,
@@ -925,9 +986,63 @@ pub struct ScannerPanel {
     pub live_counters: Counters,
     /// State of the running scan's session, from `ScanUpdate::Session`.
     pub session_state: crate::scanner::session::SessionState,
+    /// The running scan's session, so the Dashboard can renew it when the user resumes.
+    pub session: Option<Arc<crate::scanner::session::ScanSession>>,
+    /// Why the running (or last) scan's login failed, kept after the scan ends.
+    pub login_error: Option<String>,
 }
 
 impl ScannerPanel {
+    /// The login the launcher describes. A recorded login whose recording is not among
+    /// `recordings` is `None`: the launcher refuses to start such a scan.
+    pub fn login_method(
+        &self,
+        recordings: &[crate::project::SavedRecording],
+    ) -> crate::scanner::session::LoginMethod {
+        use crate::scanner::session::LoginMethod;
+        match self.login_mode {
+            LoginMode::None => LoginMethod::None,
+            LoginMode::CurrentSession => LoginMethod::CurrentSession,
+            LoginMode::Credentials => LoginMethod::Credentials {
+                login_url: Some(self.login_url.trim().to_string()).filter(|u| !u.is_empty()),
+                username: self.login_username.clone(),
+                password: self.login_password.clone(),
+            },
+            LoginMode::Recorded => self
+                .login_recording
+                .as_ref()
+                .and_then(|name| recordings.iter().find(|r| &r.name == name))
+                .map(|saved| LoginMethod::Recorded(recording_of(saved)))
+                .unwrap_or(LoginMethod::None),
+            LoginMode::StaticHeaders => LoginMethod::StaticHeaders(
+                self.static_headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+                    .filter(|(name, _)| !name.is_empty())
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Reads the login settings of a launcher saved before the login methods: a launcher that
+    /// used login credentials logs in with its first credential. Anything else is left alone.
+    pub fn migrate_legacy_login(&mut self, saved_json: &str) {
+        let Ok(legacy) = serde_json::from_str::<LegacyLogin>(saved_json) else {
+            return;
+        };
+        if let Some(first) = legacy
+            .login_credentials
+            .into_iter()
+            .next()
+            .filter(|_| legacy.use_login_credentials)
+        {
+            self.login_mode = LoginMode::Credentials;
+            self.login_username = first.username;
+            self.login_password = first.password;
+        }
+    }
+
     /// Upsert a live audit item by URL: replace in place (keeping position) or append.
     pub fn upsert_audit_item(&mut self, item: AuditItemUpdate) {
         match self.audit_items.iter_mut().find(|e| e.url == item.url) {
@@ -1005,15 +1120,18 @@ impl Default for ScannerPanel {
             ),
             save_config_name: String::new(),
             use_browser_for_crawl: true,
-            use_login_credentials: false,
-            use_recorded_logins: false,
-            login_credentials: Vec::new(),
-            new_cred_label: String::new(),
-            new_cred_user: String::new(),
-            new_cred_pass: String::new(),
-            recorded_logins: Vec::new(),
-            new_rec_label: String::new(),
-            new_rec_script: String::new(),
+            login_mode: LoginMode::None,
+            login_url: String::new(),
+            login_username: String::new(),
+            login_password: String::new(),
+            login_recording: None,
+            static_headers: String::new(),
+            session_check_manual: false,
+            session_check_url: String::new(),
+            session_check_pattern: String::new(),
+            session_check_regex: false,
+            session: None,
+            login_error: None,
             resource_pool_mode: 0,
             resource_pool_name: "Default resource pool".into(),
             resource_pool_concurrency: 10,
@@ -2471,19 +2589,20 @@ fn draw_preset_mode_card(
 }
 
 /// Step 2: `Application login`.
-fn draw_launcher_step_app_login(app: &mut App, ui: &mut Ui) {
+pub fn draw_launcher_step_app_login(app: &mut App, ui: &mut Ui) {
     let theme = app.theme.clone();
     heading(ui, &theme, "Application login");
     ui.add_space(4.0);
     ui.label(
         RichText::new(
-            "Provide login credentials or recorded login sequences for Gulp Scanner to submit when it finds login forms during the crawl.",
+            "Choose how the scan logs in, so it can reach the pages behind the login. Each scan keeps its own cookies.",
         )
         .size(12.5)
         .color(theme.color("ui.text.body")),
     );
     ui.add_space(10.0);
 
+    let recordings = saved_recordings(app);
     let panel = &mut app.panels.scanner;
     ui.horizontal(|ui| {
         paint_launcher_icon(
@@ -2492,119 +2611,105 @@ fn draw_launcher_step_app_login(app: &mut App, ui: &mut Ui) {
             theme.color("ui.icon.default"),
             LauncherIcon::AppLogin,
         );
-        ui.checkbox(&mut panel.use_login_credentials, "Use login credentials");
+        ui.radio_value(&mut panel.login_mode, LoginMode::None, "No login");
     });
-    if panel.use_login_credentials {
-        let mut del = None;
-        if !panel.login_credentials.is_empty() {
-            egui::Grid::new("scanner-login-creds-grid")
-                .num_columns(4)
-                .striped(true)
-                .show(ui, |ui| {
-                    ui.strong("Label");
-                    ui.strong("Username");
-                    ui.strong("Password");
-                    ui.strong("");
-                    ui.end_row();
-                    for (idx, cred) in panel.login_credentials.iter().enumerate() {
-                        ui.label(&cred.label);
-                        ui.monospace(&cred.username);
-                        ui.monospace("••••••••");
-                        if ui.small_button("Remove").clicked() {
-                            del = Some(idx);
-                        }
-                        ui.end_row();
-                    }
-                });
-        }
-        if let Some(i) = del {
-            panel.login_credentials.remove(i);
-        }
+    ui.radio_value(
+        &mut panel.login_mode,
+        LoginMode::CurrentSession,
+        "Use the browser's current session",
+    );
+    if panel.login_mode == LoginMode::CurrentSession {
+        ui.label(
+            RichText::new("Copies the in-scope cookies the proxy has seen into this scan's own jar.")
+                .size(12.0)
+                .color(theme.color("ui.text.body")),
+        );
+    }
+    ui.radio_value(
+        &mut panel.login_mode,
+        LoginMode::Credentials,
+        "Username and password",
+    );
+    if panel.login_mode == LoginMode::Credentials {
         ui.horizontal_wrapped(|ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut panel.new_cred_label)
-                    .hint_text("Label (e.g. Admin login)")
-                    .desired_width(140.0),
+                egui::TextEdit::singleline(&mut panel.login_url)
+                    .hint_text("Login page URL (optional)")
+                    .desired_width(240.0),
             );
             ui.add(
-                egui::TextEdit::singleline(&mut panel.new_cred_user)
+                egui::TextEdit::singleline(&mut panel.login_username)
                     .hint_text("Username")
                     .desired_width(130.0),
             );
             ui.add(
-                egui::TextEdit::singleline(&mut panel.new_cred_pass)
+                egui::TextEdit::singleline(&mut panel.login_password)
                     .password(true)
                     .hint_text("Password")
                     .desired_width(130.0),
             );
-            if ui.button("Add credential").clicked() && !panel.new_cred_user.trim().is_empty() {
-                panel.login_credentials.push(AppLoginCredential {
-                    label: if panel.new_cred_label.trim().is_empty() {
-                        panel.new_cred_user.clone()
-                    } else {
-                        panel.new_cred_label.clone()
-                    },
-                    username: panel.new_cred_user.clone(),
-                    password: panel.new_cred_pass.clone(),
-                });
-                panel.new_cred_label.clear();
-                panel.new_cred_user.clear();
-                panel.new_cred_pass.clear();
-            }
         });
     }
-
-    ui.add_space(10.0);
-    ui.separator();
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        paint_launcher_icon(
-            ui,
-            Vec2::new(16.0, 16.0),
-            theme.color("ui.icon.default"),
-            LauncherIcon::RecordR,
-        );
-        panel.use_recorded_logins = false;
-        ui.add_enabled(false, egui::Checkbox::new(&mut panel.use_recorded_logins, "Use recorded login sequences (Navigation Recorder JSON)"))
-            .on_disabled_hover_text("Not supported yet — use the username / password credentials above to authenticate");
-    });
-    if panel.use_recorded_logins {
-        let mut del_rec = None;
-        for (idx, seq) in panel.recorded_logins.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&seq.label).strong());
-                ui.label(format!("({} bytes)", seq.events_count));
-                if ui.small_button("Remove").clicked() {
-                    del_rec = Some(idx);
-                }
-            });
-        }
-        if let Some(i) = del_rec {
-            panel.recorded_logins.remove(i);
-        }
-        ui.horizontal(|ui| {
-            ui.label("Label:");
-            ui.add(
-                egui::TextEdit::singleline(&mut panel.new_rec_label)
-                    .desired_width((ui.available_width() - 180.0).max(140.0)),
+    ui.radio_value(&mut panel.login_mode, LoginMode::Recorded, "Recorded login");
+    if panel.login_mode == LoginMode::Recorded {
+        if recordings.is_empty() {
+            ui.label(
+                RichText::new("No saved recordings. Record a login in the Replayer first.")
+                    .size(12.0)
+                    .color(theme.color("ui.text.body")),
             );
-            if ui.button("Add recorded login").clicked() && !panel.new_rec_label.trim().is_empty() {
-                panel.recorded_logins.push(RecordedLoginSequence {
-                    label: panel.new_rec_label.clone(),
-                    events_count: panel.new_rec_script.len(),
-                    script: panel.new_rec_script.clone(),
-                });
-                panel.new_rec_label.clear();
-                panel.new_rec_script.clear();
+        }
+        for recording in &recordings {
+            let selected = panel.login_recording.as_deref() == Some(recording.name.as_str());
+            if ui
+                .radio(
+                    selected,
+                    format!("{} ({} steps)", recording.name, recording.steps.len()),
+                )
+                .clicked()
+            {
+                panel.login_recording = Some(recording.name.clone());
             }
-        });
+        }
+    }
+    ui.radio_value(
+        &mut panel.login_mode,
+        LoginMode::StaticHeaders,
+        "Headers or token",
+    );
+    if panel.login_mode == LoginMode::StaticHeaders {
         ui.add(
-            egui::TextEdit::multiline(&mut panel.new_rec_script)
+            egui::TextEdit::multiline(&mut panel.static_headers)
                 .font(egui::TextStyle::Monospace)
-                .hint_text("Paste recorded login sequence script (JSON) here…")
+                .hint_text("Authorization: Bearer ...\nX-Api-Key: ...")
                 .desired_rows(3)
                 .desired_width(f32::INFINITY),
         );
+    }
+
+    if panel.login_mode != LoginMode::None {
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        heading(ui, &theme, "Session check");
+        ui.add_space(4.0);
+        ui.radio_value(&mut panel.session_check_manual, false, "Automatic");
+        ui.radio_value(&mut panel.session_check_manual, true, "Use this check");
+        if panel.session_check_manual {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut panel.session_check_url)
+                        .hint_text("Page that needs the session (URL)")
+                        .desired_width(260.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut panel.session_check_pattern)
+                        .hint_text("Text the page shows when logged in")
+                        .desired_width(220.0),
+                );
+                ui.checkbox(&mut panel.session_check_regex, "Regex");
+            });
+        }
     }
 }
 
@@ -3753,6 +3858,7 @@ pub(crate) fn start(app: &mut App) {
     // A new scan starts from zero: no previous scan's totals or audit rows.
     app.panels.scanner.live_counters = Counters::default();
     app.panels.scanner.session_state = crate::scanner::session::SessionState::NotUsed;
+    app.panels.scanner.login_error = None;
     app.panels.scanner.audit_items.clear();
     app.panels.scanner.running = true;
     app.panels.scanner.completed_steps = 0;
@@ -3812,18 +3918,31 @@ pub(crate) fn start(app: &mut App) {
         .split([',', ' ', '\t', '\n'])
         .filter_map(|part| part.trim().parse().ok())
         .collect();
-    // Until the launcher offers the login methods, "Use login credentials" logs in with the first
-    // credential through the login form the session finds.
-    let login_method = match app.panels.scanner.login_credentials.first() {
-        Some(cred) if app.panels.scanner.use_login_credentials => {
-            crate::scanner::session::LoginMethod::Credentials {
-                login_url: None,
-                username: cred.username.clone(),
-                password: cred.password.clone(),
-            }
-        }
-        _ => crate::scanner::session::LoginMethod::None,
-    };
+    let recordings = saved_recordings(app);
+    if app.panels.scanner.login_mode == LoginMode::Recorded
+        && !matches!(
+            app.panels.scanner.login_method(&recordings),
+            crate::scanner::session::LoginMethod::Recorded(_)
+        )
+    {
+        app.status = "Pick a recorded login in the launcher's Application login step".into();
+        return;
+    }
+    let login_method = app.panels.scanner.login_method(&recordings);
+    let manual_check = (app.panels.scanner.session_check_manual
+        && !matches!(login_method, crate::scanner::session::LoginMethod::None))
+    .then(|| {
+        let pattern = app.panels.scanner.session_check_pattern.clone();
+        let indicator = if app.panels.scanner.session_check_regex {
+            crate::scanner::session::ManualIndicator::Regex(pattern)
+        } else {
+            crate::scanner::session::ManualIndicator::Text(pattern)
+        };
+        (
+            app.panels.scanner.session_check_url.trim().to_string(),
+            indicator,
+        )
+    });
     let has_auth = !matches!(login_method, crate::scanner::session::LoginMethod::None);
     let active_bchecks: Vec<CustomScanCheck> = if app.panels.scanner.bchecks_master_enabled {
         app.panels
@@ -3843,6 +3962,7 @@ pub(crate) fn start(app: &mut App) {
         login_method,
         pause_gate.clone(),
     ));
+    app.panels.scanner.session = Some(session.clone());
     let runtime = app.runtime_handle();
 
     let (tx, rx) = std::sync::mpsc::channel::<ScanUpdate>();
@@ -3866,6 +3986,7 @@ pub(crate) fn start(app: &mut App) {
                 }
             }
             if let Err(e) = session.login(&login_scope, &target_urls).await {
+                let _ = tx.send(ScanUpdate::LoginFailed(e.clone()));
                 let _ = tx.send(ScanUpdate::Progress(format!("Login failed: {e}")));
                 let _ = tx.send(ScanUpdate::Done {
                     findings: vec![],
@@ -3875,8 +3996,10 @@ pub(crate) fn start(app: &mut App) {
             }
             if has_auth {
                 let _ = tx.send(ScanUpdate::Session(session.state()));
-                // No check is set by hand yet, so learn one from the start URLs.
-                if session.learn_check(&target_urls).await.is_none() {
+                // A check set by hand replaces the automatic one; learning would overwrite it.
+                if let Some((url, indicator)) = manual_check {
+                    session.set_manual_check(url, indicator);
+                } else if session.learn_check(&target_urls).await.is_none() {
                     let _ = tx.send(ScanUpdate::Progress(
                         "Session check off: no page looks different without the session".into(),
                     ));
@@ -4293,6 +4416,8 @@ pub enum ScanUpdate {
     },
     /// The scan session changed state (logged in, re-logging in, lost).
     Session(crate::scanner::session::SessionState),
+    /// The login before the crawl failed; the reason stays on the task Summary.
+    LoginFailed(String),
 }
 
 /// Running totals across the whole audit.
