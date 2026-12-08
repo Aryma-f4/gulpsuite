@@ -20,7 +20,7 @@ pub const MAX_ISSUE_URL: usize = 7_500;
 
 const MAX_MESSAGE_CHARS: usize = 1_000;
 const MAX_TITLE_CHARS: usize = 80;
-const MARKER_NAME: &str = "running";
+const MARKER_PREFIX: &str = "running-";
 const PANIC_HEADER: &str = "Gulpsuite crash report";
 const EXIT_HEADER: &str = "Gulpsuite closed unexpectedly";
 const TRUNCATION_NOTE: &str =
@@ -366,30 +366,110 @@ pub fn save_edited(path: &Path, text: &str) -> io::Result<()> {
     fs::write(path, text)
 }
 
-/// Begins a session. A leftover marker means the previous run did not exit cleanly, so an
-/// unexpected-exit report is written and its path returned. Then a fresh marker is written.
-pub fn start_session(dir: &Path, now: OffsetDateTime) -> Option<PathBuf> {
-    let marker = dir.join(MARKER_NAME);
-    let stale = fs::read_to_string(&marker).ok();
-    let report = stale.map(|previous| {
-        let previous = previous.trim();
-        let previous = if previous.is_empty() { "unknown" } else { previous };
-        let text = format_unexpected_exit_report(
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            &redact(previous),
-        );
-        write_report(dir, &text, now).ok()
-    });
-    let _ = fs::create_dir_all(dir);
-    let _ = fs::write(&marker, rfc3339(now));
-    report.flatten()
+/// This process's session in one crash folder: its `running-<pid>` marker, held open with an
+/// exclusive lock until the session ends. The OS releases the lock when the process dies in any
+/// way, so a marker whose lock can be taken belongs to an instance that did not exit cleanly.
+struct Session {
+    dir: PathBuf,
+    marker: PathBuf,
+    _lock: fs::File,
 }
 
-/// Ends a session cleanly by removing the marker.
+static SESSIONS: Mutex<Vec<Session>> = Mutex::new(Vec::new());
+
+fn sessions() -> std::sync::MutexGuard<'static, Vec<Session>> {
+    SESSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn markers(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(MARKER_PREFIX))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort();
+    found
+}
+
+/// Reads a marker whose lock is free, i.e. one left by an instance that is gone. `None` when
+/// another live instance holds it or it cannot be checked.
+fn read_stale_marker(marker: &Path) -> Option<String> {
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(marker).ok()?;
+    file.try_lock().ok()?;
+    let mut launched = String::new();
+    let _ = io::Read::read_to_string(&mut file, &mut launched);
+    Some(launched)
+}
+
+fn write_unexpected_exit_report(dir: &Path, launched: &str, now: OffsetDateTime) -> Option<PathBuf> {
+    let launched = launched.trim();
+    let launched = if launched.is_empty() { "unknown" } else { launched };
+    let text = format_unexpected_exit_report(
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &redact(launched),
+    );
+    write_report(dir, &text, now).ok()
+}
+
+/// Begins this process's session in `dir`. Every `running-*` marker whose lock is free was left
+/// by an instance that did not exit cleanly: each gets one unexpected-exit report, whose paths
+/// are returned, and is deleted. Markers still locked belong to live instances and are left
+/// alone. Then this process writes and locks its own `running-<pid>` marker. Calling it again
+/// for the same folder while the session is open reports nothing new.
+pub fn start_session(dir: &Path, now: OffsetDateTime) -> Vec<PathBuf> {
+    let _ = fs::create_dir_all(dir);
+    let mut sessions = sessions();
+    let mut reports = Vec::new();
+    for marker in markers(dir) {
+        if let Some(launched) = read_stale_marker(&marker) {
+            reports.extend(write_unexpected_exit_report(dir, &launched, now));
+            let _ = fs::remove_file(&marker);
+        }
+    }
+    if !sessions.iter().any(|s| s.dir == dir) {
+        let marker = dir.join(format!("{MARKER_PREFIX}{}", std::process::id()));
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&marker);
+        if let Ok(mut file) = opened {
+            // Without lock support (some network file systems) the marker still records the
+            // launch; it is then never taken for stale, so no false report is shown.
+            let _ = file.try_lock();
+            let _ = io::Write::write_all(&mut file, rfc3339(now).as_bytes());
+            sessions.push(Session {
+                dir: dir.to_path_buf(),
+                marker,
+                _lock: file,
+            });
+        }
+    }
+    reports
+}
+
+/// Ends this process's session in `dir` cleanly: releases and deletes its own marker only.
 pub fn end_session(dir: &Path) {
-    let _ = fs::remove_file(dir.join(MARKER_NAME));
+    let session = {
+        let mut sessions = sessions();
+        let index = sessions.iter().position(|s| s.dir == dir);
+        index.map(|i| sessions.remove(i))
+    };
+    if let Some(session) = session {
+        let marker = session.marker.clone();
+        drop(session);
+        let _ = fs::remove_file(marker);
+    }
 }
 
 fn message_line(report_text: &str) -> Option<&str> {
@@ -753,26 +833,85 @@ mod tests {
     #[test]
     fn marker_is_not_a_report_and_survives_pruning() {
         let dir = temp_dir("marker");
-        assert!(start_session(&dir, t0()).is_none());
+        assert!(start_session(&dir, t0()).is_empty());
         for i in 0..25 {
             write_report(&dir, "x", t0() + Duration::seconds(i)).unwrap();
         }
-        assert!(dir.join(MARKER_NAME).exists());
+        assert!(own_marker(&dir).exists());
+        end_session(&dir);
         assert!(pending_reports(&dir).iter().all(|p| p.extension().unwrap() == "txt"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn own_marker(dir: &Path) -> PathBuf {
+        dir.join(format!("running-{}", std::process::id()))
+    }
+
+    /// A marker left by an instance that was killed: present, but nobody holds its lock.
+    fn stale_marker(dir: &Path, pid: u32, launched: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let marker = dir.join(format!("running-{pid}"));
+        fs::write(&marker, launched).unwrap();
+        marker
     }
 
     #[test]
     fn stale_marker_yields_one_unexpected_exit_report() {
         let dir = temp_dir("session");
-        assert!(start_session(&dir, t0()).is_none());
-        let path = start_session(&dir, t0() + Duration::seconds(5)).expect("stale marker");
-        let report = read_report(&path).unwrap();
+        let marker = stale_marker(&dir, 4_000_000_001, "2023-11-14T22:13:20Z");
+        let reports = start_session(&dir, t0() + Duration::seconds(5));
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        let report = read_report(&reports[0]).unwrap();
         assert!(report.text.starts_with("Gulpsuite closed unexpectedly"));
         assert!(report.text.contains("Previous launch: 2023-11-14T22:13:20Z"));
         assert_eq!(report.kind, CrashKind::UnexpectedExit);
+        assert!(!marker.exists(), "a reported stale marker is deleted");
+        assert!(own_marker(&dir).exists());
         end_session(&dir);
-        assert!(start_session(&dir, t0() + Duration::seconds(10)).is_none());
+        assert!(!own_marker(&dir).exists());
+        assert!(start_session(&dir, t0() + Duration::seconds(10)).is_empty());
+        end_session(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_stale_marker_gets_its_own_report() {
+        let dir = temp_dir("stale-two");
+        stale_marker(&dir, 4_000_000_002, "2023-11-14T22:13:20Z");
+        stale_marker(&dir, 4_000_000_003, "2023-11-14T22:13:21Z");
+        let reports = start_session(&dir, t0() + Duration::seconds(5));
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        end_session(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_live_instance_marker_is_left_alone() {
+        let dir = temp_dir("live");
+        let marker = stale_marker(&dir, 4_000_000_004, "2023-11-14T22:13:20Z");
+        // Another running instance holds the lock on its marker.
+        let held = fs::OpenOptions::new().read(true).write(true).open(&marker).unwrap();
+        held.try_lock().unwrap();
+        assert!(start_session(&dir, t0()).is_empty());
+        assert!(marker.exists(), "a live instance keeps its marker");
+        // That instance quits cleanly: our session's end removes only our own marker.
+        end_session(&dir);
+        assert!(marker.exists());
+        assert!(!own_marker(&dir).exists());
+        // Once it is killed, its lock is released and the next start reports it.
+        drop(held);
+        assert_eq!(start_session(&dir, t0()).len(), 1);
+        end_session(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_start_in_the_same_process_reports_nothing() {
+        let dir = temp_dir("restart");
+        assert!(start_session(&dir, t0()).is_empty());
+        assert!(start_session(&dir, t0()).is_empty());
+        assert!(own_marker(&dir).exists());
+        end_session(&dir);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -879,11 +1018,13 @@ mod tests {
     #[test]
     fn main_thread_panic_removes_running_marker() {
         let dir = temp_dir("mainpanic");
-        assert!(start_session(&dir, t0()).is_none());
+        assert!(start_session(&dir, t0()).is_empty());
         record_panic(&dir, "r", t0(), false).unwrap();
-        assert!(dir.join(MARKER_NAME).exists());
+        assert!(own_marker(&dir).exists());
         record_panic(&dir, "r", t0(), true).unwrap();
-        assert!(start_session(&dir, t0()).is_none());
+        assert!(!own_marker(&dir).exists());
+        assert!(start_session(&dir, t0()).is_empty());
+        end_session(&dir);
         let _ = fs::remove_dir_all(&dir);
     }
 

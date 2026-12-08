@@ -745,11 +745,29 @@ impl App {
             app.check_for_updates(false);
         }
         if let Some(dir) = crate::crash::crash_dir() {
-            app.crash_queue =
-                crate::ui::crash_dialog::startup_queue(&dir, time::OffsetDateTime::now_utc());
-            app.crash_session = Some(dir);
+            app.attach_crash_session(dir, time::OffsetDateTime::now_utc());
         }
         app
+    }
+
+    /// Starts this app's crash session in `dir` and queues the reports to offer.
+    pub fn attach_crash_session(&mut self, dir: std::path::PathBuf, now: time::OffsetDateTime) {
+        self.crash_queue = crate::ui::crash_dialog::startup_queue(&dir, now);
+        self.crash_session = Some(dir);
+    }
+
+    /// What a clean exit does: stops the running scan and ends the crash session.
+    fn shut_down(&mut self) {
+        self.stop_scan_on_exit();
+        if let Some(dir) = self.crash_session.take() {
+            crate::crash::end_session(&dir);
+        }
+    }
+
+    /// Runs the clean-exit steps before "Relaunch Gulpsuite" ends this process, which skips
+    /// `on_exit`; otherwise the new instance would report this one as closed unexpectedly.
+    pub fn prepare_relaunch(&mut self) {
+        self.shut_down();
     }
 
     /// Builds both native and headless workspaces with the same font families and metrics.
@@ -2208,10 +2226,7 @@ impl eframe::App for App {
 
     /// Quitting stops the running scan, so its headless browser does not outlive the app.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.stop_scan_on_exit();
-        if let Some(dir) = &self.crash_session {
-            crate::crash::end_session(dir);
-        }
+        self.shut_down();
     }
 }
 
@@ -4899,7 +4914,9 @@ impl App {
                                 }
                             }
                             if primary_button(ui, &theme, "Relaunch Gulpsuite").clicked() {
-                                if let Err(err) = crate::updater::relaunch_current_executable() {
+                                if let Err(err) = crate::updater::relaunch_current_executable(
+                                    || self.prepare_relaunch(),
+                                ) {
                                     self.update_status_message = err;
                                 }
                             }

@@ -122,7 +122,7 @@ pub fn startup_queue(dir: &Path, now: OffsetDateTime) -> VecDeque<CrashDialog> {
     let paths = unclean.iter().cloned().chain(
         crash::pending_reports(dir)
             .into_iter()
-            .filter(|p| Some(p) != unclean.as_ref()),
+            .filter(|p| !unclean.contains(p)),
     );
     paths
         .filter_map(|path| crash::read_report(&path).ok())

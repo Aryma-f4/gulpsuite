@@ -197,14 +197,15 @@ fn background_panic_shows_dialog_once_per_launch() {
 #[test]
 fn startup_offers_unclean_exit_first_then_pending_reports_once_each() {
     let dir = temp_dir("startup");
-    // A previous session that never ended leaves its marker behind.
-    assert!(crash::start_session(&dir, OffsetDateTime::now_utc()).is_none());
+    // A previous instance that was killed left its marker behind, unlocked.
+    std::fs::write(dir.join("running-4000000010"), "2026-12-08T00:00:00Z").unwrap();
     let now = OffsetDateTime::now_utc();
     let older =
         crash::write_report(&dir, &panic_report_text(), now - time::Duration::minutes(2)).unwrap();
-    let newer =
-        crash::write_report(&dir, &panic_report_text(), now - time::Duration::minutes(1)).unwrap();
+    let other = panic_report_text().replace("index out of bounds", "attempt to divide by zero");
+    let newer = crash::write_report(&dir, &other, now - time::Duration::minutes(1)).unwrap();
     let queue = gulpsuite::ui::crash_dialog::startup_queue(&dir, now);
+    crash::end_session(&dir);
     let kinds: Vec<_> = queue.iter().map(|d| d.report.kind.clone()).collect();
     assert_eq!(
         kinds,
@@ -216,4 +217,23 @@ fn startup_offers_unclean_exit_first_then_pending_reports_once_each() {
     );
     assert_eq!(queue[1].report.path, older);
     assert_eq!(queue[2].report.path, newer);
+}
+
+#[test]
+fn relaunch_cleanup_ends_the_crash_session() {
+    let dir = temp_dir("relaunch");
+    let now = OffsetDateTime::now_utc();
+    let mut app = App::with_context(&eframe::egui::Context::default());
+    app.attach_crash_session(dir.clone(), now);
+    let own = dir.join(format!("running-{}", std::process::id()));
+    assert!(own.exists(), "the session marker is written");
+    // What "Relaunch Gulpsuite" runs once the new instance is spawned, before this one exits.
+    app.prepare_relaunch();
+    assert!(!own.exists(), "the marker is gone, so the next launch reports nothing");
+    let leftover: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("running-"))
+        .collect();
+    assert!(leftover.is_empty(), "{leftover:?}");
 }

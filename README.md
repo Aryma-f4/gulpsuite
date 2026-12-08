@@ -11,7 +11,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/Aryma-f4/gulpsuite?style=flat-square&color=f56700&label=release)](https://github.com/Aryma-f4/gulpsuite/releases/latest)
 [![Listed in Awesome Reverse-Engineered](https://img.shields.io/badge/listed%20in-awesome--reverse--engineered-ffb000?style=flat-square&labelColor=0e0f0d)](https://github.com/alexgaoth/awesome-reverse-engineered)
 [![Build Status](https://img.shields.io/github/actions/workflow/status/Aryma-f4/gulpsuite/release.yml?style=flat-square&label=installers)](https://github.com/Aryma-f4/gulpsuite/actions)
-[![Rust](https://img.shields.io/badge/rust-1.78%2B-f56700?style=flat-square&logo=rust)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.89%2B-f56700?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Memory Footprint](https://img.shields.io/badge/RAM-~50%20MB%20idle-1f883d?style=flat-square)](#why-gulpsuite-performance--memory-benchmarks)
 [![Cold Start](https://img.shields.io/badge/startup-%3C%200.2s-0068b5?style=flat-square)](#why-gulpsuite-performance--memory-benchmarks)
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-5b4fff?style=flat-square)](https://github.com/Aryma-f4/gulpsuite/releases/latest)
@@ -278,7 +278,7 @@ Interactive HTTP request manipulation and replay across multiple grouped tabs, f
 ## Building from Source
 
 ### Prerequisites
-- Rust toolchain (`rustup`, `cargo` 1.78+)
+- Rust toolchain (`rustup`, `cargo` 1.89+)
 - Python 3 (for cross-platform installer packaging)
 
 ### Build Release Binaries & Run Full Test Suite

@@ -692,8 +692,10 @@ pub fn replace_current_executable(new_bin: &Path) -> Result<PathBuf, String> {
     Ok(current)
 }
 
-/// Spawns a fresh instance of the currently installed Gulpsuite executable and exits the current process.
-pub fn relaunch_current_executable() -> Result<(), String> {
+/// Spawns a fresh instance of the currently installed Gulpsuite executable, runs `before_exit`
+/// (the app's clean-exit steps, which `process::exit` would otherwise skip) and exits the
+/// current process. When the spawn fails, nothing else runs and the error is returned.
+pub fn relaunch_current_executable(before_exit: impl FnOnce()) -> Result<(), String> {
     let exe = std::env::var_os("APPIMAGE")
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok())
@@ -701,6 +703,7 @@ pub fn relaunch_current_executable() -> Result<(), String> {
     std::process::Command::new(&exe)
         .spawn()
         .map_err(|e| format!("Failed to relaunch {}: {e}", exe.display()))?;
+    before_exit();
     std::process::exit(0);
 }
 

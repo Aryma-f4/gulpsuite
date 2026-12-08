@@ -9,7 +9,7 @@ By contributing to Gulpsuite, you agree that your contributions will be licensed
 ## Development Workflow
 
 1. **Prerequisites**:
-   - Rust `1.78+` (`rustup` / `cargo`)
+   - Rust `1.89+` (`rustup` / `cargo`)
    - Python `3.10+` (for cross-platform installer packaging)
 
 2. **Build & Run the Full Test Suite**:
