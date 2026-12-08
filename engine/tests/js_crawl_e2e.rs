@@ -1,0 +1,306 @@
+//! The JavaScript crawl's page driver against a real headless Chromium and a fixture SPA on
+//! loopback. Gated like the other browser tests: set `GULPSUITE_TEST_CHROMIUM` and run with
+//! `--include-ignored`.
+
+use gulpsuite::browser::{BrowserInstall, DevToolsBrowser, LaunchConfig};
+use gulpsuite::proxy::Proxy;
+use gulpsuite::scanner::js_crawl::page::{self, Snapshot};
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const SPA: &str = r##"<!doctype html><html><head><title>spa</title></head><body>
+<div id="app"></div>
+<script>
+const app = document.getElementById('app');
+app.innerHTML = `
+  <nav><a href="/js-link">JS link</a> <a href="#top">Top</a></nav>
+  <button id="more">Load more</button>
+  <button id="deleteAccount">Delete account</button>
+  <span role="button" aria-label="Sign out">bye</span>
+  <form id="search" action="/submit" method="get">
+    <input name="q">
+    <input type="email" name="email">
+    <input type="number" name="n">
+    <select name="s"><option value="first">First</option><option value="second">Second</option></select>
+    <input type="checkbox" name="c" value="ticked">
+    <button type="submit">Go</button>
+  </form>`;
+document.getElementById('more').addEventListener('click', () => {
+  const done = document.createElement('a');
+  done.id = 'done';
+  done.href = '/done';
+  done.textContent = 'Done';
+  document.body.appendChild(done);
+});
+</script></body></html>"##;
+
+const POLLING: &str = r#"<!doctype html><html><body>polling
+<script>setInterval(() => fetch('/poll?' + Date.now()), 200);</script>
+</body></html>"#;
+
+/// Serves the fixture pages and records every request target it sees.
+async fn fixture() -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head);
+                let target = head.split_whitespace().nth(1).unwrap_or_default();
+                // The proxy may forward the absolute form; keep only path and query.
+                let target = match target.split_once("://") {
+                    Some((_, rest)) => rest.find('/').map_or("/", |at| &rest[at..]),
+                    None => target,
+                }
+                .to_string();
+                log.lock().unwrap().push(target.clone());
+                let body = match target.split('?').next().unwrap_or_default() {
+                    "/spa" => SPA,
+                    "/polling" => POLLING,
+                    _ => "<!doctype html><html><body>ok</body></html>",
+                };
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    (port, seen)
+}
+
+struct Harness {
+    browser: Option<DevToolsBrowser>,
+    proxy: Proxy,
+    origin: u16,
+    seen: Arc<Mutex<Vec<String>>>,
+    root: PathBuf,
+}
+
+impl Harness {
+    async fn start(name: &str) -> Harness {
+        let executable = PathBuf::from(
+            std::env::var("GULPSUITE_TEST_CHROMIUM").expect("set GULPSUITE_TEST_CHROMIUM"),
+        );
+        assert!(executable.is_absolute() && executable.is_file());
+        let install = BrowserInstall {
+            executable,
+            revision: "test".into(),
+        };
+        let (origin, seen) = fixture().await;
+        let (proxy, _) = Proxy::new();
+        proxy.set_intercept(false);
+        let proxy_port = proxy.ensure_started(0).await.unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "gulp-js-crawl-e2e-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = LaunchConfig {
+            proxy_port,
+            ca_spki: proxy.browser_ca_pin().unwrap(),
+            profile_dir: root.join("profile"),
+            target: "about:blank".into(),
+            dom_invader: false,
+            dom_invader_canary: String::new(),
+        };
+        let browser = install
+            .launch_devtools(config)
+            .await
+            .expect("launch DevTools browser");
+        Harness {
+            browser: Some(browser),
+            proxy,
+            origin,
+            seen,
+            root,
+        }
+    }
+
+    fn browser(&self) -> &DevToolsBrowser {
+        self.browser.as_ref().unwrap()
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.origin)
+    }
+
+    async fn navigate(&self, path: &str) {
+        let b = self.browser();
+        b.cdp
+            .call(
+                Some(&b.page_session),
+                "Page.navigate",
+                json!({ "url": self.url(path) }),
+            )
+            .await
+            .expect("navigate");
+    }
+
+    /// Navigates and waits for the page to settle, which a quiet page does.
+    async fn open(&self, path: &str) {
+        self.navigate(path).await;
+        assert!(page::settle(self.browser()).await, "{path} never settled");
+    }
+
+    async fn finish(mut self) {
+        let browser = self.browser.take();
+        // Dropping the browser reaps Chromium and removes its profile; keep that off the runtime.
+        tokio::task::spawn_blocking(move || drop(browser))
+            .await
+            .unwrap();
+        self.proxy.stop().await;
+        assert!(self.root.starts_with(std::env::temp_dir()));
+        let _ = std::fs::remove_dir_all(&self.root); // only this test's own folder
+    }
+}
+
+fn label_of<'a>(snapshot: &'a Snapshot, label: &str) -> Option<&'a page::Clickable> {
+    snapshot.clickables.iter().find(|c| c.label == label)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn snapshot_sees_links_buttons_and_forms_rendered_by_js() {
+    let h = Harness::start("snapshot").await;
+    h.open("/spa").await;
+    let snapshot = page::snapshot(h.browser()).await.expect("snapshot");
+    assert_eq!(snapshot.url, h.url("/spa"));
+    assert!(
+        snapshot.links.contains(&h.url("/js-link")),
+        "links: {:?}",
+        snapshot.links
+    );
+    let more = label_of(&snapshot, "Load more").expect("the Load more button");
+    assert!(more.x > 0.0 && more.y > 0.0, "{more:?}");
+    // Destructive and logout controls are never offered.
+    assert!(
+        label_of(&snapshot, "Delete account").is_none(),
+        "{snapshot:?}"
+    );
+    assert!(
+        !snapshot
+            .clickables
+            .iter()
+            .any(|c| c.label.contains("Sign out") || c.label == "bye"),
+        "{snapshot:?}"
+    );
+    // A form's own submit button is the form's business, not a click.
+    assert!(label_of(&snapshot, "Go").is_none(), "{snapshot:?}");
+    let form = snapshot.forms.first().expect("the search form");
+    assert_eq!(form.action, h.url("/submit"));
+    for field in [
+        ("q", "text"),
+        ("email", "email"),
+        ("n", "number"),
+        ("s", "select-one"),
+        ("c", "checkbox"),
+    ] {
+        assert!(
+            form.fields
+                .contains(&(field.0.to_string(), field.1.to_string())),
+            "{field:?} in {:?}",
+            form.fields
+        );
+    }
+    assert_ne!(snapshot.fingerprint, 0);
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn click_triggers_the_handler() {
+    let h = Harness::start("click").await;
+    h.open("/spa").await;
+    let before = page::snapshot(h.browser()).await.expect("snapshot");
+    assert!(!before.links.contains(&h.url("/done")));
+    let more = label_of(&before, "Load more")
+        .expect("the Load more button")
+        .clone();
+    page::click(h.browser(), &more).await.expect("click");
+    let after = page::snapshot(h.browser()).await.expect("snapshot");
+    assert!(
+        after.links.contains(&h.url("/done")),
+        "links after click: {:?}",
+        after.links
+    );
+    assert_ne!(before.fingerprint, after.fingerprint);
+    // A selector that no longer resolves is an error, not a click somewhere else.
+    let gone = page::Clickable {
+        selector: "#no-such-element".into(),
+        ..more
+    };
+    assert!(page::click(h.browser(), &gone).await.is_err());
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn fill_and_submit_sends_safe_values() {
+    let h = Harness::start("fill").await;
+    h.open("/spa").await;
+    let snapshot = page::snapshot(h.browser()).await.expect("snapshot");
+    let form = snapshot.forms.first().expect("the search form").clone();
+    page::fill_and_submit(h.browser(), &form)
+        .await
+        .expect("fill and submit");
+    let submitted = h
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|target| target.starts_with("/submit?"))
+        .cloned()
+        .expect("the form was submitted");
+    for pair in [
+        "q=gulp",
+        "email=test%40example.com",
+        "n=1",
+        "s=first",
+        "c=ticked",
+    ] {
+        assert!(
+            submitted.split(['?', '&']).any(|p| p == pair),
+            "{pair} in {submitted}"
+        );
+    }
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn settle_gives_up_on_endless_polling() {
+    let h = Harness::start("polling").await;
+    h.navigate("/polling").await;
+    let started = Instant::now();
+    let settled = page::settle(h.browser()).await;
+    let took = started.elapsed();
+    assert!(!settled, "settled despite endless polling");
+    assert!(took <= Duration::from_secs(11), "took {took:?}");
+    assert!(took >= Duration::from_secs(9), "gave up early: {took:?}");
+    h.finish().await;
+}
