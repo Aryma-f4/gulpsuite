@@ -186,6 +186,20 @@ pub fn detect_source_root() -> PathBuf {
 }
 
 fn find_payload_binary(source_root: &Path, platform: &str) -> Result<PathBuf, String> {
+    let self_exe = std::env::current_exe().ok();
+    choose_payload_binary(source_root, platform, self_exe.as_deref())
+}
+
+fn choose_payload_binary(
+    source_root: &Path,
+    platform: &str,
+    self_exe: Option<&Path>,
+) -> Result<PathBuf, String> {
+    // A self-extracting setup is the complete, dual-mode payload (app, setup and uninstaller in
+    // one binary). Never swap in a `gulpsuite.exe` found near it.
+    if let Some(self_exe) = self_exe.filter(|exe| has_attached_bundle(exe)) {
+        return Ok(self_exe.to_path_buf());
+    }
     let exe_name = if platform == "windows-x64" {
         "gulpsuite.exe"
     } else {
@@ -204,15 +218,33 @@ fn find_payload_binary(source_root: &Path, platform: &str) -> Result<PathBuf, St
     }
     // Self-contained fallback: `gulpsuite-setup` is a dual-mode executable that launches `App`
     // directly when installed as `gulpsuite.exe` / `gulpsuite` / `Gulpsuite`!
-    if let Ok(self_exe) = std::env::current_exe() {
-        if self_exe.is_file() {
-            return Ok(self_exe);
-        }
+    if let Some(self_exe) = self_exe.filter(|exe| exe.is_file()) {
+        return Ok(self_exe.to_path_buf());
     }
     Err(format!(
         "Gulpsuite binary not found under {}",
         source_root.display()
     ))
+}
+
+/// Whether `path` ends with the `[u64 zip_len_le][ATTACHED_BUNDLE_MAGIC]` trailer that
+/// `packaging/package.py` appends to a self-extracting setup.
+fn has_attached_bundle(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let total_len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let mut trailer = [0u8; 24];
+    if total_len <= 24
+        || file.seek(SeekFrom::End(-24)).is_err()
+        || file.read_exact(&mut trailer).is_err()
+        || &trailer[8..24] != ATTACHED_BUNDLE_MAGIC
+    {
+        return false;
+    }
+    let zip_len = u64::from_le_bytes(trailer[0..8].try_into().unwrap());
+    zip_len > 0 && zip_len + 24 < total_len
 }
 
 fn find_payload_resources(source_root: &Path) -> Option<PathBuf> {
@@ -1182,6 +1214,51 @@ mod tests {
         );
         // Without SystemRoot the standard location is still used, never a bare name.
         assert_eq!(system_tool(None, "reg"), PathBuf::from(r"C:\Windows").join("System32").join("reg.exe"));
+    }
+
+    fn payload_scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gulp-payload-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_self_extracting_setup_installs_itself_not_a_neighbouring_gulpsuite_exe() {
+        // The downloaded setup carries the browser as an attached ZIP. A `gulpsuite.exe` that
+        // happens to sit beside it (a dev build, an old portable copy) must not be installed in
+        // its place: that binary has no uninstall mode, so `Uninstall.exe /S` would open the app.
+        let dir = payload_scratch("sfx");
+        std::fs::write(dir.join("gulpsuite.exe"), b"plain app without uninstall mode").unwrap();
+        let setup = dir.join("Gulpsuite-0.2.9-windows-x64-setup.exe");
+        let zip = b"PK-fake-zip";
+        let mut bytes = b"setup-binary".to_vec();
+        bytes.extend_from_slice(zip);
+        bytes.extend_from_slice(&(zip.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(ATTACHED_BUNDLE_MAGIC);
+        std::fs::write(&setup, bytes).unwrap();
+
+        let chosen = choose_payload_binary(&dir, "windows-x64", Some(&setup)).unwrap();
+        assert_eq!(chosen, setup);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_plain_setup_binary_still_installs_the_built_app_beside_it() {
+        let dir = payload_scratch("plain");
+        std::fs::write(dir.join("gulpsuite.exe"), b"built app").unwrap();
+        let setup = dir.join("gulpsuite-setup.exe");
+        std::fs::write(&setup, b"setup without attached bundle").unwrap();
+
+        let chosen = choose_payload_binary(&dir, "windows-x64", Some(&setup)).unwrap();
+        assert_eq!(chosen, dir.join("gulpsuite.exe"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

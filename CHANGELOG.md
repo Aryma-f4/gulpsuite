@@ -9,6 +9,7 @@
 
 ### Fixed
 - **Application login** logs in before the crawl. It used to send a fixed `POST /login` after the crawl and throw the answer away, so no page was ever scanned as a logged-in user. The old **Use login credentials** option, now **Username and password**, finds the login form from the start URLs (or the pages they link to), keeps its hidden fields such as CSRF tokens, and submits it the way the form says.
+- The Windows setup always installs itself. It looked for a `gulpsuite.exe` beside the downloaded installer (and in up to five folders above it) before using its own copy, so an old portable build or a development build sitting nearby was installed instead. That binary has no uninstall mode, so `Uninstall.exe /S` opened the app and never returned.
 
 ## 0.2.9
 

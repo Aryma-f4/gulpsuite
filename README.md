@@ -336,3 +336,17 @@ open Gulpsuite.app
 
 ## License
 Licensed under the permissive open-source **[MIT License](LICENSE)** — Copyright (c) 2026 Aryma-f4 and Gulpsuite Contributors. Provided for authorized security testing, research, and educational use.
+
+---
+
+## Contributors
+
+Thanks to everyone who has contributed to Gulpsuite:
+
+| | Contributor | Contributions |
+|---|---|---|
+| <img src="https://github.com/Aryma-f4.png?size=48" width="48" height="48" alt="Aryma-f4"> | [@Aryma-f4](https://github.com/Aryma-f4) | Creator and maintainer |
+| <img src="https://github.com/unlikeneptunev.png?size=48" width="48" height="48" alt="unlikeneptunev"> | [@unlikeneptunev](https://github.com/unlikeneptunev) | Wayland app id fix ([#2](https://github.com/Aryma-f4/gulpsuite/pull/2)) |
+| <img src="https://github.com/aringo-bf.png?size=48" width="48" height="48" alt="aringo-bf"> | [@aringo-bf](https://github.com/aringo-bf) | Security report: remote denial of service in Live audit ([GHSA-v3c9-62f2-jr83](https://github.com/Aryma-f4/gulpsuite/security/advisories/GHSA-v3c9-62f2-jr83)) |
+
+Want to be on this list? See the [Contributing Guide](CONTRIBUTING.md).
