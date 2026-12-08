@@ -19,6 +19,7 @@ pub mod issue_definitions;
 pub mod meminfo;
 pub mod project;
 pub mod proxy;
+pub mod cdp;
 pub mod ws;
 pub mod replay;
 pub mod scanner;
