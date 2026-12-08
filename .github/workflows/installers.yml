@@ -93,6 +93,7 @@ jobs:
           python packaging/smoke.py --install-root .build/installed --platform '${{ matrix.platform }}' --engine-tests
       - name: Install and smoke test Windows installer
         if: inputs.mode == 'verify' && runner.os == 'Windows'
+        timeout-minutes: 45
         shell: pwsh
         run: |
           $installer = (Get-ChildItem dist/*-setup.exe).FullName
@@ -104,7 +105,26 @@ jobs:
           $profile = Join-Path $env:LOCALAPPDATA 'Gulpsuite/BrowserProfiles'
           New-Item -ItemType Directory -Force $profile | Out-Null
           New-Item -ItemType File (Join-Path $profile 'preservation-sentinel') | Out-Null
-          Start-Process -Wait (Join-Path $installDir 'Uninstall.exe') -ArgumentList '/S'
+          $before = @(Get-CimInstance Win32_Process | ForEach-Object ProcessId)
+          $uninstaller = Start-Process -PassThru (Join-Path $installDir 'Uninstall.exe') -ArgumentList '/S'
+          $deadline = (Get-Date).AddMinutes(3)
+          do {
+            Start-Sleep -Seconds 2
+            $spawned = @(Get-CimInstance Win32_Process | Where-Object { $before -notcontains $_.ProcessId })
+            $busy = @($spawned | Where-Object { $_.Name -match '^(Un|Au_)' -or $_.ExecutablePath -like "$installDir*" })
+          } while (($busy.Count -gt 0 -or -not $uninstaller.HasExited) -and (Get-Date) -lt $deadline)
+          if ($busy.Count -gt 0 -or -not $uninstaller.HasExited) {
+            Write-Host 'Silent uninstall did not finish within 3 minutes. Processes started since uninstall:'
+            $spawned | Format-List ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine | Out-String -Width 400 | Write-Host
+            foreach ($p in $spawned) {
+              $live = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+              if ($live) { Write-Host "pid $($p.ProcessId) window title: '$($live.MainWindowTitle)'" }
+            }
+            Get-ChildItem -Recurse $installDir -ErrorAction SilentlyContinue | Select-Object -First 40 FullName | Out-String | Write-Host
+            $spawned | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            throw 'Silent uninstall hung'
+          }
+          if (Test-Path (Join-Path $installDir 'gulpsuite.exe')) { throw 'Silent uninstall left gulpsuite.exe behind' }
           if (-not (Test-Path (Join-Path $profile 'preservation-sentinel'))) { throw 'Uninstaller removed profile data' }
       - name: Retain verified development artifacts only
         if: success() && inputs.mode == 'verify'
