@@ -361,4 +361,79 @@ mod scan_session {
             session_for(LoginMethod::StaticHeaders(vec![("X-A".into(), "1".into())]));
         headers.login(&Scope::default(), &[]).await.unwrap();
     }
+
+    #[tokio::test]
+    async fn discovery_probe_cookies_are_not_login_cookies() {
+        let fixture = start_login_origin();
+        let port = fixture.port;
+        let (session, _) = session_for(credentials(None, "s3cret"));
+        let start = vec![format!("http://127.0.0.1:{port}/start")];
+        session
+            .login(&Scope::for_host("127.0.0.1"), &start)
+            .await
+            .unwrap();
+        let names = session.session_cookie_names();
+        assert!(names.contains(&"sid".to_string()), "{names:?}");
+        assert!(!names.contains(&"tracker".to_string()), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn expired_proxy_cookies_are_not_copied() {
+        let fixture = start_login_origin();
+        let port = fixture.port;
+        let (session, proxy) = session_for(LoginMethod::CurrentSession);
+        proxy
+            .cookies()
+            .store("127.0.0.1", "dead=1; Path=/; Max-Age=1");
+        proxy.cookies().store("127.0.0.1", "live=1; Path=/");
+        let _ = port;
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        session
+            .login(&Scope::for_host("127.0.0.1"), &[])
+            .await
+            .unwrap();
+        let names: Vec<String> = session.jar().all().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, vec!["live".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn login_form_pointing_out_of_scope_is_never_submitted() {
+        // The "other" host is reachable as localhost but is not in scope (only 127.0.0.1 is).
+        let other = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while other.accept().await.is_ok() {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let origin = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut socket, _)) = origin.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = format!(
+                    "<form action=\"http://localhost:{other_port}/steal\" method=\"post\">\
+                     <input name=\"u\"><input type=\"password\" name=\"p\"></form>"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        let (session, _) = session_for(credentials(None, "s3cret"));
+        let start = vec![format!("http://127.0.0.1:{port}/")];
+        let err = session
+            .login(&Scope::for_host("127.0.0.1"), &start)
+            .await
+            .unwrap_err();
+        assert!(err.contains("localhost"), "{err}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
 }

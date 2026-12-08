@@ -112,7 +112,10 @@ impl ScanSession {
                 (None, None) => None,
             };
             if let Some(value) = merged {
-                head = set_header(&head, "Cookie", &value);
+                // `set_header` ends the head with a line break; the body separator is still in `rest`.
+                head = set_header(&head, "Cookie", &value)
+                    .trim_end_matches("\r\n")
+                    .to_string();
             }
         }
         format!("{head}{rest}")
@@ -170,15 +173,19 @@ impl ScanSession {
             .login_url = url;
     }
 
-    fn note_cookies(&self, response: &str) {
+    fn note_names(&self, names: &[String]) {
         let mut info = self.info.lock().expect("login info is not poisoned");
-        for header in parse_set_cookie_headers(response) {
-            if let Some(cookie) = crate::cookies::parse_set_cookie(&header) {
-                if !info.cookie_names.contains(&cookie.name) {
-                    info.cookie_names.push(cookie.name);
-                }
+        for name in names {
+            if !info.cookie_names.contains(name) {
+                info.cookie_names.push(name.clone());
             }
         }
+    }
+
+    fn note_cookies(&self, response: &str) {
+        let mut names = Vec::new();
+        collect_names(&mut names, response);
+        self.note_names(&names);
     }
 
     fn copy_proxy_cookies(&self, scope: &Scope) {
@@ -193,8 +200,12 @@ impl ScanSession {
                 header.push_str("; Secure");
             }
             if let Some(expires) = cookie.expires {
-                if let Ok(left) = expires.duration_since(std::time::SystemTime::now()) {
-                    header.push_str(&format!("; Max-Age={}", left.as_secs()));
+                match expires.duration_since(std::time::SystemTime::now()) {
+                    Ok(left) if left.as_secs() > 0 => {
+                        header.push_str(&format!("; Max-Age={}", left.as_secs()));
+                    }
+                    // Already expired: a dead cookie must not turn into a session cookie.
+                    _ => continue,
                 }
             }
             if self.jar.store(&host, &header).is_some() && !names.contains(&cookie.name) {
@@ -208,14 +219,16 @@ impl ScanSession {
     }
 
     /// Fetches `url` (or submits `form` to it) and follows up to [`MAX_REDIRECTS`] redirects,
-    /// keeping the cookies of every hop. Returns the final URL, status and raw response.
+    /// keeping the cookies of every hop. Returns the final URL, status, raw response and the names of
+    /// the cookies the chain set (the caller decides whether they belong to the login).
     async fn fetch(
         &self,
         scope: &Scope,
         url: &str,
         form: Option<&[(String, String)]>,
-    ) -> Result<(String, u16, String), String> {
+    ) -> Result<(String, u16, String, Vec<String>), String> {
         let mut url = url.to_string();
+        let mut names: Vec<String> = Vec::new();
         let mut form = form;
         let mut hops = 0;
         loop {
@@ -227,21 +240,21 @@ impl ScanSession {
                 None => http::build_get(&url, &host, port, secure, None),
             };
             let (status, response) = self.send(&host, port, &raw, secure, 15_000).await?;
-            self.note_cookies(&response);
+            collect_names(&mut names, &response);
             let location = http::parse_response(&response)
                 .header("location")
                 .and_then(|l| crawler::resolve(&url, l));
             match location {
                 Some(next) if (300..400).contains(&status) && hops < MAX_REDIRECTS => {
                     if !scope.allows(&next) {
-                        return Ok((url, status, response));
+                        return Ok((url, status, response, names));
                     }
                     hops += 1;
                     url = next;
                     // 307 and 308 would keep the method, but a login redirect is a "see other".
                     form = None;
                 }
-                _ => return Ok((url, status, response)),
+                _ => return Ok((url, status, response, names)),
             }
         }
     }
@@ -256,25 +269,38 @@ impl ScanSession {
     ) -> Result<(), String> {
         let (page_url, form) = match login_url {
             Some(url) => {
-                let (final_url, _, response) = self.fetch(scope, url, None).await?;
+                let (final_url, _, response, names) = self.fetch(scope, url, None).await?;
+                self.note_names(&names);
                 let page = http::parse_response(&response).body;
                 let form = login_form::find_login_form(&final_url, &page)
                     .ok_or_else(|| format!("no login form found at {url}"))?;
                 (url.to_string(), form)
             }
-            None => self.discover_login_form(scope, start_urls).await?,
+            None => {
+                let (page, form, names) = self.discover_login_form(scope, start_urls).await?;
+                self.note_names(&names);
+                (page, form)
+            }
         };
+        let same_site = login_url.is_some_and(|url| authority(url) == authority(&form.action));
+        if !scope.allows(&form.action) && !same_site {
+            return Err(format!(
+                "login at {page_url} not attempted: the form submits to {}, which is out of scope",
+                form.action
+            ));
+        }
         self.set_login_url(Some(page_url.clone()));
 
         let mut fields = form.fields.clone();
         fields.push((form.username_field.clone(), username.to_string()));
         fields.push((form.password_field.clone(), password.to_string()));
-        let (final_url, status, response) = if form.get {
+        let (final_url, status, response, names) = if form.get {
             let target = crawler::with_form_query(&form.action, &fields);
             self.fetch(scope, &target, None).await?
         } else {
             self.fetch(scope, &form.action, Some(&fields)).await?
         };
+        self.note_names(&names);
         let body = http::parse_response(&response).body;
         if status >= 400 {
             return Err(format!(
@@ -294,7 +320,7 @@ impl ScanSession {
         &self,
         scope: &Scope,
         start_urls: &[String],
-    ) -> Result<(String, login_form::LoginForm), String> {
+    ) -> Result<(String, login_form::LoginForm, Vec<String>), String> {
         let mut seen: Vec<String> = Vec::new();
         let mut linked: Vec<String> = Vec::new();
         for start in start_urls {
@@ -302,12 +328,12 @@ impl ScanSession {
                 continue;
             }
             seen.push(start.clone());
-            let Ok((final_url, _, response)) = self.fetch(scope, start, None).await else {
+            let Ok((final_url, _, response, names)) = self.fetch(scope, start, None).await else {
                 continue;
             };
             let body = http::parse_response(&response).body;
             if let Some(form) = login_form::find_login_form(&final_url, &body) {
-                return Ok((final_url, form));
+                return Ok((final_url, form, names));
             }
             for link in crawler::links(&body, &final_url) {
                 if scope.allows(&link) && !linked.contains(&link) {
@@ -320,12 +346,12 @@ impl ScanSession {
                 continue;
             }
             seen.push(link.clone());
-            let Ok((final_url, _, response)) = self.fetch(scope, &link, None).await else {
+            let Ok((final_url, _, response, names)) = self.fetch(scope, &link, None).await else {
                 continue;
             };
             let body = http::parse_response(&response).body;
             if let Some(form) = login_form::find_login_form(&final_url, &body) {
-                return Ok((final_url, form));
+                return Ok((final_url, form, names));
             }
         }
         Err("no login form found on the start URLs or the pages they link to".to_string())
@@ -410,6 +436,23 @@ fn without_stale_cookie(request: &str) -> String {
     format!("{}{rest}", kept.join("\r\n"))
 }
 
+/// Adds the names of the cookies a response sets to `names`.
+fn collect_names(names: &mut Vec<String>, response: &str) {
+    for header in parse_set_cookie_headers(response) {
+        if let Some(cookie) = crate::cookies::parse_set_cookie(&header) {
+            if !names.contains(&cookie.name) {
+                names.push(cookie.name);
+            }
+        }
+    }
+}
+
+/// `host:port` of an absolute URL.
+fn authority(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,6 +479,16 @@ mod tests {
         let out = s.prepare(raw, "app.test", false);
         assert!(out.contains("probe=<x>"));
         assert!(!out.contains("sid="));
+    }
+
+    #[test]
+    fn prepare_leaves_the_body_untouched_when_adding_a_cookie() {
+        let s = session(LoginMethod::None);
+        s.jar().store("app.test", "sid=1; Path=/");
+        let raw = "POST /x HTTP/1.1\r\nHost: app.test\r\nContent-Length: 3\r\n\r\na=1";
+        let out = s.prepare(raw, "app.test", false);
+        assert!(out.ends_with("\r\n\r\na=1"), "{out:?}");
+        assert!(!out.contains("\r\n\r\n\r\n"), "{out:?}");
     }
 
     #[test]

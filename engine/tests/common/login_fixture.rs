@@ -4,6 +4,7 @@
 //! * `POST /login` with a live token and `alice` / `s3cret` answers `302 /home` and sets `sid`;
 //!   anything else re-renders the form with "Invalid credentials".
 //! * `GET /home` shows `Welcome alice` for a valid `sid` and otherwise answers `302 /login`.
+//! * `GET /start` sets a `tracker` cookie and links to `/login`.
 //! * `GET /logout` counts the hit and ends every session.
 //! * Any request with `?expire_after=N` makes sessions die after N authenticated `/home` hits
 //!   (the first such request wins).
@@ -198,6 +199,16 @@ fn handle(
             } else {
                 reply(&mut stream, "302 Found", "Location: /login\r\n", "");
             }
+        }
+        ("GET", "/start") => {
+            drop(st);
+            let body = "<html><body><a href=\"/login\">Sign in</a></body></html>";
+            reply(
+                &mut stream,
+                "200 OK",
+                "Set-Cookie: tracker=1; Path=/\r\n",
+                body,
+            );
         }
         ("GET", "/logout") => {
             st.sessions.clear();
