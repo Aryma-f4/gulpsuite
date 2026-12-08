@@ -34,6 +34,12 @@ pub fn find_login_form(page_url: &str, html: &str) -> Option<LoginForm> {
     None
 }
 
+/// True when a single response body shows a login form (the session check's logged-out sign).
+pub fn body_has_login_form(body: &str) -> bool {
+    // The page URL only resolves the form action, which this question does not need.
+    find_login_form("http://localhost/", body).is_some()
+}
+
 fn login_form_in(page_url: &str, chunk: &str) -> Option<LoginForm> {
     let inputs = typed_inputs(chunk);
     let password_at = inputs.iter().position(|(_, kind)| kind == "password")?;
@@ -114,6 +120,15 @@ mod tests {
     fn page_without_password_field_has_no_login_form() {
         let html = r#"<form action="/search"><input name="q"></form>"#;
         assert!(find_login_form("http://app.test/", html).is_none());
+    }
+
+    #[test]
+    fn body_has_login_form_needs_a_password_field() {
+        let login =
+            r#"<form method="post"><input name="u"><input type="password" name="p"></form>"#;
+        assert!(body_has_login_form(login));
+        assert!(!body_has_login_form(r#"<form><input name="q"></form>"#));
+        assert!(!body_has_login_form("Welcome alice"));
     }
 
     #[test]

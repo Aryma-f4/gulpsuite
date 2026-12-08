@@ -4260,6 +4260,8 @@ pub enum ScanUpdate {
         network_errors: u64,
         findings: usize,
     },
+    /// The scan session changed state (logged in, re-logging in, lost).
+    Session(crate::scanner::session::SessionState),
 }
 
 /// Running totals across the whole audit.

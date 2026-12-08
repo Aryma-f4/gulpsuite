@@ -200,6 +200,8 @@ impl WorkspaceAdapter {
             ScanUpdate::AuditItem(_) => {}
             // counters live on panels.scanner.live_counters; Task 10 renders them
             ScanUpdate::Counters { .. } => {}
+            // Shown on the task Summary once the scanner panel tracks it (Task 5).
+            ScanUpdate::Session(_) => {}
         }
     }
 

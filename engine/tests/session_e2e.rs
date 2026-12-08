@@ -144,7 +144,8 @@ fn an_explicit_cookie_header_wins_over_the_jar() {
 mod scan_session {
     use gulpsuite::proxy::Proxy;
     use gulpsuite::scanner::pause::PauseGate;
-    use gulpsuite::scanner::session::{LoginMethod, ScanSession};
+    use gulpsuite::scanner::session::{LoginMethod, ManualIndicator, ScanSession, SessionState};
+    use gulpsuite::ui::panels::scanner::ScanUpdate;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn start_cookie_origin() -> u16 {
@@ -394,6 +395,262 @@ mod scan_session {
             .unwrap();
         let names: Vec<String> = session.jar().all().into_iter().map(|c| c.name).collect();
         assert_eq!(names, vec!["live".to_string()]);
+    }
+
+    /// A plain client outside the scan session (no cookies), like the user's own browser tab.
+    async fn outside_get(port: u16, path: &str) {
+        let (other, _events) = Proxy::new();
+        other
+            .one_shot_secure("127.0.0.1", port, &get(port, path), false, 3000)
+            .await
+            .unwrap();
+    }
+
+    async fn logged_in_with_check(
+        fixture: &crate::common::login_fixture::LoginFixture,
+        method: LoginMethod,
+    ) -> (ScanSession, PauseGate) {
+        let port = fixture.port;
+        let (proxy, _events) = Proxy::new();
+        let gate = PauseGate::new();
+        let session = ScanSession::new(proxy, method, gate.clone());
+        let home = format!("http://127.0.0.1:{port}/home");
+        session
+            .login(&Scope::for_host("127.0.0.1"), std::slice::from_ref(&home))
+            .await
+            .unwrap();
+        let check = session
+            .learn_check(std::slice::from_ref(&home))
+            .await
+            .expect("a check");
+        assert_eq!(check.url, home);
+        (session, gate)
+    }
+
+    #[tokio::test]
+    async fn learned_check_tells_logged_in_from_logged_out() {
+        let fixture = start_login_origin();
+        let login = format!("http://127.0.0.1:{}/login", fixture.port);
+        let (session, _) = logged_in_with_check(&fixture, credentials(Some(login), "s3cret")).await;
+        assert!(session.is_logged_in().await);
+        outside_get(fixture.port, "/logout").await;
+        assert!(!session.is_logged_in().await);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_never_differs_gives_no_check() {
+        let fixture = start_login_origin();
+        let port = fixture.port;
+        let login = format!("http://127.0.0.1:{port}/login");
+        let (session, _) = session_for(credentials(Some(login.clone()), "s3cret"));
+        session
+            .login(&Scope::for_host("127.0.0.1"), &[])
+            .await
+            .unwrap();
+        // `/start` is the same page with or without the session; `/logout` is never fetched.
+        let candidates = vec![
+            format!("http://127.0.0.1:{port}/logout"),
+            format!("http://127.0.0.1:{port}/start"),
+        ];
+        assert_eq!(session.learn_check(&candidates).await, None);
+        assert_eq!(fixture.logout_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn manual_check_decides_logged_in() {
+        let fixture = start_login_origin();
+        let port = fixture.port;
+        let login = format!("http://127.0.0.1:{port}/login");
+        let (session, _) = session_for(credentials(Some(login), "s3cret"));
+        session
+            .login(&Scope::for_host("127.0.0.1"), &[])
+            .await
+            .unwrap();
+        session.set_manual_check(
+            format!("http://127.0.0.1:{port}/home"),
+            ManualIndicator::Regex("Welcome \\w+".into()),
+        );
+        assert!(session.is_logged_in().await);
+        outside_get(port, "/logout").await;
+        assert!(!session.is_logged_in().await);
+    }
+
+    #[tokio::test]
+    async fn expired_session_is_renewed_and_request_resent() {
+        let fixture = start_login_origin();
+        let port = fixture.port;
+        // Sessions die once, on the first authenticated `/home` hit after three of them.
+        outside_get(port, "/start?expire_after=3").await;
+        let login = format!("http://127.0.0.1:{port}/login");
+        let (session, _) = logged_in_with_check(&fixture, credentials(Some(login), "s3cret")).await;
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.set_updates(tx);
+        for i in 0..10 {
+            let (_, body) = session
+                .send("127.0.0.1", port, &get(port, "/home"), false, 3000)
+                .await
+                .unwrap();
+            assert!(body.contains("Welcome alice"), "request {i}: {body}");
+        }
+        assert_eq!(fixture.logins.load(Ordering::SeqCst), 2);
+        assert_eq!(session.state(), SessionState::LoggedIn);
+        let states: Vec<SessionState> = rx
+            .try_iter()
+            .filter_map(|u| match u {
+                ScanUpdate::Session(state) => Some(state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            states,
+            vec![SessionState::Relogging, SessionState::LoggedIn]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_session_is_checked_every_fifty_requests() {
+        let fixture = start_login_origin();
+        let port = fixture.port;
+        let login = format!("http://127.0.0.1:{port}/login");
+        let (session, _) = logged_in_with_check(&fixture, credentials(Some(login), "s3cret")).await;
+        // The session ends without any scan response looking logged out: `/start` is public.
+        outside_get(port, "/logout").await;
+        for _ in 0..49 {
+            session
+                .send("127.0.0.1", port, &get(port, "/start"), false, 3000)
+                .await
+                .unwrap();
+        }
+        assert_eq!(fixture.logins.load(Ordering::SeqCst), 1);
+        session
+            .send("127.0.0.1", port, &get(port, "/start"), false, 3000)
+            .await
+            .unwrap();
+        assert_eq!(fixture.logins.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_loss_triggers_one_login() {
+        let fixture = start_login_origin();
+        let port = fixture.port;
+        let login = format!("http://127.0.0.1:{port}/login");
+        let (session, _) = logged_in_with_check(&fixture, credentials(Some(login), "s3cret")).await;
+        assert_eq!(fixture.logins.load(Ordering::SeqCst), 1);
+        outside_get(port, "/logout").await;
+        let session = std::sync::Arc::new(session);
+        // Every worker starts its request before any of them can see the loss.
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let (session, start) = (session.clone(), start.clone());
+                tokio::spawn(async move {
+                    start.wait().await;
+                    session
+                        .send("127.0.0.1", port, &get(port, "/home"), false, 5000)
+                        .await
+                        .unwrap()
+                        .1
+                })
+            })
+            .collect();
+        for worker in workers {
+            let body = worker.await.unwrap();
+            assert!(body.contains("Welcome alice"), "{body}");
+        }
+        assert_eq!(fixture.logins.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn current_session_loss_pauses() {
+        let fixture = start_login_origin();
+        let port = fixture.port;
+        let (browser, _events) = Proxy::new();
+        let page = browser
+            .one_shot_secure("127.0.0.1", port, &get(port, "/login"), false, 3000)
+            .await
+            .unwrap()
+            .1;
+        let token = gulpsuite::replay::token_from(&page, "csrf").unwrap();
+        let form = format!("csrf={token}&username=alice&password=s3cret");
+        let post = format!(
+            "POST /login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
+            form.len()
+        );
+        let response = browser
+            .one_shot_secure("127.0.0.1", port, &post, false, 3000)
+            .await
+            .unwrap()
+            .1;
+        let sid = gulpsuite::replay::cookie_from(&response, "sid").unwrap();
+        let (proxy, _events) = Proxy::new();
+        proxy
+            .cookies()
+            .store("127.0.0.1", &format!("sid={sid}; Path=/"));
+        let gate = PauseGate::new();
+        let session = ScanSession::new(proxy, LoginMethod::CurrentSession, gate.clone());
+        let home = format!("http://127.0.0.1:{port}/home");
+        session
+            .login(&Scope::for_host("127.0.0.1"), std::slice::from_ref(&home))
+            .await
+            .unwrap();
+        session.learn_check(&[home]).await.expect("a check");
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.set_updates(tx);
+
+        outside_get(port, "/logout").await;
+        let (status, _) = session
+            .send("127.0.0.1", port, &get(port, "/home"), false, 3000)
+            .await
+            .unwrap();
+        assert_eq!(status, 302);
+        assert_eq!(session.state(), SessionState::Lost);
+        assert!(gate.is_paused());
+        assert_eq!(fixture.logins.load(Ordering::SeqCst), 1);
+        assert!(rx
+            .try_iter()
+            .any(|u| matches!(u, ScanUpdate::Session(SessionState::Lost))));
+    }
+
+    #[tokio::test]
+    async fn three_failed_relogins_pause() {
+        let fixture = start_login_origin();
+        let port = fixture.port;
+        let login = format!("http://127.0.0.1:{port}/login");
+        let (session, gate) =
+            logged_in_with_check(&fixture, credentials(Some(login), "s3cret")).await;
+        fixture.reject_logins.store(true, Ordering::SeqCst);
+        outside_get(port, "/logout").await;
+        session
+            .send("127.0.0.1", port, &get(port, "/home"), false, 3000)
+            .await
+            .unwrap();
+        assert!(gate.is_paused());
+        assert_eq!(session.state(), SessionState::Lost);
+        assert_eq!(fixture.logins.load(Ordering::SeqCst), 1);
+        // The first login plus three failed re-logins, then nothing more.
+        assert_eq!(fixture.login_attempts.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn no_login_never_checks_the_session() {
+        let fixture = start_login_origin();
+        let port = fixture.port;
+        let (session, gate) = {
+            let (proxy, _events) = Proxy::new();
+            let gate = PauseGate::new();
+            (
+                ScanSession::new(proxy, LoginMethod::None, gate.clone()),
+                gate,
+            )
+        };
+        let (status, _) = session
+            .send("127.0.0.1", port, &get(port, "/home"), false, 3000)
+            .await
+            .unwrap();
+        assert_eq!(status, 302);
+        assert_eq!(session.state(), SessionState::NotUsed);
+        assert!(!gate.is_paused());
+        assert_eq!(fixture.login_attempts.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

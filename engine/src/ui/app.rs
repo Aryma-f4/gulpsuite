@@ -1349,6 +1349,8 @@ impl App {
                             findings,
                         };
                     }
+                    // Stored on the scanner panel and logged once Task 5 wires the session in.
+                    panels::scanner::ScanUpdate::Session(_) => {}
                 }
             }
             if let Some((findings, pages)) = done {

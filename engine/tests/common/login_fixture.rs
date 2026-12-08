@@ -6,13 +6,14 @@
 //! * `GET /home` shows `Welcome alice` for a valid `sid` and otherwise answers `302 /login`.
 //! * `GET /start` sets a `tracker` cookie and links to `/login`.
 //! * `GET /logout` counts the hit and ends every session.
-//! * Any request with `?expire_after=N` makes sessions die after N authenticated `/home` hits
-//!   (the first such request wins).
+//! * Any request with `?expire_after=N` makes the sessions die once, on the first authenticated
+//!   `/home` hit after N of them (the first such request wins). Later sessions live on.
+//! * While `reject_logins` is set, every `POST /login` fails as if the credentials were wrong.
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub struct LoginFixture {
@@ -21,6 +22,18 @@ pub struct LoginFixture {
     pub logins: Arc<AtomicUsize>,
     /// `GET /logout` count.
     pub logout_hits: Arc<AtomicUsize>,
+    /// Every `POST /login`, successful or not.
+    pub login_attempts: Arc<AtomicUsize>,
+    /// Makes every later `POST /login` fail.
+    pub reject_logins: Arc<AtomicBool>,
+}
+
+/// The counters and switches the request handler shares with the test.
+struct Shared {
+    logins: Arc<AtomicUsize>,
+    logouts: Arc<AtomicUsize>,
+    attempts: Arc<AtomicUsize>,
+    reject: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -28,6 +41,8 @@ struct State {
     tokens: HashSet<String>,
     sessions: HashSet<String>,
     expire_after: Option<usize>,
+    /// The one expiry `expire_after` asks for has happened.
+    expired: bool,
     home_hits: usize,
     serial: usize,
 }
@@ -46,22 +61,28 @@ impl State {
 pub fn start_login_origin() -> LoginFixture {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind login fixture");
     let port = listener.local_addr().unwrap().port();
-    let logins = Arc::new(AtomicUsize::new(0));
-    let logout_hits = Arc::new(AtomicUsize::new(0));
+    let fixture = LoginFixture {
+        port,
+        logins: Arc::new(AtomicUsize::new(0)),
+        logout_hits: Arc::new(AtomicUsize::new(0)),
+        login_attempts: Arc::new(AtomicUsize::new(0)),
+        reject_logins: Arc::new(AtomicBool::new(false)),
+    };
+    let shared = Arc::new(Shared {
+        logins: fixture.logins.clone(),
+        logouts: fixture.logout_hits.clone(),
+        attempts: fixture.login_attempts.clone(),
+        reject: fixture.reject_logins.clone(),
+    });
     let state = Arc::new(Mutex::new(State::default()));
-    let (l, o) = (logins.clone(), logout_hits.clone());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { break };
-            let (state, l, o) = (state.clone(), l.clone(), o.clone());
-            std::thread::spawn(move || handle(stream, &state, &l, &o));
+            let (state, shared) = (state.clone(), shared.clone());
+            std::thread::spawn(move || handle(stream, &state, &shared));
         }
     });
-    LoginFixture {
-        port,
-        logins,
-        logout_hits,
-    }
+    fixture
 }
 
 fn read_request(stream: &mut TcpStream) -> String {
@@ -118,12 +139,7 @@ fn reply(stream: &mut TcpStream, status: &str, extra: &str, body: &str) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-fn handle(
-    mut stream: TcpStream,
-    state: &Mutex<State>,
-    logins: &AtomicUsize,
-    logouts: &AtomicUsize,
-) {
+fn handle(mut stream: TcpStream, state: &Mutex<State>, shared: &Shared) {
     let request = read_request(&mut stream);
     let mut parts = request.lines().next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
@@ -155,15 +171,17 @@ fn handle(
             reply(&mut stream, "200 OK", "", &login_page(&token, ""));
         }
         ("POST", "/login") => {
+            shared.attempts.fetch_add(1, Ordering::SeqCst);
             let token_ok = form_value(body, "csrf").is_some_and(|t| st.tokens.remove(&t));
             let creds_ok = form_value(body, "username").as_deref() == Some("alice")
-                && form_value(body, "password").as_deref() == Some("s3cret");
+                && form_value(body, "password").as_deref() == Some("s3cret")
+                && !shared.reject.load(Ordering::SeqCst);
             if token_ok && creds_ok {
                 let sid = st.fresh("sid");
                 st.sessions.insert(sid.clone());
                 st.home_hits = 0;
                 drop(st);
-                logins.fetch_add(1, Ordering::SeqCst);
+                shared.logins.fetch_add(1, Ordering::SeqCst);
                 let cookie =
                     format!("Set-Cookie: sid={sid}; Path=/; HttpOnly\r\nLocation: /home\r\n");
                 reply(&mut stream, "302 Found", &cookie, "");
@@ -183,8 +201,9 @@ fn handle(
             let valid = sid.as_ref().is_some_and(|s| st.sessions.contains(s));
             if valid {
                 st.home_hits += 1;
-                if st.expire_after.is_some_and(|n| st.home_hits > n) {
+                if !st.expired && st.expire_after.is_some_and(|n| st.home_hits > n) {
                     st.sessions.clear();
+                    st.expired = true;
                 }
             }
             let still = valid && sid.as_ref().is_some_and(|s| st.sessions.contains(s));
@@ -213,7 +232,7 @@ fn handle(
         ("GET", "/logout") => {
             st.sessions.clear();
             drop(st);
-            logouts.fetch_add(1, Ordering::SeqCst);
+            shared.logouts.fetch_add(1, Ordering::SeqCst);
             reply(&mut stream, "200 OK", "", "bye");
         }
         _ => {

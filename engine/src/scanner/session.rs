@@ -1,18 +1,33 @@
 //! Per-scan session: its own cookie jar plus optional static headers, applied to every request a
 //! scan sends. The jar is separate from the proxy's so a scan never leaks into, or reads from,
 //! the user's browsing session.
+//!
+//! The session also watches for being logged out (see [`ScanSession::send`]): a learned or manual
+//! check page tells whether it is still alive, and a lost session is logged in again or, when
+//! that is not possible, the scan pauses.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 
 use crate::cookies::{parse_set_cookie_headers, set_header, CookieJar};
 use crate::proxy::Proxy;
 use crate::scanner::pause::PauseGate;
 use crate::scanner::{crawler, http, login_form, Scope};
+use crate::ui::panels::scanner::ScanUpdate;
 
 /// Redirects followed while logging in.
 const MAX_REDIRECTS: usize = 5;
 /// Linked pages searched for a login form when no login URL is given.
 const MAX_LINKED_PAGES: usize = 20;
+/// Scan requests between two routine session checks.
+const CHECK_EVERY: u64 = 50;
+/// Pages tried when learning the automatic session check.
+const MAX_CHECK_CANDIDATES: usize = 5;
+/// Failed re-logins in a row that pause the scan.
+const MAX_RELOGIN_FAILURES: usize = 3;
+/// Timeout of a session-check request.
+const CHECK_TIMEOUT_MS: u64 = 15_000;
 
 /// What the last login learned, for the session check and re-login.
 #[derive(Default)]
@@ -42,22 +57,112 @@ pub enum SessionState {
     Lost,
 }
 
+/// What a page looks like while logged in, as far as the session check compares it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signature {
+    pub status: u16,
+    /// Absolute target of a redirect, when the page redirects.
+    pub redirect: Option<String>,
+    pub login_form: bool,
+}
+
+/// What must appear on the check page while logged in, when the user sets the check by hand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManualIndicator {
+    Text(String),
+    Regex(String),
+}
+
+impl ManualIndicator {
+    /// True when `body` shows the indicator. A regex that does not compile is matched as text.
+    pub fn matches(&self, body: &str) -> bool {
+        match self {
+            Self::Text(text) => body.contains(text.as_str()),
+            Self::Regex(pattern) => match regex::Regex::new(pattern) {
+                Ok(re) => re.is_match(body),
+                Err(_) => body.contains(pattern.as_str()),
+            },
+        }
+    }
+}
+
+/// The request that tells whether the scan is still logged in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionCheck {
+    pub url: String,
+    pub logged_in: Signature,
+    pub manual: Option<ManualIndicator>,
+}
+
+/// The stored check, plus the logged-in and logged-out body lengths when only the length told
+/// the two apart.
+#[derive(Clone)]
+struct LearnedCheck {
+    check: SessionCheck,
+    lengths: Option<(usize, usize)>,
+}
+
+impl LearnedCheck {
+    /// True when the check page's `response` still looks logged in.
+    fn passes(&self, response: &http::Response) -> bool {
+        if let Some(indicator) = &self.check.manual {
+            return indicator.matches(&response.body);
+        }
+        let signature = &self.check.logged_in;
+        if response.status != signature.status
+            || redirect_path(response) != signature.redirect.as_deref().map(location_path)
+            || (!signature.login_form && login_form::body_has_login_form(&response.body))
+        {
+            return false;
+        }
+        match self.lengths {
+            Some((with, without)) => {
+                let length = response.body.len();
+                length.abs_diff(with) <= length.abs_diff(without)
+            }
+            None => true,
+        }
+    }
+}
+
 pub struct ScanSession {
     proxy: Proxy,
     jar: CookieJar,
     method: LoginMethod,
     pause: PauseGate,
     info: Mutex<LoginInfo>,
+    check: Mutex<Option<LearnedCheck>>,
+    /// Scope and start URLs of the first login, reused to log in again.
+    target: Mutex<Option<(Scope, Vec<String>)>>,
+    state: Mutex<SessionState>,
+    updates: Mutex<Option<Sender<ScanUpdate>>>,
+    /// Scan requests sent through [`ScanSession::send`].
+    requests: AtomicU64,
+    /// Bumped by every successful login, so a worker can tell the session was renewed meanwhile.
+    generation: AtomicU64,
+    /// Held while logging in again: one re-login at a time.
+    relogin: tokio::sync::Mutex<()>,
 }
 
 impl ScanSession {
     pub fn new(proxy: Proxy, method: LoginMethod, pause: PauseGate) -> Self {
+        let state = match method {
+            LoginMethod::None => SessionState::NotUsed,
+            _ => SessionState::LoggedIn,
+        };
         Self {
             proxy,
             jar: CookieJar::new(),
             method,
             pause,
             info: Mutex::new(LoginInfo::default()),
+            check: Mutex::new(None),
+            target: Mutex::new(None),
+            state: Mutex::new(state),
+            updates: Mutex::new(None),
+            requests: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            relogin: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -66,9 +171,168 @@ impl ScanSession {
     }
 
     pub fn state(&self) -> SessionState {
-        match self.method {
-            LoginMethod::None => SessionState::NotUsed,
-            _ => SessionState::LoggedIn,
+        *self.state.lock().expect("session state is not poisoned")
+    }
+
+    /// Where state changes are reported, as [`ScanUpdate::Session`].
+    pub fn set_updates(&self, tx: Sender<ScanUpdate>) {
+        *self.updates.lock().expect("updates sender is not poisoned") = Some(tx);
+    }
+
+    fn set_state(&self, state: SessionState) {
+        let mut current = self.state.lock().expect("session state is not poisoned");
+        if *current == state {
+            return;
+        }
+        *current = state;
+        drop(current);
+        if let Some(tx) = self
+            .updates
+            .lock()
+            .expect("updates sender is not poisoned")
+            .as_ref()
+        {
+            let _ = tx.send(ScanUpdate::Session(state));
+        }
+    }
+
+    /// Learns the automatic session check from up to five candidate pages (start URLs first):
+    /// each is fetched with and without the session and the pair that differs most wins. Stores
+    /// and returns it; `None` (session check off) when no page differs.
+    pub async fn learn_check(&self, candidates: &[String]) -> Option<SessionCheck> {
+        let scope = self
+            .target
+            .lock()
+            .expect("login target is not poisoned")
+            .as_ref()
+            .map(|(scope, _)| scope.clone());
+        let mut tried: Vec<&String> = Vec::new();
+        let mut best: Option<(u32, LearnedCheck)> = None;
+        for url in candidates {
+            if tried.len() == MAX_CHECK_CANDIDATES {
+                break;
+            }
+            // Fetching a logout URL with the session would end it.
+            let usable = scope.as_ref().is_none_or(|scope| scope.allows(url))
+                && !looks_like_logout(url)
+                && !tried.contains(&url);
+            if !usable {
+                continue;
+            }
+            tried.push(url);
+            let Some((host, port)) = crate::proxy::host_port("", url) else {
+                continue;
+            };
+            let secure = url.starts_with("https://");
+            let raw = http::build_get(url, &host, port, secure, None);
+            let Ok((_, with)) = self
+                .transmit(&host, port, &raw, secure, CHECK_TIMEOUT_MS)
+                .await
+            else {
+                continue;
+            };
+            // Straight through the proxy: neither the jar nor the static headers.
+            let Ok((_, without)) = self
+                .proxy
+                .one_shot_secure(&host, port, &raw, secure, CHECK_TIMEOUT_MS)
+                .await
+            else {
+                continue;
+            };
+            let (with, without) = (http::parse_response(&with), http::parse_response(&without));
+            let Some(points) = score(&with, &without) else {
+                continue;
+            };
+            if best.as_ref().is_some_and(|(top, _)| *top >= points) {
+                continue;
+            }
+            let check = SessionCheck {
+                url: url.clone(),
+                logged_in: Signature {
+                    status: with.status,
+                    redirect: redirect_target(url, &with),
+                    login_form: login_form::body_has_login_form(&with.body),
+                },
+                manual: None,
+            };
+            let lengths = (points < FORM_FOUND).then_some((with.body.len(), without.body.len()));
+            best = Some((points, LearnedCheck { check, lengths }));
+        }
+        let learned = best.map(|(_, learned)| learned);
+        *self.check.lock().expect("session check is not poisoned") = learned.clone();
+        learned.map(|learned| learned.check)
+    }
+
+    /// Replaces the automatic check with the user's: `url` must show `indicator` while logged in.
+    pub fn set_manual_check(&self, url: String, indicator: ManualIndicator) {
+        let check = SessionCheck {
+            url,
+            // Unknown: a manual check decides by its indicator alone.
+            logged_in: Signature {
+                status: 0,
+                redirect: None,
+                login_form: false,
+            },
+            manual: Some(indicator),
+        };
+        *self.check.lock().expect("session check is not poisoned") = Some(LearnedCheck {
+            check,
+            lengths: None,
+        });
+    }
+
+    /// True when a scan response suggests the session is gone: a `401`, a redirect to the login
+    /// URL or a login-looking path, or a login form the logged-in check page did not have.
+    pub fn looks_logged_out(&self, status: u16, response: &str) -> bool {
+        if matches!(self.method, LoginMethod::None) {
+            return false;
+        }
+        if status == 401 {
+            return true;
+        }
+        let parsed = http::parse_response(response);
+        if (300..400).contains(&status) {
+            let Some(target) = parsed.header("location").map(location_path) else {
+                return false;
+            };
+            let login = self.login_url().map(|url| location_path(&url));
+            return login.as_deref() == Some(target.as_str()) || looks_like_login_path(&target);
+        }
+        let had_form = self
+            .check
+            .lock()
+            .expect("session check is not poisoned")
+            .as_ref()
+            .is_some_and(|learned| learned.check.logged_in.login_form);
+        !had_form && login_form::body_has_login_form(&parsed.body)
+    }
+
+    /// Sends the session check. Without a check (none learned, or no login) the session is
+    /// assumed alive; so is it when the check request itself fails.
+    pub async fn is_logged_in(&self) -> bool {
+        if matches!(self.method, LoginMethod::None) {
+            return true;
+        }
+        let learned = self
+            .check
+            .lock()
+            .expect("session check is not poisoned")
+            .clone();
+        let Some(learned) = learned else {
+            return true;
+        };
+        let url = &learned.check.url;
+        let Some((host, port)) = crate::proxy::host_port("", url) else {
+            return true;
+        };
+        let secure = url.starts_with("https://");
+        let raw = http::build_get(url, &host, port, secure, None);
+        match self
+            .transmit(&host, port, &raw, secure, CHECK_TIMEOUT_MS)
+            .await
+        {
+            Ok((_, response)) => learned.passes(&http::parse_response(&response)),
+            Err(_) => true,
         }
     }
 
@@ -121,15 +385,30 @@ impl ScanSession {
         format!("{head}{rest}")
     }
 
-    /// Sends a request through the session and stores any cookies the response sets.
     /// Logs in with the configured method, before the crawl. `None` and `StaticHeaders` need
     /// nothing; `CurrentSession` copies the proxy's in-scope cookies; `Credentials` and `Recorded`
-    /// send requests through [`ScanSession::send`] so every hop's cookies land in the jar.
+    /// send their requests through the session so every hop's cookies land in the jar. The scope
+    /// and start URLs are kept for logging in again when the session is lost.
     pub async fn login(&self, scope: &Scope, start_urls: &[String]) -> Result<(), String> {
-        {
-            let mut info = self.info.lock().expect("login info is not poisoned");
-            info.cookie_names.clear();
+        *self.target.lock().expect("login target is not poisoned") =
+            Some((scope.clone(), start_urls.to_vec()));
+        self.info
+            .lock()
+            .expect("login info is not poisoned")
+            .cookie_names
+            .clear();
+        self.authenticate(scope, start_urls).await?;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if !matches!(self.method, LoginMethod::None) {
+            self.set_state(SessionState::LoggedIn);
         }
+        Ok(())
+    }
+
+    /// One login with the configured method, without touching the session state. A re-login
+    /// adds to the session cookie names rather than clearing them, so the audit never sees an
+    /// empty list while it runs.
+    async fn authenticate(&self, scope: &Scope, start_urls: &[String]) -> Result<(), String> {
         match &self.method {
             LoginMethod::None | LoginMethod::StaticHeaders(_) => Ok(()),
             LoginMethod::CurrentSession => {
@@ -239,7 +518,7 @@ impl ScanSession {
                 Some(fields) => http::build_post(&url, &host, port, secure, fields),
                 None => http::build_get(&url, &host, port, secure, None),
             };
-            let (status, response) = self.send(&host, port, &raw, secure, 15_000).await?;
+            let (status, response) = self.transmit(&host, port, &raw, secure, 15_000).await?;
             collect_names(&mut names, &response);
             let location = http::parse_response(&response)
                 .header("location")
@@ -376,7 +655,7 @@ impl ScanSession {
             let request = without_stale_cookie(&crate::replay::substitute(&step.request, &live));
             let secure = step.url.starts_with("https://");
             let (_, response) = self
-                .send(&host, port, &request, secure, 15_000)
+                .transmit(&host, port, &request, secure, 15_000)
                 .await
                 .map_err(|why| format!("recorded login step {} failed: {why}", step.url))?;
             self.note_cookies(&response);
@@ -397,6 +676,10 @@ impl ScanSession {
         Ok(())
     }
 
+    /// Sends a scan request through the session, waiting while the scan is paused. Every 50th
+    /// request, and any response that looks logged out, runs the session check; when the session
+    /// is gone it is renewed and this request is sent once more.
+    /// When it cannot be renewed the scan is paused and the response received is returned.
     pub async fn send(
         &self,
         host: &str,
@@ -406,6 +689,86 @@ impl ScanSession {
         timeout_ms: u64,
     ) -> Result<(u16, String), String> {
         self.pause.wait().await;
+        // Read before the request goes out: the jar it carries is at least this generation's.
+        let generation = self.generation.load(Ordering::SeqCst);
+        let first = self.transmit(host, port, raw, secure, timeout_ms).await?;
+        if matches!(self.method, LoginMethod::None) {
+            return Ok(first);
+        }
+        let count = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
+        let suspicious = self.looks_logged_out(first.0, &first.1);
+        if !suspicious && !count.is_multiple_of(CHECK_EVERY) {
+            return Ok(first);
+        }
+        let resend = if self.is_logged_in().await {
+            // Alive now, but a logged-out answer to a request sent before another worker logged
+            // in again is stale: send it with the new session.
+            suspicious && self.generation.load(Ordering::SeqCst) != generation
+        } else {
+            self.recover(generation).await
+        };
+        if resend {
+            self.transmit(host, port, raw, secure, timeout_ms).await
+        } else {
+            Ok(first)
+        }
+    }
+
+    /// Renews a lost session, one worker at a time. `generation` is the one the caller's request
+    /// was sent with: when another worker has logged in since, this only reports that. Credentials
+    /// and recordings log in again (up to three times in a row) and re-run the check; the browser
+    /// session and static headers cannot, so the scan pauses. True when the caller should send its
+    /// request again.
+    async fn recover(&self, generation: u64) -> bool {
+        let _turn = self.relogin.lock().await;
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return true;
+        }
+        // Another worker already gave up, and the user has not resumed yet.
+        if self.state() == SessionState::Lost && self.pause.is_paused() {
+            return false;
+        }
+        let target = self
+            .target
+            .lock()
+            .expect("login target is not poisoned")
+            .clone();
+        let can_relogin = matches!(
+            self.method,
+            LoginMethod::Credentials { .. } | LoginMethod::Recorded(_)
+        );
+        let Some((scope, start_urls)) = target.filter(|_| can_relogin) else {
+            self.lose();
+            return false;
+        };
+        self.set_state(SessionState::Relogging);
+        for _ in 0..MAX_RELOGIN_FAILURES {
+            if self.authenticate(&scope, &start_urls).await.is_ok() && self.is_logged_in().await {
+                self.generation.fetch_add(1, Ordering::SeqCst);
+                self.set_state(SessionState::LoggedIn);
+                return true;
+            }
+        }
+        self.lose();
+        false
+    }
+
+    /// Pauses the scan and reports the session lost.
+    fn lose(&self) {
+        self.pause.pause();
+        self.set_state(SessionState::Lost);
+    }
+
+    /// Sends a request with the session's cookies and headers and stores any cookies the
+    /// response sets. No session check: login and check traffic use this directly.
+    async fn transmit(
+        &self,
+        host: &str,
+        port: u16,
+        raw: &str,
+        secure: bool,
+        timeout_ms: u64,
+    ) -> Result<(u16, String), String> {
         let prepared = self.prepare(raw, host, secure);
         let (status, response) = self
             .proxy
@@ -434,6 +797,91 @@ fn without_stale_cookie(request: &str) -> String {
         })
         .collect();
     format!("{}{rest}", kept.join("\r\n"))
+}
+
+/// Score tiers of [`score`], strongest first. A body-length difference scores its size, below all.
+const STATUS_DIFFERS: u32 = 3 << 30;
+const REDIRECT_TO_LOGIN: u32 = 2 << 30;
+const FORM_FOUND: u32 = 1 << 30;
+
+/// How strongly a page tells logged in (`with`) from logged out (`without`); higher is stronger,
+/// `None` when it cannot tell them apart. A different status beats a redirect to a login page,
+/// which beats a login form shown only when logged out, which beats the largest body-length
+/// difference (which must exceed 10% of the larger body).
+fn score(with: &http::Response, without: &http::Response) -> Option<u32> {
+    if with.status != without.status {
+        return Some(STATUS_DIFFERS);
+    }
+    let out = redirect_path(without);
+    if out.as_deref().is_some_and(looks_like_login_path) && redirect_path(with) != out {
+        return Some(REDIRECT_TO_LOGIN);
+    }
+    if login_form::body_has_login_form(&without.body)
+        && !login_form::body_has_login_form(&with.body)
+    {
+        return Some(FORM_FOUND);
+    }
+    let (a, b) = (with.body.len(), without.body.len());
+    let difference = a.abs_diff(b);
+    (difference * 10 > a.max(b)).then(|| difference.min(FORM_FOUND as usize - 1) as u32)
+}
+
+/// The lower-cased path a redirect points to, when `response` is a redirect.
+fn redirect_path(response: &http::Response) -> Option<String> {
+    if !(300..400).contains(&response.status) {
+        return None;
+    }
+    response.header("location").map(location_path)
+}
+
+/// The absolute target of a redirect from `url`, when `response` is a redirect.
+fn redirect_target(url: &str, response: &http::Response) -> Option<String> {
+    if !(300..400).contains(&response.status) {
+        return None;
+    }
+    let location = response.header("location")?;
+    Some(crawler::resolve(url, location).unwrap_or_else(|| location.to_string()))
+}
+
+/// The lower-cased path of an absolute or relative URL, without query or fragment.
+fn location_path(url: &str) -> String {
+    let url = url.trim();
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("/", |at| &rest[at..]),
+        None => url,
+    };
+    path.split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// A path that looks like a login page.
+fn looks_like_login_path(path: &str) -> bool {
+    const WORDS: [&str; 8] = [
+        "login", "log-in", "log_in", "signin", "sign-in", "sign_in", "logon", "log-on",
+    ];
+    let path = path.to_ascii_lowercase();
+    WORDS.iter().any(|word| path.contains(word))
+}
+
+/// A URL whose path or query matches the logout pattern; such a page is never a check candidate.
+fn looks_like_logout(url: &str) -> bool {
+    const WORDS: [&str; 9] = [
+        "logout",
+        "log-out",
+        "signout",
+        "sign-out",
+        "logoff",
+        "log-off",
+        "signoff",
+        "endsession",
+        "end-session",
+    ];
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let tail = rest.find(['/', '?']).map_or("", |at| &rest[at..]);
+    let tail = tail.to_ascii_lowercase();
+    WORDS.iter().any(|word| tail.contains(word))
 }
 
 /// Adds the names of the cookies a response sets to `names`.
@@ -532,5 +980,85 @@ mod tests {
             session(LoginMethod::StaticHeaders(vec![])).state(),
             SessionState::LoggedIn
         );
+    }
+
+    fn response(status: u16, extra: &str, body: &str) -> http::Response {
+        http::parse_response(&format!(
+            "HTTP/1.1 {status} X\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+    }
+
+    const LOGIN_PAGE: &str =
+        r#"<form method="post"><input name="u"><input type="password" name="p"></form>"#;
+
+    #[test]
+    fn check_prefers_status_difference_over_length() {
+        let with = response(200, "", "Welcome alice");
+        let status = score(&with, &response(403, "", "Welcome alice")).expect("status differs");
+        let long = "x".repeat(4000);
+        let length =
+            score(&response(200, "", &long), &response(200, "", "short")).expect("length differs");
+        assert!(status > length, "{status} vs {length}");
+        let redirect = score(
+            &response(302, "Location: /home\r\n", ""),
+            &response(302, "Location: /login?next=/\r\n", ""),
+        )
+        .expect("redirect to login");
+        let form = score(&with, &response(200, "", LOGIN_PAGE)).expect("login form");
+        assert!(status > redirect && redirect > form && form > length);
+    }
+
+    #[test]
+    fn no_difference_means_no_check() {
+        let page = response(200, "", "same page");
+        assert_eq!(score(&page, &response(200, "", "same page")), None);
+        // A few bytes on a large page (a timestamp, a token) are noise, not a session sign.
+        let a = "a".repeat(1000);
+        let b = "b".repeat(950);
+        assert_eq!(score(&response(200, "", &a), &response(200, "", &b)), None);
+    }
+
+    #[test]
+    fn redirect_to_login_looks_logged_out() {
+        let s = session(credentials());
+        s.set_login_url(Some("http://app.test/signon".into()));
+        s.set_manual_check(
+            "http://app.test/home".into(),
+            ManualIndicator::Text("Welcome".into()),
+        );
+        let to = |target: &str| format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\n\r\n");
+        assert!(s.looks_logged_out(302, &to("/signon")));
+        assert!(s.looks_logged_out(302, &to("http://app.test/signon?next=%2Fx")));
+        assert!(s.looks_logged_out(302, &to("/account/login")));
+        assert!(!s.looks_logged_out(302, &to("/home")));
+        assert!(s.looks_logged_out(401, "HTTP/1.1 401 Unauthorized\r\n\r\n"));
+        let form = format!("HTTP/1.1 200 OK\r\n\r\n{LOGIN_PAGE}");
+        assert!(s.looks_logged_out(200, &form));
+        assert!(!s.looks_logged_out(200, "HTTP/1.1 200 OK\r\n\r\nWelcome alice"));
+    }
+
+    #[test]
+    fn no_login_never_looks_logged_out() {
+        let s = session(LoginMethod::None);
+        assert!(!s.looks_logged_out(401, "HTTP/1.1 401 Unauthorized\r\n\r\n"));
+    }
+
+    #[test]
+    fn manual_regex_indicator_decides() {
+        let indicator = ManualIndicator::Regex("Welcome \\w+".into());
+        assert!(indicator.matches("<p>Welcome alice</p>"));
+        assert!(!indicator.matches("<p>Welcome !</p>"));
+        assert!(ManualIndicator::Text("Hi bob".into()).matches("Hi bob, again"));
+        // An invalid pattern falls back to plain text rather than never matching.
+        assert!(ManualIndicator::Regex("Hi (".into()).matches("Hi (bob)"));
+    }
+
+    fn credentials() -> LoginMethod {
+        LoginMethod::Credentials {
+            login_url: None,
+            username: "u".into(),
+            password: "p".into(),
+        }
     }
 }
