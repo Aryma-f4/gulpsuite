@@ -3723,9 +3723,6 @@ pub fn parse_api_definition(content: &str, default_host: &str) -> Vec<ApiEndpoin
 }
 
 pub(crate) fn start(app: &mut App) {
-    // A fresh scan gets a gate of its own: never blocked by an earlier pause, and never ended by
-    // the stop of an earlier scan.
-    app.panels.scanner.pause_gate = crate::scanner::pause::PauseGate::new();
     if app.panels.scanner.seed == "http://127.0.0.1:8080/" {
         if let Some(latest) = app
             .log
@@ -3850,6 +3847,15 @@ pub(crate) fn start(app: &mut App) {
         app.status = "Seed URL must be absolute, e.g. http://host/".into();
         return;
     };
+    // A fresh scan gets a gate of its own: never blocked by an earlier pause, and never ended by
+    // the stop of an earlier scan. The panel follows one scan at a time, so the scan it followed
+    // until now is stopped (its browser with it): once its gate is replaced, nothing could stop
+    // it any more.
+    std::mem::replace(
+        &mut app.panels.scanner.pause_gate,
+        crate::scanner::pause::PauseGate::new(),
+    )
+    .stop();
     app.panels.scanner.seed = seed.clone();
     app.panels.scanner.host = host.clone();
     app.panels.scanner.findings.clear();

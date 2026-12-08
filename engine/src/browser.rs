@@ -420,7 +420,7 @@ impl BrowserInstall {
             let _ = ensure_dom_invader_extension(&config.profile_dir, &config.dom_invader_canary);
         }
         let command = self.command(&config)?;
-        let mut process = match OwnedChild::spawn(command) {
+        let mut process = match OwnedChild::spawn(command, false) {
             Ok(process) => process,
             Err(error) => {
                 #[cfg(windows)]
@@ -562,7 +562,8 @@ impl BrowserInstall {
                 return Err(fail(error));
             }
         };
-        let child = match OwnedChild::spawn(command) {
+        // The headless browser is the scan's alone: on Linux it dies with the app.
+        let child = match OwnedChild::spawn(command, true) {
             Ok(child) => child,
             Err(error) => {
                 let _ = std::fs::remove_dir_all(dir); // the folder this call just made
@@ -586,15 +587,20 @@ impl BrowserInstall {
         let mut process = DevToolsProcess {
             child,
             profile_dir: dir.clone(),
+            counted: false,
         };
         let ws_url = process.devtools_url(&stderr_log).await?;
         let cdp = Cdp::connect(&ws_url).await.map_err(fail)?;
         let page_session = attach_blank_page(&cdp)
             .await
             .map_err(|error| fail(format!("DevTools setup failed: {error}")))?;
+        let dialogs = AbortOnDrop(tokio::spawn(answer_dialogs(cdp.events(), cdp.handle())));
+        process.counted = true;
+        LIVE_DEVTOOLS_BROWSERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(DevToolsBrowser {
             cdp,
             page_session,
+            _dialogs: dialogs,
             process,
         })
     }
@@ -648,8 +654,16 @@ fn stderr_tail(log: &Path) -> String {
 }
 
 /// Opens one `about:blank` page target, attaches to it with a flat session and enables the
-/// domains the crawler uses. Returns the session id.
+/// domains the crawler uses. Returns the session id. Downloads are refused for the whole
+/// browser: a crawl that follows a link to an attachment must not write it to the user's
+/// Downloads folder.
 async fn attach_blank_page(cdp: &Cdp) -> Result<String, String> {
+    cdp.call(
+        None,
+        "Browser.setDownloadBehavior",
+        json!({ "behavior": "deny" }),
+    )
+    .await?;
     let target = cdp
         .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
         .await?;
@@ -671,6 +685,59 @@ async fn attach_blank_page(cdp: &Cdp) -> Result<String, String> {
         cdp.call(Some(&session), method, json!({})).await?;
     }
     Ok(session)
+}
+
+/// Answers every JavaScript dialog the browser opens, in any page it is attached to, as soon as
+/// it opens: an `alert`, `confirm` or `prompt` is dismissed (a dismissed `confirm` also cancels
+/// the action it guards, which is the safe answer for a crawler), and a `beforeunload` prompt is
+/// accepted so the page can be left. An open dialog would otherwise block every script the
+/// crawl runs in the page until the command times out. Runs until the connection closes.
+async fn answer_dialogs(
+    mut events: tokio::sync::broadcast::Receiver<crate::cdp::CdpEvent>,
+    cdp: crate::cdp::CdpHandle,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        let event = match events.recv().await {
+            Ok(event) => event,
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => return,
+        };
+        if event.method != "Page.javascriptDialogOpening" {
+            continue;
+        }
+        let accept = event.params["type"] == "beforeunload";
+        let cdp = cdp.clone();
+        // On a task of its own, so the next event is read while this one is answered.
+        tokio::spawn(async move {
+            let _ = cdp
+                .call(
+                    event.session_id.as_deref(),
+                    "Page.handleJavaScriptDialog",
+                    json!({ "accept": accept }),
+                )
+                .await;
+        });
+    }
+}
+
+/// A task that is aborted when this is dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How many [`DevToolsBrowser`]s are running in this process.
+static LIVE_DEVTOOLS_BROWSERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// How many headless DevTools browsers (the scanner's browser crawl) are running in this
+/// process; the app waits for this to reach zero when it quits.
+pub fn running_devtools_browsers() -> usize {
+    LIVE_DEVTOOLS_BROWSERS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Writes the preloaded Manifest V3 DOM Invader extension (`manifest.json` + `dom_invader.js`)
@@ -791,6 +858,8 @@ pub struct DevToolsBrowser {
     pub cdp: Cdp,
     /// The flat session id of the page, for `Cdp::call` and to filter `CdpEvent`s.
     pub page_session: String,
+    /// Answers the JavaScript dialogs pages open.
+    _dialogs: AbortOnDrop,
     // Declared last so the connection is closed before the process is killed.
     process: DevToolsProcess,
 }
@@ -805,6 +874,9 @@ impl DevToolsBrowser {
 struct DevToolsProcess {
     child: OwnedChild,
     profile_dir: PathBuf,
+    /// Counted in [`LIVE_DEVTOOLS_BROWSERS`] (from the moment it is handed out as a
+    /// [`DevToolsBrowser`] until it is dropped).
+    counted: bool,
 }
 
 impl DevToolsProcess {
@@ -864,6 +936,9 @@ impl Drop for DevToolsProcess {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        if self.counted {
+            LIVE_DEVTOOLS_BROWSERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -888,12 +963,36 @@ struct OwnedChild {
 }
 
 impl OwnedChild {
-    fn spawn(mut command: Command) -> std::io::Result<Self> {
+    /// Starts `command`. With `die_with_parent`, on Linux the kernel kills the browser
+    /// (`PR_SET_PDEATHSIG`) if the thread that started it goes away, as it does when the app
+    /// exits without the chance to end it; elsewhere the caller must end it.
+    fn spawn(mut command: Command, die_with_parent: bool) -> std::io::Result<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
+        #[cfg(target_os = "linux")]
+        if die_with_parent {
+            use std::os::unix::process::CommandExt;
+            let parent = std::process::id() as libc::pid_t;
+            // Safety: between fork and exec only async-signal-safe calls are made: prctl and
+            // getppid, and an io::Error built from a raw code, which does not allocate.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // The app may have exited before the signal was armed.
+                    if libc::getppid() != parent {
+                        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = die_with_parent;
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

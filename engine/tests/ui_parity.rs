@@ -2340,3 +2340,25 @@ fn repeated_url_updates_its_row() {
     assert!(h.query_by_label("404").is_some());
     assert_eq!(h.query_all_by_label("http://c.test/a").count(), 1);
 }
+
+#[test]
+fn starting_a_scan_stops_the_one_before_and_quitting_stops_the_last() {
+    // Port 9 (discard) refuses the connection, so each scan ends on its own quickly.
+    let mut h = harness(false, 1440.0);
+    let first = h.state().panels.scanner.pause_gate.clone();
+    h.state_mut().scan_url("http://127.0.0.1:9/", false);
+    let second = h.state().panels.scanner.pause_gate.clone();
+    assert!(
+        first.is_stopped(),
+        "the scan the panel followed before was left running"
+    );
+    assert!(!second.is_stopped(), "the new scan was stopped");
+    h.state_mut().scan_url("http://127.0.0.1:9/", false);
+    let third = h.state().panels.scanner.pause_gate.clone();
+    assert!(second.is_stopped(), "the second scan was left running");
+    // Quitting the app stops the running scan, and does not hang when no browser is running.
+    let started = std::time::Instant::now();
+    eframe::App::on_exit(h.state_mut(), None);
+    assert!(third.is_stopped(), "quitting left the scan running");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}

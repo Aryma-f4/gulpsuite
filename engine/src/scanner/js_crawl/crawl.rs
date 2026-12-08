@@ -97,7 +97,7 @@ pub async fn crawl_page(
     // Everything is in place before the first page loads: the event watch, the scope guard, the
     // recorder, the session's cookies and headers.
     let mut events = b.cdp.events();
-    let guard = capture::enable_scope_guard(b, scope.clone()).await?;
+    let guard = capture::enable_scope_guard(b, scope.clone(), gate.clone()).await?;
     let recorder = Recorder::start(b, scope.clone());
     let watched = Mutex::new(Watched::default());
     let findings: Arc<Mutex<Vec<Finding>>> = Arc::default();
@@ -119,6 +119,7 @@ pub async fn crawl_page(
         captured: Vec::new(),
         checks: 0,
         pushed: session.login_generation(),
+        blanked: false,
     };
     if let Err(error) = crawl.hand_over_session(true).await {
         guard.abort();
@@ -250,6 +251,9 @@ struct Crawl<'a> {
     checks: usize,
     /// The session's login generation whose cookies the browser has.
     pushed: u64,
+    /// The page was sent to `about:blank` while the scan was paused, so the state must be
+    /// loaded again before the next action.
+    blanked: bool,
 }
 
 impl Crawl<'_> {
@@ -352,6 +356,7 @@ impl Crawl<'_> {
         if !self.ready().await {
             return;
         }
+        self.blanked = false; // the state is loaded now
         let before = self.requests();
         if page::navigate(self.b, &state.url).await.is_err() {
             self.drain(depth, &FoundBy::Link);
@@ -433,7 +438,8 @@ impl Crawl<'_> {
         if !self.ready().await {
             return false;
         }
-        if std::mem::replace(pristine, false) {
+        let blanked = std::mem::take(&mut self.blanked);
+        if std::mem::replace(pristine, false) && !blanked {
             return true;
         }
         page::navigate(self.b, &state.url).await.is_ok()
@@ -508,14 +514,14 @@ impl Crawl<'_> {
     /// renewed), and give the browser the session's cookies again after a re-login. False once
     /// the scan is stopped: the caller must not load or click anything more.
     async fn ready(&mut self) -> bool {
-        if !self.gate.wait().await {
+        if !self.park().await {
             return false;
         }
         let due = self.requests() / CHECK_EVERY;
         if due > self.checks {
             self.checks = due;
             self.session.ensure_logged_in().await;
-            if !self.gate.wait().await {
+            if !self.park().await {
                 return false;
             }
         }
@@ -523,6 +529,26 @@ impl Crawl<'_> {
             let _ = self.hand_over_session(false).await;
         }
         true
+    }
+
+    /// Waits at the gate. While the scan is paused (by the user, or because the session was
+    /// lost) the page is sent to `about:blank` first, so its own scripts (polling, keep-alives,
+    /// sockets) send nothing; the next action loads the state again. Requests already on their
+    /// way are held by the scope guard until the scan resumes. False once the scan is stopped.
+    async fn park(&mut self) -> bool {
+        if self.gate.is_paused() && !self.gate.is_stopped() {
+            let _ = self
+                .b
+                .cdp
+                .call(
+                    Some(&self.b.page_session),
+                    "Page.navigate",
+                    json!({ "url": "about:blank" }),
+                )
+                .await;
+            self.blanked = true;
+        }
+        self.gate.wait().await
     }
 
     /// Gives the browser the scan session: its cookies (`Network.setCookies`) and, the first

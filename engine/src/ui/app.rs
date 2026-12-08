@@ -2186,6 +2186,26 @@ impl eframe::App for App {
             }
         }
     }
+
+    /// Quitting stops the running scan, so its headless browser does not outlive the app.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_scan_on_exit();
+    }
+}
+
+impl App {
+    /// Stops the running scan and waits, at most 2 s, for its headless browser to be gone: the
+    /// scan thread is not joined, and on macOS and Linux the browser leads a process group of
+    /// its own, so nothing else would end it once the app has exited.
+    pub fn stop_scan_on_exit(&mut self) {
+        self.panels.scanner.pause_gate.stop();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while crate::browser::running_devtools_browsers() > 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
 }
 
 /// Maps the widget style onto Gulp's own look-and-feel.

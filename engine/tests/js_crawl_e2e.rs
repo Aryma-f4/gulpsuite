@@ -68,6 +68,12 @@ const POLLING: &str = r#"<!doctype html><html><body>polling
 <script>setInterval(() => fetch('/poll?' + Date.now()), 200);</script>
 </body></html>"#;
 
+/// Polls like [`POLLING`], and has a control to click, so the crawl comes back to the page.
+const POLLING_APP: &str = r#"<!doctype html><html><body>polling
+<button id="next">Next</button>
+<script>setInterval(() => fetch('/poll?' + Date.now()), 200);</script>
+</body></html>"#;
+
 /// Tries to leave the scope (`localhost:<other>`, where `other` comes from the query) by a
 /// link, by scripts and by a new window.
 const SCOPE: &str = r#"<!doctype html><html><body>
@@ -321,6 +327,7 @@ async fn fixture_full() -> Fixture {
                     "/plain" => PLAIN,
                     "/spa" => SPA,
                     "/polling" => POLLING,
+                    "/polling-app" => POLLING_APP,
                     "/scope" => SCOPE,
                     "/session-page" => LOGOUT,
                     "/api-page" => API,
@@ -642,7 +649,7 @@ async fn out_of_scope_navigation_is_blocked() {
     // A WebSocket goes to the proxy as `CONNECT localhost:<other>`; passing that host through
     // untouched lets the listener see the attempt, which TLS interception would otherwise hide.
     h.proxy.set_tls_passthrough(vec!["localhost".into()], false);
-    let _guard = capture::enable_scope_guard(h.browser(), fixture_scope())
+    let _guard = capture::enable_scope_guard(h.browser(), fixture_scope(), PauseGate::new())
         .await
         .expect("scope guard");
     h.open(&format!("/scope?other={other}")).await;
@@ -705,7 +712,7 @@ async fn out_of_scope_navigation_is_blocked() {
 #[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
 async fn logout_request_is_blocked() {
     let h = Harness::start("logout").await;
-    let _guard = capture::enable_scope_guard(h.browser(), fixture_scope())
+    let _guard = capture::enable_scope_guard(h.browser(), fixture_scope(), PauseGate::new())
         .await
         .expect("scope guard");
     h.open("/session-page").await;
@@ -728,7 +735,7 @@ async fn logout_request_is_blocked() {
 #[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
 async fn xhr_json_call_is_captured() {
     let h = Harness::start("capture").await;
-    let _guard = capture::enable_scope_guard(h.browser(), fixture_scope())
+    let _guard = capture::enable_scope_guard(h.browser(), fixture_scope(), PauseGate::new())
         .await
         .expect("scope guard");
     let recorder = capture::Recorder::start(h.browser(), fixture_scope());
@@ -774,7 +781,7 @@ async fn xhr_json_call_is_captured() {
 #[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
 async fn new_window_click_is_recorded_not_followed() {
     let h = Harness::start("popup").await;
-    let _guard = capture::enable_scope_guard(h.browser(), fixture_scope())
+    let _guard = capture::enable_scope_guard(h.browser(), fixture_scope(), PauseGate::new())
         .await
         .expect("scope guard");
     let recorder = capture::Recorder::start(h.browser(), fixture_scope());
@@ -1476,4 +1483,142 @@ async fn destructive_pages_are_never_probed_or_refetched() {
         Vec::<String>::new(),
         "{seen:?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Browser hygiene: dialogs, downloads, pauses.
+// ---------------------------------------------------------------------------------------------
+
+/// A browser crawl of `seeds` through a fresh proxy, with no login, as the tests above run it.
+async fn crawl_fixture(seeds: Vec<String>, gate: PauseGate) -> JsCoverage {
+    let (proxy, port, pin) = crawl_proxy().await;
+    let session = ScanSession::new(proxy.clone(), LoginMethod::None, gate.clone());
+    let (_items, on_item) = item_log();
+    let mut scope = fixture_scope();
+    scope.max_depth = 2;
+    scope.max_pages = 10;
+    let coverage = tokio::time::timeout(
+        Duration::from_secs(240),
+        js_crawl(
+            &seeds,
+            &scope,
+            &session,
+            &test_install(),
+            port,
+            pin,
+            &on_item,
+            &gate,
+        ),
+    )
+    .await
+    .expect("the crawl finished in time")
+    .expect("the browser crawl ran");
+    proxy.stop().await;
+    coverage
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn javascript_dialogs_do_not_stall_the_crawl() {
+    let _serial = BROWSER.lock().await;
+    let f = fixture_full().await;
+    let started = Instant::now();
+    crawl_fixture(vec![f.url("/dialogs")], PauseGate::new()).await;
+    let took = started.elapsed();
+    let seen = f.seen.lock().unwrap().clone();
+    // The alert shown on load is dismissed, so the page's link is read and followed.
+    assert!(seen.iter().any(|t| t == "/after-alert"), "{seen:?}");
+    // The confirm() is dismissed too, which cancels the action it guards.
+    assert!(!seen.iter().any(|t| t == "/confirmed"), "{seen:?}");
+    // An unanswered dialog blocks every script the crawl runs for 30 s at a time.
+    assert!(took < Duration::from_secs(25), "the crawl took {took:?}");
+}
+
+/// The user's downloads folder, where a browser saves files by default.
+fn downloads_folder() -> Option<PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+    Some(PathBuf::from(home).join("Downloads"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn downloads_are_refused_and_the_crawl_goes_on() {
+    let _serial = BROWSER.lock().await;
+    let f = fixture_full().await;
+    let landed = downloads_folder().map(|dir| dir.join(DOWNLOAD_NAME));
+    if let Some(path) = &landed {
+        let _ = std::fs::remove_file(path); // only this test's own file name
+    }
+    crawl_fixture(vec![f.url("/download-page")], PauseGate::new()).await;
+    // Give a download that was started the time to land.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let seen = f.seen.lock().unwrap().clone();
+    assert!(seen.iter().any(|t| t == "/after-download"), "{seen:?}");
+    if let Some(path) = &landed {
+        let written = path.exists();
+        let _ = std::fs::remove_file(path);
+        assert!(!written, "the crawl saved a download to {}", path.display());
+    }
+    // The browser may name a partial download differently; nothing of it may be left either.
+    if let Some(dir) = downloads_folder() {
+        let partial: Vec<_> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains("gulpsuite-e2e-crawl-download")
+            })
+            .map(|e| e.path())
+            .collect();
+        for path in &partial {
+            let _ = std::fs::remove_file(path);
+        }
+        assert!(partial.is_empty(), "{partial:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn a_paused_crawl_sends_nothing() {
+    let _serial = BROWSER.lock().await;
+    let f = fixture_full().await;
+    let gate = PauseGate::new();
+    let crawl = tokio::spawn(crawl_fixture(vec![f.url("/polling-app")], gate.clone()));
+    let seen = f.seen.clone();
+    let polls = move || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.starts_with("/poll?"))
+            .count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while polls() < 3 {
+        assert!(Instant::now() < deadline, "the page never started polling");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    gate.pause();
+    // A request already on its way may still arrive; after that, nothing.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let at_pause = polls();
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(
+        polls(),
+        at_pause,
+        "the page kept polling while the scan was paused"
+    );
+    // Resumed, the crawl picks up where it was: the page is loaded again and polls again.
+    gate.resume();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while polls() <= at_pause {
+        assert!(Instant::now() < deadline, "the crawl never resumed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    gate.stop();
+    tokio::time::timeout(Duration::from_secs(30), crawl)
+        .await
+        .expect("the stopped crawl ended")
+        .unwrap();
 }

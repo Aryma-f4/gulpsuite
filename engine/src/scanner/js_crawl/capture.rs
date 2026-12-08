@@ -9,6 +9,7 @@
 
 use crate::browser::DevToolsBrowser;
 use crate::cdp::{CdpEvent, CdpHandle};
+use crate::scanner::pause::PauseGate;
 use crate::scanner::session::{is_logout_url, LOGOUT_WORDS};
 use crate::scanner::Scope;
 use serde_json::{json, Value};
@@ -329,7 +330,9 @@ async fn guard_sockets(
 }
 
 /// Turns on scope enforcement for the browser: every request is paused (`Fetch.enable`) and
-/// continued only when [`guard_allows`] it; the rest fail with `BlockedByClient`.
+/// continued only when [`guard_allows`] it; the rest fail with `BlockedByClient`. While `gate`
+/// is paused, allowed requests wait for it to resume (and fail once it is stopped), so a paused
+/// scan's browser sends nothing.
 ///
 /// WebSocket handshakes are not paused by `Fetch`, and `Network.setBlockedURLs` does not stop
 /// them either (checked on Chromium 158), so every guarded page, frame and worker also gets
@@ -350,6 +353,7 @@ async fn guard_sockets(
 pub async fn enable_scope_guard(
     b: &DevToolsBrowser,
     scope: Scope,
+    gate: PauseGate,
 ) -> Result<JoinHandle<()>, String> {
     // Subscribe first, so no paused request is missed.
     let events = b.cdp.events();
@@ -364,6 +368,7 @@ pub async fn enable_scope_guard(
         events,
         b.cdp.handle(),
         scope,
+        gate,
         own,
         script.clone(),
     ));
@@ -433,6 +438,7 @@ async fn guard_loop(
     mut events: Receiver<CdpEvent>,
     cdp: CdpHandle,
     scope: Scope,
+    gate: PauseGate,
     own: String,
     script: Arc<str>,
 ) {
@@ -461,7 +467,11 @@ async fn guard_loop(
                 let allow = new_window.is_none() && guard_allows(&scope, method, url);
                 let cdp = cdp.clone();
                 let id = id.to_string();
+                let gate = gate.clone();
                 tokio::spawn(async move {
+                    // A paused scan sends nothing, the page's own requests included: they wait
+                    // here until it resumes, and fail if it is stopped.
+                    let allow = allow && gate.wait().await;
                     answer(&cdp, &session, &id, allow).await;
                     if let Some(target) = new_window {
                         close(&cdp, &target).await;
