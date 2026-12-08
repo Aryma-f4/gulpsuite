@@ -4840,7 +4840,7 @@ async fn browser_crawl_run(
     // history, but Intercept never holds it, and the operator's listener is left as it was.
     let ca_spki = proxy.browser_ca_pin()?;
     let listener = proxy
-        .start_scan_listener()
+        .start_scan_listener(scope.clone())
         .await
         .map_err(|e| format!("cannot start the proxy for the browser: {e}"))?;
     let coverage = crate::scanner::js_crawl::js_crawl(

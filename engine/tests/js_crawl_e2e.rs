@@ -1293,7 +1293,15 @@ async fn cdp_disconnect_ends_crawl_cleanly() {
 /// Runs a browser crawl (and audit, when `run_active`) of `start` the way the launcher does, and
 /// returns its progress lines and crawl items.
 async fn browser_scan(start: String, run_active: bool) -> (Vec<String>, Vec<CrawlItem>) {
-    let proxy = Arc::new(Proxy::new().0);
+    browser_scan_with(Arc::new(Proxy::new().0), start, run_active).await
+}
+
+/// [`browser_scan`] through `proxy`.
+async fn browser_scan_with(
+    proxy: Arc<Proxy>,
+    start: String,
+    run_active: bool,
+) -> (Vec<String>, Vec<CrawlItem>) {
     let mut job = browser_job(start, &proxy, Ok(test_install()));
     job.run_active = run_active;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1621,4 +1629,147 @@ async fn a_paused_crawl_sends_nothing() {
         .await
         .expect("the stopped crawl ended")
         .unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// The scan's own proxy listener: the scope is enforced there, and the user's cookie jar is not
+// used.
+// ---------------------------------------------------------------------------------------------
+
+/// Sends `request` to the proxy on `port` and returns the status line it answers with.
+async fn proxy_status(port: u16, request: String) -> String {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await;
+    String::from_utf8_lossy(&response)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_scan_listener_refuses_what_the_scope_refuses() {
+    let f = fixture_full().await;
+    let (other, accepted) = counting_listener().await;
+    let (proxy, _) = Proxy::new();
+    // Passed through, a tunnel to `localhost` would reach the counting listener.
+    proxy.set_tls_passthrough(vec!["localhost".into()], false);
+    let listener = proxy.start_scan_listener(fixture_scope()).await.unwrap();
+    let port = listener.port();
+    let origin = f.port;
+    for (request, refused) in [
+        (format!("CONNECT localhost:{other} HTTP/1.1\r\nHost: localhost:{other}\r\n\r\n"), true),
+        (format!("GET http://localhost:{other}/ HTTP/1.1\r\nHost: localhost:{other}\r\nConnection: close\r\n\r\n"), true),
+        // An origin-form request names its host in `Host`.
+        (format!("GET /hidden HTTP/1.1\r\nHost: localhost:{other}\r\nConnection: close\r\n\r\n"), true),
+        (format!("GET http://127.0.0.1:{origin}/logout HTTP/1.1\r\nHost: 127.0.0.1:{origin}\r\nConnection: close\r\n\r\n"), true),
+        (format!("GET http://127.0.0.1:{origin}/users/sign_out HTTP/1.1\r\nHost: 127.0.0.1:{origin}\r\nConnection: close\r\n\r\n"), true),
+        (format!("GET http://127.0.0.1:{origin}/in-scope HTTP/1.1\r\nHost: 127.0.0.1:{origin}\r\nConnection: close\r\n\r\n"), false),
+    ] {
+        let status = proxy_status(port, request.clone()).await;
+        let first = request.lines().next().unwrap_or_default();
+        if refused {
+            assert!(status.contains(" 403 "), "{first} was answered {status:?}");
+        } else {
+            assert!(status.contains(" 200 "), "{first} was answered {status:?}");
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        0,
+        "an out-of-scope host was contacted"
+    );
+    let seen = f.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        ["/in-scope"],
+        "only the in-scope request reaches the origin"
+    );
+    listener.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn the_socket_guard_hands_out_no_unguarded_constructor() {
+    let h = Harness::start("socket-proto").await;
+    let (other, accepted) = counting_listener().await;
+    // Passed through, so the listener sees an attempt that got past the guard.
+    h.proxy.set_tls_passthrough(vec!["localhost".into()], false);
+    let _guard = capture::enable_scope_guard(h.browser(), fixture_scope(), PauseGate::new())
+        .await
+        .expect("scope guard");
+    h.open("/").await;
+    let b = h.browser();
+    let url = json!(format!("ws://localhost:{other}/proto"));
+    let expression = format!(
+        "(() => {{
+            const out = [WebSocket.OPEN, WebSocket.CLOSED];
+            for (const make of [
+                () => new (Object.getPrototypeOf(WebSocket))({url}),
+                () => new (Object.getPrototypeOf(WebSocket).prototype.constructor)({url}),
+                () => Reflect.construct(Object.getPrototypeOf(WebSocket), [{url}]),
+            ]) {{
+                try {{ const s = make(); if (s && s.close) s.close(); out.push('made'); }}
+                catch (e) {{ out.push(e.name); }}
+            }}
+            return out;
+        }})()"
+    );
+    let reply = b
+        .cdp
+        .call(
+            Some(&b.page_session),
+            "Runtime.evaluate",
+            json!({ "expression": expression, "returnByValue": true }),
+        )
+        .await
+        .expect("evaluate");
+    let values = reply["result"]["value"].clone();
+    assert_eq!(values[0], 1, "WebSocket.OPEN is still there: {reply}");
+    assert_eq!(values[1], 3, "WebSocket.CLOSED is still there: {reply}");
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        0,
+        "a WebSocket got past the guard: {values}"
+    );
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn a_crawl_neither_uses_nor_changes_the_proxy_cookie_jar() {
+    let _serial = BROWSER.lock().await;
+    let f = fixture_full().await;
+    let proxy = Arc::new(Proxy::new().0);
+    // The user's own session in the proxy, which a scan without a login must not use.
+    proxy.cookies().store("127.0.0.1", "user=secret; Path=/");
+    browser_scan_with(proxy.clone(), f.url("/cookie-page"), false).await;
+    let heads = f.heads.lock().unwrap().clone();
+    assert!(
+        heads
+            .iter()
+            .any(|head| head.contains("/cookie-page HTTP/1.1")),
+        "the crawl loaded the page: {heads:?}"
+    );
+    assert!(
+        !heads.iter().any(|head| head.contains("user=secret")),
+        "the crawl sent the proxy's cookie: {heads:?}"
+    );
+    let jar: Vec<String> = proxy
+        .cookies()
+        .all()
+        .iter()
+        .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+        .collect();
+    assert_eq!(
+        jar,
+        ["user=secret"],
+        "the crawl changed the proxy's cookie jar"
+    );
 }

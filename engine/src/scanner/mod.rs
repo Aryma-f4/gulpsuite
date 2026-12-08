@@ -168,8 +168,23 @@ impl Scope {
         let Some((host, path)) = split(url) else {
             return false;
         };
-        let host = host.to_ascii_lowercase();
+        if !self.allows_host(&host) {
+            return false;
+        }
+        // Exclusions are checked before the path includes, so an exclude always beats an include.
+        if self.excluded_path_prefixes.iter().any(|prefix| path.starts_with(prefix)) {
+            return false;
+        }
+        if self.path_prefixes.is_empty() {
+            return true;
+        }
+        self.path_prefixes.iter().any(|prefix| path.starts_with(prefix))
+    }
 
+    /// True when the host is inside the scope, whatever the path: the check for something that
+    /// names only a host, such as a proxy `CONNECT`.
+    pub fn allows_host(&self, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
         let host_ok = if self.hosts.is_empty() {
             true
         } else if self.include_subdomains {
@@ -179,20 +194,8 @@ impl Scope {
         } else {
             self.hosts.iter().any(|allowed| host == *allowed)
         };
-        if !host_ok {
-            return false;
-        }
-        // Exclusions are checked before the path includes, so an exclude always beats an include.
-        if self.excluded_hosts.iter().any(|denied| host_matches(&host, denied)) {
-            return false;
-        }
-        if self.excluded_path_prefixes.iter().any(|prefix| path.starts_with(prefix)) {
-            return false;
-        }
-        if self.path_prefixes.is_empty() {
-            return true;
-        }
-        self.path_prefixes.iter().any(|prefix| path.starts_with(prefix))
+        // An excluded host always wins over an included one.
+        host_ok && !self.excluded_hosts.iter().any(|denied| host_matches(&host, denied))
     }
 
     /// Builds a scope from the Target panel's two free-text fields.
@@ -1242,6 +1245,19 @@ fn signal_payloads_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_is_in_scope_whatever_the_path_scope() {
+        let mut scope = Scope::from_spec("app.test, /path:/api/", "admin.app.test", 3, 10);
+        assert!(scope.allows_host("app.test"));
+        assert!(scope.allows_host("API.app.test"));
+        assert!(!scope.allows_host("admin.app.test"), "an excluded host stays out");
+        assert!(!scope.allows_host("other.test"));
+        assert!(!scope.allows("http://app.test/"), "the path still counts for a URL");
+        scope.include_subdomains = false;
+        assert!(!scope.allows_host("api.app.test"));
+        assert!(Scope::default().allows_host("anything.test"));
+    }
 
     #[test]
     fn point_keys_ignore_other_values_but_not_how_a_value_travels() {

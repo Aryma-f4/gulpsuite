@@ -66,8 +66,15 @@
       }
       return Reflect.construct(Original, [url, ...rest], new.target);
     };
-    Object.defineProperty(Guarded, 'name', { value: name });
-    Object.setPrototypeOf(Guarded, Original); // the static constants, e.g. WebSocket.OPEN
+    // The static constants, e.g. WebSocket.OPEN, are copied over. The original is not made the
+    // guard's prototype: `Object.getPrototypeOf(WebSocket)` would hand it back unguarded.
+    for (const key of Reflect.ownKeys(Original)) {
+      if (key === 'prototype') continue;
+      try {
+        Object.defineProperty(Guarded, key, Object.getOwnPropertyDescriptor(Original, key));
+      } catch (e) {} // one the guard cannot take must not leave the original unguarded
+    }
+    Object.setPrototypeOf(Guarded, Object.getPrototypeOf(Original));
     Guarded.prototype = Original.prototype;
     // `socket.constructor` must not hand back the unguarded original.
     Object.defineProperty(Original.prototype, 'constructor', { value: Guarded, writable: false, configurable: false });

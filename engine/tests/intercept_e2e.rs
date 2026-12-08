@@ -467,7 +467,9 @@ fn a_scan_listener_is_never_held_but_still_records_history_and_closes_when_stopp
     let (proxy, mut events) = Proxy::new();
     proxy.set_intercept(true);
     proxy.set_intercept_response(true);
-    let listener = runtime.block_on(proxy.start_scan_listener()).unwrap();
+    let listener = runtime
+        .block_on(proxy.start_scan_listener(gulpsuite::scanner::Scope::default()))
+        .unwrap();
     let port = listener.port();
     // The scan listener is not the operator's listener: nothing was started for the UI.
     assert_eq!(runtime.block_on(proxy.bound_port()), None);
