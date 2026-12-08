@@ -239,7 +239,7 @@ impl Cdp {
         Ok(Cdp {
             inner,
             reader,
-            writer,
+            _writer: writer,
         })
     }
 
