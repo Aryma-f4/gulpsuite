@@ -302,7 +302,6 @@ impl InjectionPoint {
             }
             InjectionMethod::JsonField => {
                 let target = super::http::path_of(&self.url);
-                let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
                 let mut members: Vec<String> = self
                     .siblings
                     .iter()
@@ -310,7 +309,12 @@ impl InjectionPoint {
                     .collect();
                 members.insert(
                     self.position.min(members.len()),
-                    format!("\"{}\":\"{}\"", self.name, escaped),
+                    // Name and value are JSON strings, whatever characters they hold.
+                    format!(
+                        "{}:{}",
+                        serde_json::Value::from(self.name.as_str()),
+                        serde_json::Value::from(value)
+                    ),
                 );
                 let body = format!("{{{}}}", members.join(","));
                 format!(
@@ -2094,6 +2098,17 @@ mod tests {
         point.position = 9;
         let (_, _, _, raw) = point.request("v").unwrap();
         assert!(raw.ends_with(r#""safe":true,"page":"v"}"#), "{raw}");
+    }
+
+    #[test]
+    fn a_json_field_escapes_its_name_and_any_value() {
+        let name = "we\"ird\\name";
+        let point = InjectionPoint::json_field("http://a.test/api", name);
+        let value = "line\nbreak\ttab\u{1}\"q\"\\";
+        let (_, _, _, raw) = point.request(value).unwrap();
+        let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("the body is JSON");
+        assert_eq!(parsed[name], value, "{body}");
     }
 
     #[test]

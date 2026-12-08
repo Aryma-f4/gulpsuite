@@ -419,6 +419,12 @@ impl Harness {
             .launch_devtools(config)
             .await
             .expect("launch DevTools browser");
+        // A fallback to an installed browser would test some other Chromium.
+        assert_eq!(
+            browser.executable(),
+            install.executable,
+            "the browser started is not the Chromium under test"
+        );
         Harness {
             browser: Some(browser),
             proxy,
@@ -592,6 +598,28 @@ async fn settle_gives_up_on_endless_polling() {
     // would mean settle hangs rather than gives up.
     assert!(took <= Duration::from_secs(13), "took {took:?}");
     assert!(took >= Duration::from_secs(9), "gave up early: {took:?}");
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned bundled Chromium; set GULPSUITE_TEST_CHROMIUM"]
+async fn the_browser_is_the_chromium_under_test() {
+    let h = Harness::start("which-chromium").await;
+    let given = test_install().executable;
+    let b = h.browser();
+    eprintln!(
+        "Chromium under test: {} (pid {})",
+        b.executable().display(),
+        b.pid()
+    );
+    assert_eq!(b.executable(), given.as_path());
+    // What the kernel says is running, not only what was asked for.
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        std::fs::canonicalize(format!("/proc/{}/exe", b.pid())).expect("the browser's executable"),
+        std::fs::canonicalize(&given).unwrap(),
+        "a different Chromium is running"
+    );
     h.finish().await;
 }
 

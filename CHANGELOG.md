@@ -11,6 +11,7 @@
 
 ### Fixed
 - The HTTP crawl no longer follows links that read as destructive or as spending money, such as `/account/delete?id=7`, and the audit no longer fuzzes forms whose submit button or hidden fields read that way. A start URL the crawl skips is no longer reported as unreachable.
+- The audit sends a well-formed JSON body for every JSON field it tests. A payload or field name with a line break, tab or other control character used to produce invalid JSON, so the request tested nothing.
 - Stopping a scan stops it at once. Crawl, audit, origin probes and the stored-XSS re-fetch all check the stop before they send, so no request goes out after **Stop**.
 - **Application login** logs in before the crawl. It used to send a fixed `POST /login` after the crawl and throw the answer away, so no page was ever scanned as a logged-in user. The old **Use login credentials** option, now **Username and password**, finds the login form from the start URLs (or the pages they link to), keeps its hidden fields such as CSRF tokens, and submits it the way the form says.
 - The Windows setup always installs itself. It looked for a `gulpsuite.exe` beside the downloaded installer (and in up to five folders above it) before using its own copy, so an old portable build or a development build sitting nearby was installed instead. That binary has no uninstall mode, so `Uninstall.exe /S` opened the app and never returned.

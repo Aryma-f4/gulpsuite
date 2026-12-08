@@ -600,6 +600,7 @@ impl BrowserInstall {
         Ok(DevToolsBrowser {
             cdp,
             page_session,
+            executable: self.executable.clone(),
             _dialogs: dialogs,
             process,
         })
@@ -858,6 +859,8 @@ pub struct DevToolsBrowser {
     pub cdp: Cdp,
     /// The flat session id of the page, for `Cdp::call` and to filter `CdpEvent`s.
     pub page_session: String,
+    /// The Chromium that was started: the bundled one, or an installed one it fell back to.
+    executable: PathBuf,
     /// Answers the JavaScript dialogs pages open.
     _dialogs: AbortOnDrop,
     // Declared last so the connection is closed before the process is killed.
@@ -868,6 +871,12 @@ impl DevToolsBrowser {
     /// The browser's process id.
     pub fn pid(&self) -> u32 {
         self.process.child.child.id()
+    }
+
+    /// The Chromium executable that was started. On Windows and Linux it is an installed browser
+    /// when the bundled one could not start.
+    pub fn executable(&self) -> &Path {
+        &self.executable
     }
 }
 

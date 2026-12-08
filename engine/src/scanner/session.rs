@@ -797,8 +797,8 @@ impl ScanSession {
     }
 
     /// Sends each recorded step in order. `{{csrf}}`-style markers are filled from earlier live
-    /// responses; a recorded `Cookie` header is dropped so the live jar's cookies apply instead,
-    /// unless it carries markers of its own.
+    /// responses. A recorded `Cookie` header is always dropped, markers and all: the live jar
+    /// holds every cookie the login set, the ones a `{{cookie:name}}` marker names included.
     async fn replay_recording(
         &self,
         recording: &crate::replay::Recording,

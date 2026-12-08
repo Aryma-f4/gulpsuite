@@ -80,9 +80,11 @@ def render_credits(destination, platform):
         raise ValueError('credits browser platform mismatch')
     root = destination / 'resources/chromium'
     with tempfile.TemporaryDirectory(prefix='gulp-credits-') as profile:
+        # The sandbox stays on. Where it cannot start (a build host that restricts user
+        # namespaces), the render fails and the credits are built from the notices instead.
         try:
             result = subprocess.run([str((root / entry['executable']).resolve()), '--headless',
-                '--no-sandbox', '--disable-gpu',
+                '--disable-gpu',
                 '--allow-chrome-scheme-url', '--disable-background-networking', '--no-first-run',
                 f'--user-data-dir={profile}', '--timeout=45000', '--dump-dom', 'chrome://credits'],
                 capture_output=True, timeout=90)

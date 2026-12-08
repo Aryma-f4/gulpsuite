@@ -7,21 +7,13 @@ name: Windows bundled browser
 on:
   push:
     paths:
-      - engine/src/browser.rs
-      - engine/src/proxy.rs
-      - engine/src/tls.rs
-      - engine/src/cdp.rs
-      - engine/src/scanner/js_crawl/**
+      - engine/src/**
       - engine/tests/browser_e2e.rs
       - engine/tests/js_crawl_e2e.rs
       - .github/workflows/windows-browser.yml
   pull_request:
     paths:
-      - engine/src/browser.rs
-      - engine/src/proxy.rs
-      - engine/src/tls.rs
-      - engine/src/cdp.rs
-      - engine/src/scanner/js_crawl/**
+      - engine/src/**
       - engine/tests/browser_e2e.rs
       - engine/tests/js_crawl_e2e.rs
       - .github/workflows/windows-browser.yml

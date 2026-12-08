@@ -14,7 +14,7 @@ All paths below are relative to the repo root; Rust paths are under `engine/`. R
 
 ## Global Constraints
 
-- MIT code only. Never copy or translate code from other scanners (ZAP, open-source suites under AGPL); reimplement behaviour.
+- MIT code only. Never copy or translate code from other security tools, open-source or not; reimplement behaviour.
 - No new crates.
 - `ScanSession::send(&self, host: &str, port: u16, raw: &str, secure: bool, timeout_ms: u64) -> Result<(u16, String), String>`: same arguments and result as `Proxy::one_shot_secure`.
 - Each scan has its own cookie jar; scan traffic never writes to `Proxy::cookies()`.
