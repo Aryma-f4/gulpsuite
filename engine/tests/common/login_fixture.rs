@@ -3,11 +3,15 @@
 //! * `GET /login` serves a form with a fresh CSRF token on every request.
 //! * `POST /login` with a live token and `alice` / `s3cret` answers `302 /home` and sets `sid`;
 //!   anything else re-renders the form with "Invalid credentials".
-//! * `GET /home` shows `Welcome alice` for a valid `sid` and otherwise answers `302 /login`.
+//! * `GET /home` shows `Welcome alice` and a link to the search below for a valid `sid`, and
+//!   otherwise answers `302 /login`.
+//! * `GET /home/search?q=...` reflects `q` unescaped for a valid `sid` (a reflected XSS only a
+//!   logged-in scan can reach) and otherwise answers `302 /login`.
 //! * `GET /start` sets a `tracker` cookie and links to `/login`.
 //! * `GET /logout` counts the hit and ends every session.
 //! * Any request with `?expire_after=N` makes the sessions die once, on the first authenticated
-//!   `/home` hit after N of them (the first such request wins). Later sessions live on.
+//!   `/home` or `/home/search` hit after N of them (the first such request wins). Later sessions
+//!   live on.
 //! * While `reject_logins` is set, every `POST /login` fails as if the credentials were wrong.
 //! * `GET /profile` is a second logged-in page (`Profile of alice`) and `GET /account` a third
 //!   (`Account of alice`); both answer `302 /login` without a valid `sid`. [`Holds`] can stall
@@ -15,6 +19,7 @@
 //! * `GET /news` is a public page whose header carries the login form, as many sites do.
 //! * `GET /?q=...` is a public search page that reflects `q` unescaped and also carries the login
 //!   form (useful with a form that posts to `/`).
+//! * `requests` counts every request the origin receives.
 //! * [`start_login_origin_posting_to`] serves the same site with a login form that posts to
 //!   another path: `GET /login` shows it and `POST <action>` logs in.
 
@@ -35,6 +40,8 @@ pub struct LoginFixture {
     /// Makes every later `POST /login` fail.
     pub reject_logins: Arc<AtomicBool>,
     pub holds: Arc<Holds>,
+    /// Every request received, whatever its path.
+    pub requests: Arc<AtomicUsize>,
 }
 
 /// Switches that stall `/profile` and `/account` replies until the test releases them.
@@ -108,6 +115,7 @@ struct Shared {
     attempts: Arc<AtomicUsize>,
     reject: Arc<AtomicBool>,
     holds: Arc<Holds>,
+    requests: Arc<AtomicUsize>,
     /// Path the login form posts to.
     action: &'static str,
 }
@@ -124,6 +132,20 @@ struct State {
 }
 
 impl State {
+    /// Counts a logged-in page hit (ending every session once when `expire_after` says so) and
+    /// tells whether `sid` is still a live session.
+    fn home_hit(&mut self, sid: Option<&str>) -> bool {
+        let valid = sid.is_some_and(|s| self.sessions.contains(s));
+        if valid {
+            self.home_hits += 1;
+            if !self.expired && self.expire_after.is_some_and(|n| self.home_hits > n) {
+                self.sessions.clear();
+                self.expired = true;
+            }
+        }
+        valid && sid.is_some_and(|s| self.sessions.contains(s))
+    }
+
     fn fresh(&mut self, prefix: &str) -> String {
         self.serial += 1;
         let nanos = std::time::SystemTime::now()
@@ -149,6 +171,7 @@ pub fn start_login_origin_posting_to(action: &'static str) -> LoginFixture {
         login_attempts: Arc::new(AtomicUsize::new(0)),
         reject_logins: Arc::new(AtomicBool::new(false)),
         holds: Arc::new(Holds::default()),
+        requests: Arc::new(AtomicUsize::new(0)),
     };
     let shared = Arc::new(Shared {
         logins: fixture.logins.clone(),
@@ -156,6 +179,7 @@ pub fn start_login_origin_posting_to(action: &'static str) -> LoginFixture {
         attempts: fixture.login_attempts.clone(),
         reject: fixture.reject_logins.clone(),
         holds: fixture.holds.clone(),
+        requests: fixture.requests.clone(),
         action,
     });
     let state = Arc::new(Mutex::new(State::default()));
@@ -245,6 +269,7 @@ fn reply(stream: &mut TcpStream, status: &str, extra: &str, body: &str) {
 
 fn handle(mut stream: TcpStream, state: &Mutex<State>, shared: &Shared) {
     let request = read_request(&mut stream);
+    shared.requests.fetch_add(1, Ordering::SeqCst);
     let mut parts = request.lines().next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
     let target = parts.next().unwrap_or("/").to_string();
@@ -307,23 +332,27 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, shared: &Shared) {
             }
         }
         ("GET", "/home") => {
-            let valid = sid.as_ref().is_some_and(|s| st.sessions.contains(s));
-            if valid {
-                st.home_hits += 1;
-                if !st.expired && st.expire_after.is_some_and(|n| st.home_hits > n) {
-                    st.sessions.clear();
-                    st.expired = true;
-                }
-            }
-            let still = valid && sid.as_ref().is_some_and(|s| st.sessions.contains(s));
+            let still = st.home_hit(sid.as_deref());
             drop(st);
             if still {
                 reply(
                     &mut stream,
                     "200 OK",
                     "",
-                    "<html><body>Welcome alice <a href=\"/logout\">Log out</a></body></html>",
+                    "<html><body>Welcome alice <a href=\"/home/search?q=hello\">Search</a> \
+                     <a href=\"/logout\">Log out</a></body></html>",
                 );
+            } else {
+                reply(&mut stream, "302 Found", "Location: /login\r\n", "");
+            }
+        }
+        ("GET", "/home/search") => {
+            let still = st.home_hit(sid.as_deref());
+            drop(st);
+            if still {
+                let q = percent_decode(&form_value(query, "q").unwrap_or_default());
+                let page = format!("<html><body><p>results for {q}</p></body></html>");
+                reply(&mut stream, "200 OK", "", &page);
             } else {
                 reply(&mut stream, "302 Found", "Location: /login\r\n", "");
             }

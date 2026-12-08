@@ -1,8 +1,8 @@
 name: Cross-platform tests
 
-# Runs the engine's unit tests and the scanner, browser-launch and TLS end-to-end tests on Linux,
-# macOS and Windows, so a change is proven on every platform Gulpsuite ships for, not only on the
-# developer's machine.
+# Runs the engine's unit tests and the scanner, scan session, logged-in scan, browser-launch and
+# TLS end-to-end tests on Linux, macOS and Windows, so a change is proven on every platform
+# Gulpsuite ships for, not only on the developer's machine.
 
 on:
   push:
@@ -46,5 +46,5 @@ jobs:
           sudo apt-get install -y build-essential pkg-config libgtk-3-dev libxkbcommon-dev libudev-dev libx11-dev libxcb1-dev libasound2-dev
       - name: Unit tests
         run: cargo test --locked --manifest-path engine/Cargo.toml --lib
-      - name: Scanner, browser-launch and TLS end-to-end tests
-        run: cargo test --locked --manifest-path engine/Cargo.toml --test scanner_e2e --test browser_launch --test tls_e2e
+      - name: Scanner, logged-in scan, browser-launch and TLS end-to-end tests
+        run: cargo test --locked --manifest-path engine/Cargo.toml --test scanner_e2e --test session_e2e --test logged_in_scan_e2e --test browser_launch --test tls_e2e

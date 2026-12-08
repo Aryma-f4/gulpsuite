@@ -177,6 +177,11 @@ impl ScanSession {
         &self.jar
     }
 
+    /// True when the scan has a login method (anything but none).
+    pub fn uses_login(&self) -> bool {
+        !matches!(self.method, LoginMethod::None)
+    }
+
     pub fn state(&self) -> SessionState {
         *self.state.lock().expect("session state is not poisoned")
     }
