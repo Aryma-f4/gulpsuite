@@ -822,7 +822,10 @@ impl ScanSession {
         secure: bool,
         timeout_ms: u64,
     ) -> Result<(u16, String), String> {
-        self.pause.wait().await;
+        // The one door every scan request passes: once the scan is stopped, nothing goes out.
+        if !self.pause.wait().await {
+            return Err("the scan was stopped".into());
+        }
         // Read before the request goes out: the jar it carries is at least this generation's.
         let generation = self.generation.load(Ordering::SeqCst);
         let first = self.transmit(host, port, raw, secure, timeout_ms).await?;

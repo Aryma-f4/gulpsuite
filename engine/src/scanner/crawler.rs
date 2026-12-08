@@ -586,8 +586,10 @@ pub async fn crawl(
         else {
             continue;
         };
-        // A paused scan fetches nothing, crawl included.
-        gate.wait().await;
+        // A paused scan fetches nothing, crawl included; a stopped one ends the crawl.
+        if !gate.wait().await {
+            break;
+        }
         let response_text = match session.send(&host, port, &raw, tls, 15_000).await {
             Ok((_, text)) => text,
             Err(_) => continue,

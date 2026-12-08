@@ -1673,7 +1673,9 @@ pub async fn audit_origin_cve_probes(
     else {
         return findings;
     };
-    gate.wait().await;
+    if !gate.wait().await {
+        return findings;
+    }
     let baseline_resp = session
         .send(&host, port, &base_req, tls, 6_000)
         .await
@@ -1689,7 +1691,9 @@ pub async fn audit_origin_cve_probes(
              x-middleware-subrequest: middleware:middleware:middleware:middleware:middleware\r\n\
              Connection: close\r\n\r\n"
         );
-        gate.wait().await;
+        if !gate.wait().await {
+            return findings;
+        }
         if let Ok((code, text)) = session.send(&host, port, &bypass_req, tls, 6_000).await {
             let resp = crate::scanner::http::parse_response(&text);
             if code == 200 && resp.body.len() > 64 {
@@ -1755,7 +1759,9 @@ pub async fn audit_origin_cve_probes(
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
         );
-        gate.wait().await;
+        if !gate.wait().await {
+            return findings;
+        }
         if let Ok((code, text)) = session.send(&host, port, &req, tls, 5_000).await {
             if code == 200 {
                 let resp = crate::scanner::http::parse_response(&text);

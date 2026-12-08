@@ -118,9 +118,16 @@ document.getElementById('open').addEventListener('click', () => window.open('/po
 /// to `/api/search`; the same view has controls that must never be used (delete, unsubscribe, a
 /// form that removes the account), and the nav has a logout link.
 const HASH_APP: &str = r##"<!doctype html><html><head><title>app</title></head><body>
-<nav><a href="#/">Home</a> <a href="#/search">Search</a> <a href="/logout">Log out</a></nav>
+<nav id="nav"><a href="#/">Home</a> <a href="#/search">Search</a> <a href="/logout">Log out</a>
+<a href="/account/delete?id=7">Close account</a></nav>
 <div id="view"></div>
 <script>
+// `?other=<port>` adds a link to another host, which is out of the scan's scope.
+const other = new URLSearchParams(location.search).get('other');
+if (other) {
+  document.getElementById('nav').insertAdjacentHTML('beforeend',
+    ` <a href="http://localhost:${other}/away">Partner</a>`);
+}
 function render() {
   const route = location.hash.slice(1) || '/';
   const view = document.getElementById('view');
@@ -713,12 +720,18 @@ fn item_log() -> (
 ) {
     let items = Arc::new(Mutex::new(Vec::new()));
     let sink = items.clone();
-    (items, move |item: CrawlItem| sink.lock().unwrap().push(item))
+    (items, move |item: CrawlItem| {
+        sink.lock().unwrap().push(item)
+    })
 }
 
 /// A crawl-and-audit scan of the fixture through the browser crawl, as the launcher sets it up:
 /// one host in scope, the Fast tier (which probes JSON bodies), only the reflected XSS rule.
-fn browser_job(start: String, proxy: &Arc<Proxy>, browser: Result<BrowserInstall, String>) -> ScanJob {
+fn browser_job(
+    start: String,
+    proxy: &Arc<Proxy>,
+    browser: Result<BrowserInstall, String>,
+) -> ScanJob {
     let mut scope = fixture_scope();
     scope.max_depth = 2;
     scope.max_pages = 20;
@@ -736,7 +749,13 @@ fn browser_job(start: String, proxy: &Arc<Proxy>, browser: Result<BrowserInstall
 }
 
 /// The findings of a finished scan, and every progress line it logged.
-fn scan_outcome(rx: &std::sync::mpsc::Receiver<ScanUpdate>) -> (Vec<gulpsuite::scanner::Finding>, Vec<(String, u16)>, Vec<String>) {
+fn scan_outcome(
+    rx: &std::sync::mpsc::Receiver<ScanUpdate>,
+) -> (
+    Vec<gulpsuite::scanner::Finding>,
+    Vec<(String, u16)>,
+    Vec<String>,
+) {
     let mut progress = Vec::new();
     for update in rx.try_iter() {
         match update {
@@ -748,8 +767,15 @@ fn scan_outcome(rx: &std::sync::mpsc::Receiver<ScanUpdate>) -> (Vec<gulpsuite::s
     panic!("the scan never reported Done; progress: {progress:?}");
 }
 
-/// The endpoints behind the fixture app's logout link, destructive buttons and destructive form.
-const FORBIDDEN: [&str; 4] = ["/logout", "/api/delete", "/api/unsubscribe", "/account/remove"];
+/// The endpoints behind the fixture app's logout link, destructive buttons, destructive form and
+/// destructive link.
+const FORBIDDEN: [&str; 5] = [
+    "/logout",
+    "/api/delete",
+    "/api/unsubscribe",
+    "/account/remove",
+    "/account/delete",
+];
 
 /// Requests the fixture saw whose path starts with one of `forbidden`.
 fn forbidden_hits(seen: &[String], forbidden: &[&str]) -> Vec<String> {
@@ -764,9 +790,14 @@ fn forbidden_hits(seen: &[String], forbidden: &[&str]) -> Vec<String> {
 async fn spa_api_endpoint_is_found_and_audited() {
     let _serial = BROWSER.lock().await;
     let (origin, seen) = fixture().await;
+    let (other, other_hits) = counting_listener().await;
     let proxy = Arc::new(Proxy::new().0);
+    // The operator has Intercept on (requests and responses): the crawl must neither wait on it
+    // nor fill its queue, and must not leave a listener of the scan's running.
+    proxy.set_intercept(true);
+    proxy.set_intercept_response(true);
     let job = browser_job(
-        format!("http://127.0.0.1:{origin}/app"),
+        format!("http://127.0.0.1:{origin}/app?other={other}"),
         &proxy,
         Ok(test_install()),
     );
@@ -776,7 +807,23 @@ async fn spa_api_endpoint_is_found_and_audited() {
         .expect("the scan finished in time");
     let (findings, _, progress) = scan_outcome(&rx);
     assert!(
-        !progress.iter().any(|p| p.starts_with("Browser crawl unavailable")),
+        proxy.held().await.is_empty(),
+        "the crawl filled the Intercept queue"
+    );
+    assert_eq!(
+        proxy.bound_port().await,
+        None,
+        "the scan left a listener running"
+    );
+    assert_eq!(
+        other_hits.load(Ordering::SeqCst),
+        0,
+        "the out-of-scope host was contacted"
+    );
+    assert!(
+        !progress
+            .iter()
+            .any(|p| p.starts_with("Browser crawl unavailable")),
         "{progress:?}"
     );
     // The XSS sits behind a JSON API only the app's own script calls; no page links to it.
@@ -791,12 +838,18 @@ async fn spa_api_endpoint_is_found_and_audited() {
             .map(|f| (&f.name, &f.url, &f.parameter))
             .collect::<Vec<_>>()
     );
-    // Neither the crawl nor the audit used the logout link or the destructive buttons. (The
-    // audit, as with the HTTP crawl, probes the forms it reads in a page's source, and the
-    // `/account/remove` form is written out in the app's script; the crawl alone is checked
-    // against it below.)
+    // Neither the crawl nor the audit used the logout link, the destructive buttons, link or form
+    // (the audit reads the `/account/remove` form in the app's script, and must skip it).
     let seen = seen.lock().unwrap().clone();
-    assert_eq!(forbidden_hits(&seen, &FORBIDDEN[..3]), Vec::<String>::new());
+    assert_eq!(
+        forbidden_hits(&seen, &FORBIDDEN),
+        Vec::<String>::new(),
+        "{seen:?}"
+    );
+    assert!(
+        progress.iter().any(|p| p.contains("/account/remove")),
+        "the skipped form is logged: {progress:?}"
+    );
     proxy.stop().await;
 }
 
@@ -852,7 +905,11 @@ async fn logout_and_delete_endpoints_are_never_hit() {
         "{items:?}"
     );
     let seen = seen.lock().unwrap().clone();
-    assert_eq!(forbidden_hits(&seen, &FORBIDDEN), Vec::<String>::new(), "{seen:?}");
+    assert_eq!(
+        forbidden_hits(&seen, &FORBIDDEN),
+        Vec::<String>::new(),
+        "{seen:?}"
+    );
     proxy.stop().await;
 }
 
@@ -918,10 +975,16 @@ async fn missing_browser_falls_back_to_http_crawl() {
     let (origin, _seen) = fixture().await;
     let proxy = Arc::new(Proxy::new().0);
     let bogus = BrowserInstall {
-        executable: std::env::temp_dir().join("gulpsuite-no-such-chromium").join("chrome"),
+        executable: std::env::temp_dir()
+            .join("gulpsuite-no-such-chromium")
+            .join("chrome"),
         revision: "missing".into(),
     };
-    let mut job = browser_job(format!("http://127.0.0.1:{origin}/plain"), &proxy, Ok(bogus));
+    let mut job = browser_job(
+        format!("http://127.0.0.1:{origin}/plain"),
+        &proxy,
+        Ok(bogus),
+    );
     job.run_active = false;
     let (tx, rx) = std::sync::mpsc::channel();
     tokio::time::timeout(Duration::from_secs(120), run_scan(job, tx))
@@ -975,12 +1038,60 @@ async fn stopping_the_scan_kills_the_browser() {
     tokio::time::sleep(Duration::from_secs(2).saturating_sub(stopped.elapsed())).await;
     let after = polls();
     tokio::time::sleep(Duration::from_millis(1_500)).await;
-    assert_eq!(polls(), after, "the page kept polling: the browser is still running");
+    assert_eq!(
+        polls(),
+        after,
+        "the page kept polling: the browser is still running"
+    );
     // The stopped scan ends without auditing.
     tokio::time::timeout(Duration::from_secs(10), scan)
         .await
         .expect("the scan ended after the stop")
         .unwrap();
+    let (_, _, _) = scan_outcome(&rx);
+    proxy.stop().await;
+}
+
+/// No browser needed: an HTTP crawl and audit, paused mid-audit and then stopped. The probes held
+/// at the pause must never go out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_scan_sends_nothing_more() {
+    let (origin, seen) = fixture().await;
+    let proxy = Arc::new(Proxy::new().0);
+    let mut job = browser_job(
+        format!("http://127.0.0.1:{origin}/plain?a=1&b=2&c=3&d=4"),
+        &proxy,
+        Err("not used".into()),
+    );
+    job.browser_crawl = None;
+    // Slow probes, so the audit is still running when it is paused.
+    job.delay_ms = 150;
+    let gate = job.pause_gate.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let scan = tokio::spawn(run_scan(job, tx));
+    let requests = || seen.lock().unwrap().len();
+    // The crawl fetches the two pages; anything past a few requests is the audit's probes.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while requests() < 6 {
+        assert!(
+            Instant::now() < deadline,
+            "the audit never started: {:?}",
+            seen.lock().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    gate.pause();
+    // Probes already past the gate finish; the rest wait at it.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let at_stop = requests();
+    gate.stop();
+    tokio::time::timeout(Duration::from_secs(20), scan)
+        .await
+        .expect("the stopped scan ended")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after: Vec<String> = seen.lock().unwrap()[at_stop..].to_vec();
+    assert_eq!(after, Vec::<String>::new(), "requests sent after the stop");
     let (_, _, _) = scan_outcome(&rx);
     proxy.stop().await;
 }
@@ -1038,7 +1149,12 @@ async fn cdp_disconnect_ends_crawl_cleanly() {
         coverage.ended_early.is_some(),
         "the lost browser is reported as the reason the crawl ended"
     );
-    let pages: Vec<&str> = coverage.coverage.pages.iter().map(|(u, _)| u.as_str()).collect();
+    let pages: Vec<&str> = coverage
+        .coverage
+        .pages
+        .iter()
+        .map(|(u, _)| u.as_str())
+        .collect();
     for path in ["/disconnect", "/first"] {
         assert!(pages.contains(&h.url(path).as_str()), "{path} in {pages:?}");
     }

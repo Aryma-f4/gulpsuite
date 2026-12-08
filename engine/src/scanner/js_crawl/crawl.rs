@@ -259,19 +259,23 @@ impl Crawl<'_> {
         }
         self.seed_from_site_files().await;
         while let Some(next) = self.queue.pop_front() {
-            if self.visited >= self.scope.max_pages || self.b.cdp.is_closed() {
+            if self.visited >= self.scope.max_pages
+                || self.b.cdp.is_closed()
+                || self.gate.is_stopped()
+            {
                 break;
             }
             self.visit(next).await;
         }
     }
 
-    /// Queues `url` at `depth` unless it is out of scope, a logout URL, too deep, or known.
+    /// Queues `url` at `depth` unless it is out of scope, a logout or destructive URL
+    /// ([`page::never_follow`]), too deep, or known.
     fn enqueue(&mut self, url: &str, depth: usize, found_by: FoundBy) {
         if depth > self.scope.max_depth
             || !url.starts_with("http")
             || !self.scope.allows(url)
-            || is_logout_url(url)
+            || page::never_follow(url)
             || !self.known.insert(state_key(url))
         {
             return;
@@ -310,7 +314,9 @@ impl Crawl<'_> {
                 else {
                     continue;
                 };
-                self.gate.wait().await;
+                if !self.gate.wait().await {
+                    return;
+                }
                 let Ok((_, text)) = self.session.send(&host, port, &raw, tls, 15_000).await else {
                     continue;
                 };
@@ -335,7 +341,9 @@ impl Crawl<'_> {
     /// forms.
     async fn visit(&mut self, state: Pending) {
         let depth = state.depth;
-        self.ready().await;
+        if !self.ready().await {
+            return;
+        }
         let before = self.requests();
         if page::navigate(self.b, &state.url).await.is_err() {
             self.drain(depth, &FoundBy::Link);
@@ -412,7 +420,9 @@ impl Crawl<'_> {
     /// Waits at the gate and keeps the session, then loads the state again unless the page is
     /// as it was just loaded. False when the state can no longer be loaded.
     async fn restore(&mut self, state: &Snapshot, pristine: &mut bool) -> bool {
-        self.ready().await;
+        if !self.ready().await {
+            return false;
+        }
         if std::mem::replace(pristine, false) {
             return true;
         }
@@ -485,18 +495,24 @@ impl Crawl<'_> {
 
     /// Before every navigation and click: wait while the scan is paused, run the session check
     /// every [`CHECK_EVERY`] browser requests (a lost session pauses the scan until it is
-    /// renewed), and give the browser the session's cookies again after a re-login.
-    async fn ready(&mut self) {
-        self.gate.wait().await;
+    /// renewed), and give the browser the session's cookies again after a re-login. False once
+    /// the scan is stopped: the caller must not load or click anything more.
+    async fn ready(&mut self) -> bool {
+        if !self.gate.wait().await {
+            return false;
+        }
         let due = self.requests() / CHECK_EVERY;
         if due > self.checks {
             self.checks = due;
             self.session.ensure_logged_in().await;
-            self.gate.wait().await;
+            if !self.gate.wait().await {
+                return false;
+            }
         }
         if self.session.login_generation() != self.pushed {
             let _ = self.hand_over_session(false).await;
         }
+        true
     }
 
     /// Gives the browser the scan session: its cookies (`Network.setCookies`) and, the first
@@ -510,23 +526,7 @@ impl Crawl<'_> {
             .jar()
             .all()
             .iter()
-            .map(|cookie| {
-                let mut entry = json!({
-                    "name": cookie.name,
-                    "value": cookie.value,
-                    "url": cookie_url(&cookie.domain, cookie.secure, self.seeds),
-                    "path": cookie.path,
-                    "secure": cookie.secure,
-                    "httpOnly": cookie.http_only,
-                });
-                if let Some(expires) = cookie
-                    .expires
-                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-                {
-                    entry["expires"] = json!(expires.as_secs_f64());
-                }
-                entry
-            })
+            .map(|cookie| browser_cookie(cookie, self.seeds))
             .collect();
         let mut headers = serde_json::Map::new();
         if first {
@@ -589,6 +589,36 @@ fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
     (!authority.is_empty()).then(|| format!("{scheme}://{authority}"))
+}
+
+/// A jar cookie as `Network.setCookies` takes it. The jar sends a cookie to its domain and every
+/// subdomain, so the browser gets it as a domain cookie (`.a.test`) too; an IP address or a
+/// one-label host such as `localhost` can only carry a host cookie, so it gets none.
+fn browser_cookie(cookie: &crate::cookies::Cookie, seeds: &[String]) -> Value {
+    let mut entry = json!({
+        "name": cookie.name,
+        "value": cookie.value,
+        "url": cookie_url(&cookie.domain, cookie.secure, seeds),
+        "path": cookie.path,
+        "secure": cookie.secure,
+        "httpOnly": cookie.http_only,
+    });
+    let domain = cookie.domain.trim_start_matches('.').to_ascii_lowercase();
+    let ip = domain
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok();
+    if !ip && domain.contains('.') {
+        entry["domain"] = json!(format!(".{domain}"));
+    }
+    if let Some(expires) = cookie
+        .expires
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+    {
+        entry["expires"] = json!(expires.as_secs_f64());
+    }
+    entry
 }
 
 /// The URL a jar cookie for `domain` is set for in the browser: the scheme and port of the seed
@@ -853,6 +883,39 @@ mod tests {
         let seeds = vec!["https://www.a.test/".to_string()];
         assert_eq!(cookie_url(".a.test", false, &seeds), "https://a.test/");
         assert_eq!(cookie_url("b.test", true, &seeds), "https://b.test/");
+    }
+
+    fn jar_cookie(domain: &str) -> crate::cookies::Cookie {
+        crate::cookies::Cookie {
+            name: "sid".into(),
+            value: "1".into(),
+            domain: domain.into(),
+            path: "/app".into(),
+            expires: None,
+            secure: true,
+            http_only: true,
+        }
+    }
+
+    #[test]
+    fn a_domain_cookie_reaches_the_subdomains_in_the_browser_too() {
+        // Logged in on a.test, crawling www.a.test: the jar sends the cookie to www.a.test, so
+        // the browser must get it for the whole domain, not only for the host a.test.
+        let seeds = vec!["https://www.a.test/".to_string()];
+        let entry = browser_cookie(&jar_cookie("a.test"), &seeds);
+        assert_eq!(entry["domain"], ".a.test");
+        assert_eq!(entry["url"], "https://a.test/");
+        assert_eq!(entry["path"], "/app");
+        assert_eq!(entry["secure"], true);
+        assert_eq!(entry["httpOnly"], true);
+        assert!(entry.get("expires").is_none());
+        // An IP address or a one-label host takes only a host cookie.
+        for host in ["127.0.0.1", "localhost"] {
+            let seeds = vec![format!("http://{host}:8080/")];
+            let entry = browser_cookie(&jar_cookie(host), &seeds);
+            assert!(entry.get("domain").is_none(), "{host}: {entry}");
+            assert_eq!(entry["url"], format!("http://{host}:8080/"));
+        }
     }
 
     #[test]

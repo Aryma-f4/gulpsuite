@@ -4279,10 +4279,12 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
         let checks = Arc::new(crate::scanner::active::checks_named(&enabled_vuln_checks));
         let mut queried_osv_pkgs: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
-        let mut total_probes_sent = 0usize;
 
         // Phase 1: Origin-level high-impact CVE & exposure probes + active Nuclei YAML templates
         for start_url in &target_urls {
+            if pause_gate.is_stopped() {
+                break;
+            }
             let mut origin_cves =
                 crate::scanner::active::audit_origin_cve_probes(start_url, &pages, &session, &pause_gate)
                     .await;
@@ -4330,19 +4332,41 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
             pages.iter().take(profile.max_audit_pages).cloned().collect();
         let audit_page_total = audit_pages.len().max(1);
         let rules_total = checks.len();
-        let mut audit_requests: u64 = 0;
-        let mut audit_errors: u64 = 0;
         // Shared log the persistent-XSS rule writes markers into during the audit; hunted
         // for in the re-fetch pass after the loop (Deep only).
         let markers: crate::scanner::active::MarkerLog =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut run = TargetAudit {
+            ctx: crate::scanner::AuditCtx {
+                proxy: &proxy,
+                session: &session,
+                pause_gate: &pause_gate,
+                concurrency,
+                delay_ms,
+                tx: &tx,
+                markers: Some(&markers),
+            },
+            profile: &profile,
+            checks: &checks,
+            auto_throttle,
+            throttle_codes: &throttle_codes,
+            requests: 0,
+            errors: 0,
+            probes: 0,
+        };
         // Every insertion point audited, so the recorded requests below add only new ones.
         let mut audited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Logout and destructive targets already reported as skipped.
+        let mut skipped: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (page_idx, (url, status)) in audit_pages.iter().enumerate() {
             if pause_gate.is_stopped() {
                 break;
             }
             if *status == 0 || (*status >= 400 && !url.contains('?')) {
+                continue;
+            }
+            if crate::scanner::js_crawl::page::never_follow(url) {
+                report_skipped(&tx, &mut skipped, url);
                 continue;
             }
             // The leading Queued item; the shared aggregator emits Auditing -> Done.
@@ -4362,7 +4386,7 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
             let baseline_request =
                 crate::scanner::active::InjectionPoint::baseline_request(url)
                     .filter(|_| !session.is_login_page(url));
-            let Some((host, port, tls, raw)) = baseline_request else {
+            let Some(baseline_request) = baseline_request else {
                 let _ = tx.send(ScanUpdate::AuditItem(crate::scanner::audit_item_update(
                     url,
                     0,
@@ -4376,137 +4400,76 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
                 )));
                 continue;
             };
-            pause_gate.wait().await;
-            let Ok((resp_code, body_text)) =
-                session.send(&host, port, &raw, tls, 8_000).await
-            else {
-                audit_requests += 1;
-                audit_errors += 1;
-                let _ = tx.send(ScanUpdate::AuditItem(crate::scanner::audit_item_update(
-                    url,
-                    0,
-                    rules_total,
-                    rules_total,
-                    1,
-                    1,
-                    0,
-                    AuditStatus::Done,
-                    Vec::new(),
-                )));
-                let _ = tx.send(ScanUpdate::Counters {
-                    requests: audit_requests,
-                    network_errors: audit_errors,
-                    findings: findings.len(),
-                });
-                continue;
-            };
-            if auto_throttle && throttle_codes.contains(&resp_code) {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            }
-            let parsed_base = crate::scanner::http::parse_response(&body_text);
-            for bchk in &active_bchecks {
-                if let Some(bf) = crate::scanner::active::evaluate_bcheck(
-                    &bchk.name,
-                    &bchk.script,
-                    url,
-                    &parsed_base,
-                ) {
-                    let dup = findings.iter().any(|e| {
-                        e.name == bf.name && e.url == bf.url && e.parameter == bf.parameter
-                    });
-                    if !dup {
-                        findings.push(bf);
-                    }
-                }
-            }
-
-            // Live Worldwide CVE lookup (`https://api.osv.dev/v1/query`) for any detected package/version
-            for (eco, pkg, ver) in
-                crate::scanner::passive::extract_detected_packages(url, &parsed_base.body)
-            {
-                if queried_osv_pkgs.insert((pkg.clone(), ver.clone())) {
-                    if let Some(mut osv_finding) =
-                        crate::scanner::active::query_live_osv_cves(url, eco, &pkg, &ver)
-                            .await
-                    {
-                        if let Some((scheme, rest)) = osv_finding.url.split_once("://") {
-                            let h = rest.split('/').next().unwrap_or(rest);
-                            osv_finding.url = format!("{scheme}://{h}/");
-                        }
+            let page = page_idx + 1;
+            // Before the page's own insertion points: the custom checks and the live CVE lookup
+            // run on its baseline.
+            let page_points = async |parsed_base: &crate::scanner::http::Response,
+                                     findings: &mut Vec<crate::scanner::Finding>| {
+                for bchk in &active_bchecks {
+                    if let Some(bf) = crate::scanner::active::evaluate_bcheck(
+                        &bchk.name,
+                        &bchk.script,
+                        url,
+                        parsed_base,
+                    ) {
                         let dup = findings.iter().any(|e| {
-                            e.name == osv_finding.name
-                                && e.parameter == osv_finding.parameter
+                            e.name == bf.name && e.url == bf.url && e.parameter == bf.parameter
                         });
                         if !dup {
-                            findings.push(osv_finding.clone());
-                            let _ = tx.send(ScanUpdate::Live {
-                                status: format!("Live CVE audit: {pkg} {ver}"),
-                                completed: page_idx + 1,
-                                total: audit_page_total,
-                                page: None,
-                                findings: vec![osv_finding],
-                            });
+                            findings.push(bf);
                         }
                     }
                 }
-            }
 
-            // Audit this page's insertion points through the shared aggregator, reusing the
-            // baseline we already fetched (no second request) and the operator-selected
-            // checks. It emits the Auditing -> Done AuditItems, filling rule_results.
-            let ctx = crate::scanner::AuditCtx {
-                proxy: &proxy,
-                session: &session,
-                pause_gate: &pause_gate,
-                concurrency,
-                delay_ms,
-                tx: &tx,
-                markers: Some(&markers),
+                // Live Worldwide CVE lookup (`https://api.osv.dev/v1/query`) for any detected package/version
+                for (eco, pkg, ver) in
+                    crate::scanner::passive::extract_detected_packages(url, &parsed_base.body)
+                {
+                    if queried_osv_pkgs.insert((pkg.clone(), ver.clone())) {
+                        if let Some(mut osv_finding) =
+                            crate::scanner::active::query_live_osv_cves(url, eco, &pkg, &ver)
+                                .await
+                        {
+                            if let Some((scheme, rest)) = osv_finding.url.split_once("://") {
+                                let h = rest.split('/').next().unwrap_or(rest);
+                                osv_finding.url = format!("{scheme}://{h}/");
+                            }
+                            let dup = findings.iter().any(|e| {
+                                e.name == osv_finding.name
+                                    && e.parameter == osv_finding.parameter
+                            });
+                            if !dup {
+                                findings.push(osv_finding.clone());
+                                let _ = tx.send(ScanUpdate::Live {
+                                    status: format!("Live CVE audit: {pkg} {ver}"),
+                                    completed: page,
+                                    total: audit_page_total,
+                                    page: None,
+                                    findings: vec![osv_finding],
+                                });
+                            }
+                        }
+                    }
+                }
+
+                let points = drop_destructive(
+                    crate::scanner::page_points(&session, url, &parsed_base.body, &profile),
+                    &tx,
+                    &mut skipped,
+                );
+                audited.extend(points.iter().map(crate::scanner::point_key));
+                points
             };
-            let points =
-                crate::scanner::page_points(&session, url, &parsed_base.body, &profile);
-            audited.extend(points.iter().map(crate::scanner::point_key));
-            let audit = crate::scanner::audit_points(
-                &ctx,
+            run.audit_target(
                 url,
-                &parsed_base,
-                points,
-                &profile,
-                &checks,
-                1,
-                0,
+                baseline_request,
+                &mut findings,
+                page_points,
+                |probes| format!("Auditing page {page}/{audit_page_total} ({probes} probes)"),
+                page,
+                audit_page_total,
             )
             .await;
-            total_probes_sent += audit.requests.saturating_sub(1) as usize;
-            audit_requests += audit.requests;
-            audit_errors += audit.network_errors;
-            let mut live_new = Vec::new();
-            for finding in audit.findings {
-                let duplicate = findings.iter().any(|existing| {
-                    existing.name == finding.name
-                        && existing.url == finding.url
-                        && existing.parameter == finding.parameter
-                });
-                if !duplicate {
-                    findings.push(finding.clone());
-                    live_new.push(finding);
-                }
-            }
-            let _ = tx.send(ScanUpdate::Counters {
-                requests: audit_requests,
-                network_errors: audit_errors,
-                findings: findings.len(),
-            });
-            let _ = tx.send(ScanUpdate::Live {
-                status: format!(
-                    "Auditing page {}/{audit_page_total} ({total_probes_sent} probes)",
-                    page_idx + 1
-                ),
-                completed: page_idx + 1,
-                total: audit_page_total,
-                page: None,
-                findings: live_new,
-            });
         }
 
         // The requests the app made in the browser (its API calls, form posts) are audit targets
@@ -4525,6 +4488,10 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
                 break;
             }
             let url = request.url.as_str();
+            if crate::scanner::js_crawl::page::never_follow(url) {
+                report_skipped(&tx, &mut skipped, url);
+                continue;
+            }
             let points: Vec<_> = crate::scanner::session_safe_points(
                 &session,
                 crate::scanner::crawler::injection_points_for_request(
@@ -4539,8 +4506,7 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
             if points.is_empty() || session.is_login_page(url) {
                 continue;
             }
-            let Some((host, port, tls, raw)) =
-                crate::scanner::crawler::baseline_request_for(request)
+            let Some(baseline_request) = crate::scanner::crawler::baseline_request_for(request)
             else {
                 continue;
             };
@@ -4555,93 +4521,28 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
                 AuditStatus::Queued,
                 Vec::new(),
             )));
-            pause_gate.wait().await;
-            let Ok((resp_code, base_text)) = session.send(&host, port, &raw, tls, 8_000).await
-            else {
-                audit_requests += 1;
-                audit_errors += 1;
-                let _ = tx.send(ScanUpdate::AuditItem(crate::scanner::audit_item_update(
-                    url,
-                    0,
-                    rules_total,
-                    rules_total,
-                    1,
-                    1,
-                    0,
-                    AuditStatus::Done,
-                    Vec::new(),
-                )));
-                continue;
-            };
-            if auto_throttle && throttle_codes.contains(&resp_code) {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            }
-            let ctx = crate::scanner::AuditCtx {
-                proxy: &proxy,
-                session: &session,
-                pause_gate: &pause_gate,
-                concurrency,
-                delay_ms,
-                tx: &tx,
-                markers: Some(&markers),
-            };
-            let audit = crate::scanner::audit_points(
-                &ctx,
+            let number = index + 1;
+            run.audit_target(
                 url,
-                &crate::scanner::http::parse_response(&base_text),
-                points,
-                &profile,
-                &checks,
-                1,
-                0,
+                baseline_request,
+                &mut findings,
+                async |_: &crate::scanner::http::Response, _: &mut Vec<crate::scanner::Finding>| {
+                    points
+                },
+                |probes| {
+                    format!("Auditing recorded request {number}/{recorded_total} ({probes} probes)")
+                },
+                number,
+                recorded_total,
             )
             .await;
-            total_probes_sent += audit.requests.saturating_sub(1) as usize;
-            audit_requests += audit.requests;
-            audit_errors += audit.network_errors;
-            let mut live_new = Vec::new();
-            for finding in audit.findings {
-                let duplicate = findings.iter().any(|existing| {
-                    existing.name == finding.name
-                        && existing.url == finding.url
-                        && existing.parameter == finding.parameter
-                });
-                if !duplicate {
-                    findings.push(finding.clone());
-                    live_new.push(finding);
-                }
-            }
-            let _ = tx.send(ScanUpdate::Counters {
-                requests: audit_requests,
-                network_errors: audit_errors,
-                findings: findings.len(),
-            });
-            let _ = tx.send(ScanUpdate::Live {
-                status: format!(
-                    "Auditing recorded request {}/{recorded_total} ({total_probes_sent} probes)",
-                    index + 1
-                ),
-                completed: index + 1,
-                total: recorded_total,
-                page: None,
-                findings: live_new,
-            });
         }
 
         // Persistent (stored) XSS re-fetch pass (Deep only): re-fetch every crawled page
         // and report wherever a marker injected during the audit now surfaces.
-        if profile.tier.includes(crate::scanner::profile::Tier::Deep) {
-            let ctx = crate::scanner::AuditCtx {
-                proxy: &proxy,
-                session: &session,
-                pause_gate: &pause_gate,
-                concurrency,
-                delay_ms,
-                tx: &tx,
-                markers: Some(&markers),
-            };
+        if profile.tier.includes(crate::scanner::profile::Tier::Deep) && !pause_gate.is_stopped() {
             let persistent =
-                crate::scanner::refetch_for_stored_markers(&ctx, &pages, &markers).await;
+                crate::scanner::refetch_for_stored_markers(&run.ctx, &pages, &markers).await;
             let mut live_new = Vec::new();
             for finding in persistent {
                 let duplicate = findings.iter().any(|existing| {
@@ -4666,21 +4567,162 @@ pub async fn run_scan(mut job: ScanJob, tx: std::sync::mpsc::Sender<ScanUpdate>)
                     findings: live_new,
                 });
                 let _ = tx.send(ScanUpdate::Counters {
-                    requests: audit_requests,
-                    network_errors: audit_errors,
+                    requests: run.requests,
+                    network_errors: run.errors,
                     findings: findings.len(),
                 });
             }
         }
 
-        let _ = tx.send(ScanUpdate::Progress(format!(
-            "{total_probes_sent} probe(s) sent"
-        )));
+        let _ = tx.send(ScanUpdate::Progress(format!("{} probe(s) sent", run.probes)));
     }
 
     pages.dedup();
     findings.sort_by(|a, b| b.severity.cmp(&a.severity));
     let _ = tx.send(ScanUpdate::Done { findings, pages });
+}
+
+/// The audit's running totals and settings, shared by every target it audits: the crawled pages
+/// and the requests the app made in the browser.
+struct TargetAudit<'a> {
+    ctx: crate::scanner::AuditCtx<'a>,
+    profile: &'a crate::scanner::profile::ScanProfile,
+    checks: &'a [crate::scanner::active::Check],
+    auto_throttle: bool,
+    throttle_codes: &'a [u16],
+    /// Requests sent and network errors met, for the Counters update.
+    requests: u64,
+    errors: u64,
+    /// Probes sent (baselines not counted).
+    probes: usize,
+}
+
+impl TargetAudit<'_> {
+    /// Audits one target: sends its baseline `request`, asks `points` for the insertion points
+    /// to probe against that baseline, probes them, merges new findings into `findings` and
+    /// reports the totals (Counters) and progress (Live, `status` given the probes sent so far).
+    /// A failed baseline counts as one request and one network error. A stopped scan sends
+    /// nothing.
+    #[allow(clippy::too_many_arguments)]
+    async fn audit_target(
+        &mut self,
+        url: &str,
+        (host, port, tls, raw): (String, u16, bool, String),
+        findings: &mut Vec<crate::scanner::Finding>,
+        points: impl AsyncFnOnce(
+            &crate::scanner::http::Response,
+            &mut Vec<crate::scanner::Finding>,
+        ) -> Vec<crate::scanner::active::InjectionPoint>,
+        status: impl FnOnce(usize) -> String,
+        completed: usize,
+        total: usize,
+    ) {
+        let tx = self.ctx.tx;
+        let rules_total = self.checks.len();
+        if !self.ctx.pause_gate.wait().await {
+            return;
+        }
+        let Ok((resp_code, base_text)) = self.ctx.session.send(&host, port, &raw, tls, 8_000).await
+        else {
+            self.requests += 1;
+            self.errors += 1;
+            let _ = tx.send(ScanUpdate::AuditItem(crate::scanner::audit_item_update(
+                url,
+                0,
+                rules_total,
+                rules_total,
+                1,
+                1,
+                0,
+                AuditStatus::Done,
+                Vec::new(),
+            )));
+            let _ = tx.send(ScanUpdate::Counters {
+                requests: self.requests,
+                network_errors: self.errors,
+                findings: findings.len(),
+            });
+            return;
+        };
+        if self.auto_throttle && self.throttle_codes.contains(&resp_code) {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+        let base = crate::scanner::http::parse_response(&base_text);
+        let points = points(&base, findings).await;
+        // Reuses the baseline just fetched (no second request); the aggregator emits the
+        // Auditing -> Done AuditItems, filling rule_results.
+        let audit = crate::scanner::audit_points(
+            &self.ctx,
+            url,
+            &base,
+            points,
+            self.profile,
+            self.checks,
+            1,
+            0,
+        )
+        .await;
+        self.probes += audit.requests.saturating_sub(1) as usize;
+        self.requests += audit.requests;
+        self.errors += audit.network_errors;
+        let mut live_new = Vec::new();
+        for finding in audit.findings {
+            let duplicate = findings.iter().any(|existing| {
+                existing.name == finding.name
+                    && existing.url == finding.url
+                    && existing.parameter == finding.parameter
+            });
+            if !duplicate {
+                findings.push(finding.clone());
+                live_new.push(finding);
+            }
+        }
+        let _ = tx.send(ScanUpdate::Counters {
+            requests: self.requests,
+            network_errors: self.errors,
+            findings: findings.len(),
+        });
+        let _ = tx.send(ScanUpdate::Live {
+            status: status(self.probes),
+            completed,
+            total,
+            page: None,
+            findings: live_new,
+        });
+    }
+}
+
+/// Logs, once per URL, an audit target left out because requesting it would log out or change
+/// data (a logout URL, or a destructive path or form action).
+fn report_skipped(
+    tx: &std::sync::mpsc::Sender<ScanUpdate>,
+    skipped: &mut std::collections::HashSet<String>,
+    url: &str,
+) {
+    if skipped.insert(url.to_string()) {
+        let _ = tx.send(ScanUpdate::Progress(format!(
+            "Not audited: {url} (logout or destructive action)"
+        )));
+    }
+}
+
+/// `points` without those whose request would log out or change data, each such target logged
+/// once.
+fn drop_destructive(
+    points: Vec<crate::scanner::active::InjectionPoint>,
+    tx: &std::sync::mpsc::Sender<ScanUpdate>,
+    skipped: &mut std::collections::HashSet<String>,
+) -> Vec<crate::scanner::active::InjectionPoint> {
+    points
+        .into_iter()
+        .filter(|point| {
+            let destructive = crate::scanner::js_crawl::page::never_follow(&point.url);
+            if destructive {
+                report_skipped(tx, skipped, &point.url);
+            }
+            !destructive
+        })
+        .collect()
 }
 
 /// Records a start URL the crawl could not reach in the proxy history, so the user sees why the
@@ -4705,8 +4747,8 @@ fn record_unreachable(proxy: &crate::proxy::Proxy, start_url: &str) {
     );
 }
 
-/// Runs the browser crawl through the scan's proxy (started on a free port if it is not
-/// listening). `Err` when the browser crawl cannot start, for the HTTP crawl to take over.
+/// Runs the browser crawl through a listener of the scan's own on the scan's proxy, stopped when
+/// the crawl ends. `Err` when the browser crawl cannot start, for the HTTP crawl to take over.
 async fn browser_crawl_run(
     install: &crate::browser::BrowserInstall,
     start_urls: &[String],
@@ -4716,18 +4758,19 @@ async fn browser_crawl_run(
     on_item: &(dyn Fn(CrawlItem) + Send + Sync),
     gate: &crate::scanner::pause::PauseGate,
 ) -> Result<crate::scanner::js_crawl::JsCoverage, String> {
-    let proxy_port = match proxy.bound_port().await {
-        Some(port) => port,
-        None => proxy
-            .ensure_started(0)
-            .await
-            .map_err(|e| format!("cannot start the proxy for the browser: {e}"))?,
-    };
+    // The crawl gets a listener of its own on the same proxy: its traffic lands in the same
+    // history, but Intercept never holds it, and the operator's listener is left as it was.
     let ca_spki = proxy.browser_ca_pin()?;
-    crate::scanner::js_crawl::js_crawl(
-        start_urls, scope, session, install, proxy_port, ca_spki, on_item, gate,
+    let listener = proxy
+        .start_scan_listener()
+        .await
+        .map_err(|e| format!("cannot start the proxy for the browser: {e}"))?;
+    let coverage = crate::scanner::js_crawl::js_crawl(
+        start_urls, scope, session, install, listener.port(), ca_spki, on_item, gate,
     )
-    .await
+    .await;
+    listener.stop().await;
+    coverage
 }
 
 /// What a running scan reports back to the UI.

@@ -363,6 +363,15 @@ pub fn never_click(attrs: &str) -> bool {
             .any(|split| spaced.contains(split))
 }
 
+/// Whether a URL must never be requested by the crawl or the audit: its path, query or fragment
+/// reads as a logout or as a destructive action by [`never_click`]. The host is not looked at, so
+/// a site named `payments.example` can still be scanned.
+pub fn never_follow(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let tail = rest.find(['/', '?', '#']).map_or("", |at| &rest[at..]);
+    crate::scanner::session::is_logout_url(url) || never_click(tail)
+}
+
 /// A hash of a page's state that ignores order and repeats: two snapshots with the same links
 /// and the same labels are the same state. Deterministic within one process.
 pub fn fingerprint(links: &[String], labels: &[String]) -> u64 {
@@ -381,6 +390,25 @@ pub fn fingerprint(links: &[String], labels: &[String]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn never_follow_reads_the_path_query_and_fragment_but_not_the_host() {
+        for url in [
+            "http://a.test/account/delete?id=7",
+            "http://a.test/logout",
+            "http://a.test/app#/checkout",
+            "http://a.test/x?action=remove",
+        ] {
+            assert!(never_follow(url), "{url}");
+        }
+        for url in [
+            "http://payments.example/",
+            "http://a.test/app#/search",
+            "http://a.test/products?page=2",
+        ] {
+            assert!(!never_follow(url), "{url}");
+        }
+    }
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()

@@ -2008,7 +2008,9 @@ pub async fn execute_template_active(
         }
 
         for (req_url, raw_wire) in raw_payloads {
-            gate.wait().await;
+            if !gate.wait().await {
+                return findings;
+            }
             let started = std::time::Instant::now();
             let Ok((_, resp_text)) = session.send(&host, port, &raw_wire, tls, 6_000).await else {
                 continue;

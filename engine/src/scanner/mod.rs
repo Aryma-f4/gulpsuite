@@ -468,6 +468,10 @@ pub async fn audit_points(
     let mut baseline_attempted = false;
 
     for check in checks {
+        // A stopped scan runs no further rule.
+        if ctx.pause_gate.is_stopped() {
+            break;
+        }
         let mut rule_requests: u64 = 0;
         let mut rule_errors: u64 = 0;
         let mut rule_findings = 0usize;
@@ -481,6 +485,9 @@ pub async fn audit_points(
                 let signal_payloads = signal_payloads_for(&check, profile);
                 for point in &points {
                     for &payload in &signal_payloads {
+                        if ctx.pause_gate.is_stopped() {
+                            break;
+                        }
                         let Some((h, p, tls, request)) = point.request(payload) else {
                             continue;
                         };
@@ -497,7 +504,10 @@ pub async fn audit_points(
                         tasks.push(tokio::spawn(async move {
                             let _permit = permit;
                             // Hold at the gate before every probe is sent; a paused scan sends nothing.
-                            pause_gate.wait().await;
+                            if !pause_gate.wait().await {
+                                // Stopped: this probe is never sent.
+                                return ProbeOut { network_error: false, finding: None };
+                            }
                             if delay_ms > 0 {
                                 tokio::time::sleep(std::time::Duration::from_millis(
                                     delay_ms.min(2_000),
@@ -572,7 +582,9 @@ pub async fn audit_points(
                         {
                             let mut samples: Vec<u64> = Vec::new();
                             for _ in 0..3 {
-                                ctx.pause_gate.wait().await;
+                                if !ctx.pause_gate.wait().await {
+                                    break;
+                                }
                                 if ctx.delay_ms > 0 {
                                     tokio::time::sleep(std::time::Duration::from_millis(
                                         ctx.delay_ms.min(2_000),
@@ -623,7 +635,9 @@ pub async fn audit_points(
                                             let payloads = (build)(secs);
                                             let payload = payloads.get(i)?.clone();
                                             let (h, p, tls, request) = point.request(&payload)?;
-                                            pause_gate.wait().await;
+                                            if !pause_gate.wait().await {
+                                                return None;
+                                            }
                                             if delay_ms > 0 {
                                                 tokio::time::sleep(
                                                     std::time::Duration::from_millis(
@@ -724,7 +738,9 @@ pub async fn audit_points(
                                     let failed_c = failed_c.clone();
                                     async move {
                                         let (h, p, tls, request) = point.request(cond)?;
-                                        pause_gate.wait().await;
+                                        if !pause_gate.wait().await {
+                                            return None;
+                                        }
                                         if delay_ms > 0 {
                                             tokio::time::sleep(std::time::Duration::from_millis(
                                                 delay_ms.min(2_000),
@@ -809,7 +825,9 @@ pub async fn audit_points(
                         let Some((h, p, tls, request)) = point.request(&payload) else {
                             continue;
                         };
-                        ctx.pause_gate.wait().await;
+                        if !ctx.pause_gate.wait().await {
+                            break;
+                        }
                         if ctx.delay_ms > 0 {
                             tokio::time::sleep(std::time::Duration::from_millis(
                                 ctx.delay_ms.min(2_000),
@@ -921,8 +939,17 @@ pub async fn audit_one_address(
             rule_results: Vec::new(),
         };
     };
-    // The baseline is a probe too: a paused scan sends nothing, not even this.
-    ctx.pause_gate.wait().await;
+    // The baseline is a probe too: a paused scan sends nothing, not even this, and a stopped
+    // one sends nothing more.
+    if !ctx.pause_gate.wait().await {
+        return AddressAudit {
+            findings: Vec::new(),
+            requests: 0,
+            network_errors: 0,
+            issues: 0,
+            rule_results: Vec::new(),
+        };
+    }
     let baseline = match ctx
         .session
         .send(&b_host, b_port, &b_raw, b_tls, 8_000)
@@ -982,7 +1009,9 @@ pub async fn refetch_for_stored_markers(
         else {
             continue;
         };
-        ctx.pause_gate.wait().await;
+        if !ctx.pause_gate.wait().await {
+            break;
+        }
         if ctx.delay_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(ctx.delay_ms.min(2_000))).await;
         }

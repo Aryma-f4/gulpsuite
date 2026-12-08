@@ -73,18 +73,17 @@ impl PauseGate {
     }
 
     /// Returns immediately when not paused (or stopped); otherwise waits for `resume()` or
-    /// `stop()`.
-    pub async fn wait(&self) {
+    /// `stop()`. `true` means the caller may send its request; `false` means the scan was stopped
+    /// and it must send nothing more.
+    #[must_use = "a stopped scan must send nothing more"]
+    pub async fn wait(&self) -> bool {
         loop {
-            if !self.blocked() {
-                return;
-            }
             // Create the Notified future BEFORE re-checking the flag: a
             // `notify_waiters()` after creation (even before first poll) is
             // delivered to it, so a resume between check and await is not lost.
             let notified = self.0 .1.notified();
             if !self.blocked() {
-                return;
+                return !self.is_stopped();
             }
             notified.await;
         }
@@ -122,7 +121,7 @@ mod tests {
         let gate = PauseGate::new();
         gate.pause();
         let g2 = gate.clone();
-        let waiter = tokio::spawn(async move { g2.wait().await });
+        let waiter = tokio::spawn(async move { assert!(!g2.wait().await) });
         let g3 = gate.clone();
         let stopped = tokio::spawn(async move { g3.stopped().await });
         tokio::task::yield_now().await;
@@ -140,5 +139,22 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(100), gate.wait())
             .await
             .expect("a stopped gate does not block");
+    }
+
+    #[tokio::test]
+    async fn wait_tells_the_caller_whether_it_may_send() {
+        let gate = PauseGate::new();
+        assert!(gate.wait().await, "a running gate lets the request go");
+        gate.pause();
+        let g2 = gate.clone();
+        let waiter = tokio::spawn(async move { g2.wait().await });
+        tokio::task::yield_now().await;
+        gate.stop();
+        let may_send = tokio::time::timeout(std::time::Duration::from_millis(500), waiter)
+            .await
+            .expect("stop should release the waiter")
+            .unwrap();
+        assert!(!may_send, "a waiter released by stop must not send");
+        assert!(!gate.wait().await, "a stopped gate lets nothing go");
     }
 }
