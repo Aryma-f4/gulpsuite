@@ -716,6 +716,12 @@ pub struct App {
     pub rest_api_key: String,
     pub detached_tools: std::collections::BTreeSet<usize>,
     pub hidden_tools: std::collections::BTreeSet<usize>,
+    /// Crash reports waiting to be offered, front first.
+    pub crash_queue: VecDeque<crate::ui::crash_dialog::CrashDialog>,
+    /// Background panics get a dialog at most once per launch.
+    pub crash_background_shown: bool,
+    /// Crash folder whose session this app started; set only by `App::new`.
+    crash_session: Option<std::path::PathBuf>,
 }
 
 impl App {
@@ -737,6 +743,11 @@ impl App {
         app.start_proxy(port);
         if app.auto_check_updates {
             app.check_for_updates(false);
+        }
+        if let Some(dir) = crate::crash::crash_dir() {
+            app.crash_queue =
+                crate::ui::crash_dialog::startup_queue(&dir, time::OffsetDateTime::now_utc());
+            app.crash_session = Some(dir);
         }
         app
     }
@@ -884,6 +895,9 @@ impl App {
             rest_api_key: String::new(),
             detached_tools: Default::default(),
             hidden_tools: Default::default(),
+            crash_queue: VecDeque::new(),
+            crash_background_shown: false,
+            crash_session: None,
             runtime,
         }
         .tuned()
@@ -2159,6 +2173,11 @@ impl eframe::App for App {
             });
 
         self.windows(ctx);
+        crate::ui::crash_dialog::drain_background(
+            &mut self.crash_queue,
+            &mut self.crash_background_shown,
+        );
+        crate::ui::crash_dialog::show_front(ctx, &mut self.crash_queue);
         if self.shell.detail_location == crate::ui::shell::DetailLocation::Detached {
             if let Some(task) = self.shell.detached_task() {
                 let viewport = eframe::egui::ViewportId::from_hash_of(("task-detail", task.0));
@@ -2190,6 +2209,9 @@ impl eframe::App for App {
     /// Quitting stops the running scan, so its headless browser does not outlive the app.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop_scan_on_exit();
+        if let Some(dir) = &self.crash_session {
+            crate::crash::end_session(dir);
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 //! The Gulpsuite interface.
 
 pub mod app;
+pub mod crash_dialog;
 pub mod drawers;
 pub mod highlight;
 pub mod icons;
