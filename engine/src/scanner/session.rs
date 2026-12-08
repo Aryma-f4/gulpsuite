@@ -1002,7 +1002,7 @@ fn looks_like_login_path(path: &str) -> bool {
 }
 
 /// The logout pattern, matched case-insensitively.
-const LOGOUT_WORDS: [&str; 9] = [
+pub(crate) const LOGOUT_WORDS: [&str; 9] = [
     "logout",
     "log-out",
     "signout",
@@ -1226,6 +1226,8 @@ mod tests {
             siblings: Vec::new(),
             position: 0,
             http_method: None,
+            body: None,
+            content_type: None,
         };
         let points = vec![
             InjectionPoint::cookie("http://a.test/", "sid"),
@@ -1257,6 +1259,8 @@ mod tests {
             siblings: Vec::new(),
             position: 0,
             http_method: None,
+            body: None,
+            content_type: None,
         }
     }
 

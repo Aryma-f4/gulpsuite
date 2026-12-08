@@ -67,8 +67,12 @@ document.getElementById('away').href = target + 'link';
 document.getElementById('script').addEventListener('click', () => {
   fetch(target + 'fetch').catch(() => {});
   new Image().src = target + 'image';
+  // A WebSocket handshake is not a request the Fetch domain pauses.
+  const ws = target.replace(/^http/, 'ws');
+  try { new WebSocket(ws + 'ws'); } catch (e) {}
   // A worker is attached as its own target; it runs, and is guarded too.
-  const code = `fetch('${location.origin}/worker-ok'); fetch('${target}worker').catch(() => {});`;
+  const code = `fetch('${location.origin}/worker-ok'); fetch('${target}worker').catch(() => {});
+    try { new WebSocket('${ws}worker-ws'); } catch (e) {}`;
   new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
 });
 document.getElementById('window').addEventListener('click', () => window.open(target + 'window'));
@@ -416,6 +420,9 @@ async fn page_targets(b: &DevToolsBrowser) -> Vec<String> {
 async fn out_of_scope_navigation_is_blocked() {
     let h = Harness::start("scope").await;
     let (other, accepted) = counting_listener().await;
+    // A WebSocket goes to the proxy as `CONNECT localhost:<other>`; passing that host through
+    // untouched lets the listener see the attempt, which TLS interception would otherwise hide.
+    h.proxy.set_tls_passthrough(vec!["localhost".into()], false);
     let _guard = capture::enable_scope_guard(h.browser(), fixture_scope())
         .await
         .expect("scope guard");
@@ -440,6 +447,31 @@ async fn out_of_scope_navigation_is_blocked() {
         0,
         "the out-of-scope host was contacted"
     );
+    // The socket guard refuses out-of-scope and logout WebSockets and leaves in-scope ones be.
+    h.open(&format!("/scope?other={other}")).await;
+    let b = h.browser();
+    for (url, refused) in [
+        (format!("ws://localhost:{other}/ws"), true),
+        (format!("ws://127.0.0.1:{}/logout", h.origin), true),
+        (format!("ws://127.0.0.1:{}/live", h.origin), false),
+        ("/relative-live".to_string(), false),
+    ] {
+        let expression = format!(
+            "(() => {{ try {{ new WebSocket({}).close(); return 'made'; }} catch (e) {{ return e.name; }} }})()",
+            json!(url)
+        );
+        let reply = b
+            .cdp
+            .call(
+                Some(&b.page_session),
+                "Runtime.evaluate",
+                json!({ "expression": expression, "returnByValue": true }),
+            )
+            .await
+            .expect("evaluate");
+        let expected = if refused { "SecurityError" } else { "made" };
+        assert_eq!(reply["result"]["value"], expected, "{url}");
+    }
     h.finish().await;
 }
 

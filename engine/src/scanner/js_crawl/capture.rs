@@ -9,7 +9,7 @@
 
 use crate::browser::DevToolsBrowser;
 use crate::cdp::{CdpEvent, CdpHandle};
-use crate::scanner::session::is_logout_url;
+use crate::scanner::session::{is_logout_url, LOGOUT_WORDS};
 use crate::scanner::Scope;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -266,15 +266,65 @@ fn pause_everything() -> Value {
     json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] })
 }
 
+/// Refuses WebSocket and WebTransport connections outside the scope; see the script's header.
+const SOCKET_GUARD_JS: &str = include_str!("socket_guard.js");
+
+/// [`SOCKET_GUARD_JS`] with `scope` (and the logout words) filled in.
+fn socket_guard_script(scope: &Scope) -> String {
+    let settings = json!({
+        "hosts": scope.hosts,
+        "includeSubdomains": scope.include_subdomains,
+        "excludedHosts": scope.excluded_hosts,
+        "pathPrefixes": scope.path_prefixes,
+        "excludedPathPrefixes": scope.excluded_path_prefixes,
+        "logoutWords": LOGOUT_WORDS,
+    });
+    SOCKET_GUARD_JS.replace("/*SCOPE*/null", &settings.to_string())
+}
+
+/// Installs the socket guard in a target before its own scripts run: in every new document of a
+/// page or frame (and the current one), or, for a worker that is still paused, in its global
+/// scope.
+async fn guard_sockets(
+    cdp: &CdpHandle,
+    session: &str,
+    kind: &str,
+    script: &str,
+) -> Result<(), String> {
+    let on = Some(session);
+    if kind.ends_with("worker") {
+        let reply = cdp
+            .call(on, "Runtime.evaluate", json!({ "expression": script }))
+            .await?;
+        if let Some(details) = reply.get("exceptionDetails") {
+            return Err(format!("the socket guard failed: {details}"));
+        }
+    } else {
+        cdp.call(
+            on,
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": script, "runImmediately": true }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Turns on scope enforcement for the browser: every request is paused (`Fetch.enable`) and
 /// continued only when [`guard_allows`] it; the rest fail with `BlockedByClient`.
+///
+/// WebSocket handshakes are not paused by `Fetch`, and `Network.setBlockedURLs` does not stop
+/// them either (checked on Chromium 158), so every guarded page, frame and worker also gets
+/// `socket_guard.js` before its scripts run: it makes the `WebSocket` and `WebTransport`
+/// constructors refuse URLs that [`guard_allows`] would fail. That part is best effort against a
+/// script set on getting around it.
 ///
 /// Targets that appear later are attached paused (`Target.setAutoAttach` with
 /// `waitForDebuggerOnStart`, on the page and on the browser) and handled by their
 /// [`TargetRole`] before they run: frames in another process and other app targets get the same
 /// `Fetch` guard (one the guard cannot be enabled on stays paused, so it never makes a request);
 /// dedicated workers have no `Fetch` domain, but their requests are paused in their page's
-/// session, so they just run; new windows are never followed. Chromium's own targets (its UI and
+/// session, so they only get the socket guard; new windows are never followed. Chromium's own targets (its UI and
 /// built-in extensions) are not the app's and are left alone.
 ///
 /// The returned task answers every paused request until the connection closes. While `Fetch`
@@ -291,9 +341,17 @@ pub async fn enable_scope_guard(
         .as_str()
         .ok_or("Target.getTargetInfo returned no targetId")?
         .to_string();
-    let guard = tokio::spawn(guard_loop(events, b.cdp.handle(), scope, own));
+    let script: Arc<str> = socket_guard_script(&scope).into();
+    let guard = tokio::spawn(guard_loop(
+        events,
+        b.cdp.handle(),
+        scope,
+        own,
+        script.clone(),
+    ));
     let setup = async {
         b.cdp.call(page, "Fetch.enable", pause_everything()).await?;
+        guard_sockets(&b.cdp.handle(), &b.page_session, "page", &script).await?;
         b.cdp
             .call(page, "Target.setAutoAttach", auto_attach())
             .await?;
@@ -316,14 +374,15 @@ enum TargetRole {
     Own,
     /// Chromium's own UI or built-in extensions, not the app: resumed if paused, and detached.
     Internal,
-    /// A dedicated worker: its requests are paused in its page's session, so it just runs.
+    /// A dedicated worker: its requests are paused in its page's session, so it gets only the
+    /// socket guard, then runs.
     Worker,
     /// A page the app opened (`window.open`, `target=_blank`): it is never followed. Every
     /// request it makes is failed, and it is closed after its first one (which the [`Recorder`]
     /// records), or after [`NEW_WINDOW_LIMIT`] if it makes none.
     NewWindow,
     /// Any other app target (a frame in another process, a shared or service worker, a page
-    /// that was already open): gets the `Fetch` guard, then runs.
+    /// that was already open): gets the `Fetch` guard and the socket guard, then runs.
     Guarded,
 }
 
@@ -352,7 +411,13 @@ fn target_role(info: &Value, waiting: bool, own: &str) -> TargetRole {
 
 /// Answers paused requests and handles new targets. It never waits on the browser itself: every
 /// command goes out on its own task, so the event queue keeps draining.
-async fn guard_loop(mut events: Receiver<CdpEvent>, cdp: CdpHandle, scope: Scope, own: String) {
+async fn guard_loop(
+    mut events: Receiver<CdpEvent>,
+    cdp: CdpHandle,
+    scope: Scope,
+    own: String,
+    script: Arc<str>,
+) {
     // New windows, by session id, with their target id.
     let mut new_windows: HashMap<String, String> = HashMap::new();
     loop {
@@ -396,13 +461,14 @@ async fn guard_loop(mut events: Receiver<CdpEvent>, cdp: CdpHandle, scope: Scope
                 if role == TargetRole::NewWindow {
                     new_windows.insert(session.to_string(), target.to_string());
                 }
-                tokio::spawn(handle_target(
-                    cdp.clone(),
-                    session.to_string(),
-                    target.to_string(),
+                let attached = Attached {
+                    session: session.to_string(),
+                    target: target.to_string(),
+                    kind: info["type"].as_str().unwrap_or_default().to_string(),
                     role,
                     waiting,
-                ));
+                };
+                tokio::spawn(handle_target(cdp.clone(), attached, script.clone()));
             }
             "Target.detachedFromTarget" => {
                 if let Some(session) = params["sessionId"].as_str() {
@@ -436,29 +502,35 @@ async fn close(cdp: &CdpHandle, target: &str) {
         .await;
 }
 
-/// Sets up an attached target according to its role, then lets it run.
-async fn handle_target(
-    cdp: CdpHandle,
+/// A target the guard was attached to.
+struct Attached {
     session: String,
     target: String,
+    /// Its `TargetInfo.type`: `page`, `iframe`, `worker`, ...
+    kind: String,
     role: TargetRole,
+    /// Whether it waits to be resumed.
     waiting: bool,
-) {
-    let on = Some(session.as_str());
+}
+
+/// Sets up an attached target according to its role, then lets it run. A target the guard
+/// cannot be fully installed on stays paused, so it never makes a request.
+async fn handle_target(cdp: CdpHandle, t: Attached, script: Arc<str>) {
+    let on = Some(t.session.as_str());
     let run = || cdp.call(on, "Runtime.runIfWaitingForDebugger", json!({}));
     let detach = || {
         cdp.call(
             None,
             "Target.detachFromTarget",
-            json!({ "sessionId": session }),
+            json!({ "sessionId": t.session }),
         )
     };
-    match role {
+    match t.role {
         TargetRole::Own => {
             let _ = detach().await;
         }
         TargetRole::Internal => {
-            if waiting {
+            if t.waiting {
                 let _ = run().await;
             }
             let _ = detach().await;
@@ -466,26 +538,34 @@ async fn handle_target(
         TargetRole::Worker => {
             // Workers it starts are attached paused too.
             let _ = cdp.call(on, "Target.setAutoAttach", auto_attach()).await;
+            if let Err(error) = guard_sockets(&cdp, &t.session, &t.kind, &script).await {
+                eprintln!("scope guard: cannot guard a worker, leaving it paused: {error}");
+                return;
+            }
             let _ = run().await;
         }
         TargetRole::NewWindow | TargetRole::Guarded => {
-            let new_window = role == TargetRole::NewWindow;
+            let new_window = t.role == TargetRole::NewWindow;
             if !new_window {
                 // Frames and workers inside it are attached paused too. Not every target type
                 // has children, so a failure here is fine.
                 let _ = cdp.call(on, "Target.setAutoAttach", auto_attach()).await;
             }
-            if let Err(error) = cdp.call(on, "Fetch.enable", pause_everything()).await {
+            let guarded = match cdp.call(on, "Fetch.enable", pause_everything()).await {
+                Ok(_) => guard_sockets(&cdp, &t.session, &t.kind, &script).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = guarded {
                 eprintln!("scope guard: cannot guard a browser target, leaving it paused: {error}");
                 if new_window {
-                    close(&cdp, &target).await;
+                    close(&cdp, &t.target).await;
                 }
                 return;
             }
             let _ = run().await;
             if new_window {
                 tokio::time::sleep(NEW_WINDOW_LIMIT).await;
-                close(&cdp, &target).await;
+                close(&cdp, &t.target).await;
             }
         }
     }
@@ -773,6 +853,34 @@ mod tests {
         ] {
             assert!(!guard_allows(&scope, blocked), "{blocked}");
         }
+    }
+
+    #[test]
+    fn the_socket_guard_carries_the_scope() {
+        let scope = Scope {
+            excluded_hosts: vec![".cdn.test".into()],
+            path_prefixes: vec!["/app".into()],
+            excluded_path_prefixes: vec!["/app/admin".into()],
+            ..Scope::for_host("a.test")
+        };
+        let script = socket_guard_script(&scope);
+        assert!(!script.contains("/*SCOPE*/"), "placeholder left in the script");
+        let line = script
+            .lines()
+            .find(|line| line.contains("const scope = "))
+            .unwrap();
+        let settings: Value = serde_json::from_str(
+            line.trim()
+                .trim_start_matches("const scope = ")
+                .trim_end_matches(';'),
+        )
+        .unwrap();
+        assert_eq!(settings["hosts"], json!(["a.test"]));
+        assert_eq!(settings["includeSubdomains"], json!(true));
+        assert_eq!(settings["excludedHosts"], json!([".cdn.test"]));
+        assert_eq!(settings["pathPrefixes"], json!(["/app"]));
+        assert_eq!(settings["excludedPathPrefixes"], json!(["/app/admin"]));
+        assert_eq!(settings["logoutWords"], json!(LOGOUT_WORDS));
     }
 
     #[test]

@@ -67,9 +67,15 @@ pub struct InjectionPoint {
     /// Where a `JsonField`'s own property goes among `siblings` when the body is rebuilt: 0 is
     /// first, `siblings.len()` (or more) is last. Other methods ignore it.
     pub position: usize,
-    /// The verb a `Form` or `JsonField` body is sent with; `None` means `POST`. Set from a
-    /// captured request so a `PUT` API is probed with `PUT`. Other methods ignore it.
+    /// The verb a `Form` or `JsonField` body is sent with (`None` means `POST`), or a `Query`
+    /// point's verb (`None` means `GET`). Set from a captured request so a `PUT` API is probed
+    /// with `PUT`. Other methods ignore it.
     pub http_method: Option<String>,
+    /// A `Query` point's request body, sent unchanged with `content_type`: the body of the
+    /// captured non-`GET` request it came from. Other methods ignore it.
+    pub body: Option<String>,
+    /// The `Content-Type` sent with `body`.
+    pub content_type: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +165,8 @@ impl InjectionPoint {
             siblings: Vec::new(),
             position: 0,
             http_method: None,
+            body: None,
+            content_type: None,
         }
     }
 
@@ -170,6 +178,8 @@ impl InjectionPoint {
             siblings: Vec::new(),
             position: 0,
             http_method: None,
+            body: None,
+            content_type: None,
         }
     }
 
@@ -181,6 +191,8 @@ impl InjectionPoint {
             siblings: Vec::new(),
             position: 0,
             http_method: None,
+            body: None,
+            content_type: None,
         }
     }
 
@@ -192,6 +204,8 @@ impl InjectionPoint {
             siblings: Vec::new(),
             position: 0,
             http_method: None,
+            body: None,
+            content_type: None,
         }
     }
 
@@ -209,9 +223,14 @@ impl InjectionPoint {
     /// The verb for a `Form` or `JsonField` body: `http_method` when it is a plain token,
     /// otherwise `POST`.
     fn body_verb(&self) -> &str {
+        self.verb_or("POST")
+    }
+
+    /// `http_method` when it is a plain token, otherwise `default`.
+    fn verb_or<'a>(&'a self, default: &'a str) -> &'a str {
         match self.http_method.as_deref() {
             Some(verb) if !verb.is_empty() && verb.bytes().all(|b| b.is_ascii_alphabetic()) => verb,
-            _ => "POST",
+            _ => default,
         }
     }
 
@@ -248,8 +267,19 @@ impl InjectionPoint {
                 } else {
                     format!("{base}?{encoded_pair}")
                 };
+                // A captured non-GET request keeps its verb and its body; only the query changes.
+                let mut extra = String::new();
+                if let Some(content_type) = self.content_type.as_deref() {
+                    let content_type = content_type.replace(['\r', '\n'], "");
+                    extra.push_str(&format!("Content-Type: {content_type}\r\n"));
+                }
+                let body = self.body.as_deref().unwrap_or_default();
+                if self.body.is_some() {
+                    extra.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                }
                 format!(
-                    "GET {target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    "{} {target} HTTP/1.1\r\nHost: {}\r\n{extra}Connection: close\r\n\r\n{body}",
+                    self.verb_or("GET"),
                     host_header(&host, port, tls)
                 )
             }

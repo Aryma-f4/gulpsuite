@@ -366,7 +366,8 @@ pub fn injection_points(url: &str, body: &str, kinds: &BTreeSet<InsertionKind>) 
 }
 
 /// Injection points a request the app made in the browser offers, gated by the allowed insertion
-/// `kinds`: its query parameters (`Query`), the fields of a urlencoded body (`Form`, the other
+/// `kinds`: its query parameters (`Query`; for a non-`GET` request the probe keeps its verb,
+/// body and `Content-Type`), the fields of a urlencoded body (`Form`, the other
 /// fields kept as siblings), and the top-level string, number and boolean properties of a JSON
 /// object body (`JsonField`, the other properties kept verbatim and in order). Body points keep
 /// the request's own verb. Ignored analytics/session names are skipped, and a name repeated in
@@ -384,10 +385,18 @@ pub fn injection_points_for_request(
     let verb = Some(req.method.to_ascii_uppercase()).filter(|verb| verb != "POST");
 
     if kinds.contains(&InsertionKind::Query) {
+        let method = req.method.to_ascii_uppercase();
         let mut done = HashSet::new();
         for (name, _) in req.query_pairs() {
             if usable(&name, &mut done) {
-                points.push(InjectionPoint::query(&req.url, &name));
+                let mut point = InjectionPoint::query(&req.url, &name);
+                if method != "GET" {
+                    // The probe goes to the same handler: same verb, same body.
+                    point.http_method = Some(method.clone());
+                    point.body = req.body.clone();
+                    point.content_type = req.header("content-type").map(str::to_string);
+                }
+                points.push(point);
             }
         }
     }
@@ -687,6 +696,29 @@ mod tests {
         assert!(raw.starts_with("PUT /api/item HTTP/1.1"), "{raw}");
         // Without the Json kind there are no JSON points.
         assert!(injection_points_for_request(&req, &only(InsertionKind::Form)).is_empty());
+    }
+
+    #[test]
+    fn query_points_of_a_non_get_request_keep_its_method_and_body() {
+        let body = r#"{"name":"a","tags":["x"]}"#;
+        let req = captured("POST", "http://a.test/api/items?id=1", "application/json", body);
+        let points = injection_points_for_request(&req, &only(InsertionKind::Query));
+        assert_eq!(points.len(), 1);
+        let id = &points[0];
+        assert_eq!((id.method, id.name.as_str()), (InjectionMethod::Query, "id"));
+        let (_, _, _, raw) = id.request("P").unwrap();
+        let (head, sent) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("POST /api/items?id=P HTTP/1.1\r\n"), "{head}");
+        assert!(head.contains("\r\nContent-Type: application/json"), "{head}");
+        assert!(head.contains(&format!("\r\nContent-Length: {}", body.len())), "{head}");
+        assert_eq!(sent, body);
+        // A captured GET is probed as before: GET, no body.
+        let mut get = captured("GET", "http://a.test/api/items?id=1", "", "");
+        get.body = None;
+        let (_, _, _, raw) = injection_points_for_request(&get, &only(InsertionKind::Query))[0]
+            .request("P")
+            .unwrap();
+        assert_eq!(raw, InjectionPoint::query("http://a.test/api/items?id=1", "id").request("P").unwrap().3);
     }
 
     #[test]
