@@ -58,7 +58,7 @@ impl Inner {
 pub struct Cdp {
     inner: Arc<Inner>,
     reader: tokio::task::JoinHandle<()>,
-    writer: tokio::task::JoinHandle<()>,
+    _writer: tokio::task::JoinHandle<()>,
 }
 
 /// Removes a pending call when its future is dropped before a reply arrives.
@@ -298,7 +298,7 @@ impl Cdp {
 
     #[cfg(test)]
     fn tasks_finished(&self) -> bool {
-        self.reader.is_finished() && self.writer.is_finished()
+        self.reader.is_finished() && self._writer.is_finished()
     }
 
     pub fn is_closed(&self) -> bool {
