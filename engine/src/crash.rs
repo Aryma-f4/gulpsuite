@@ -56,26 +56,113 @@ fn regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("static crash redaction pattern"))
 }
 
-/// Replaces URL hosts and paths, sensitive header values, long hex/base64 runs and email
-/// addresses with `<redacted>`.
+/// Last labels that mark a dotted word as a file name rather than a host name.
+const FILE_EXTENSIONS: &[&str] = &[
+    "rs", "toml", "lock", "md", "txt", "json", "yaml", "yml", "so", "dylib", "dll", "exe", "pdb",
+    "log", "js", "html", "css", "png", "svg", "gulp", "db", "sqlite", "pem", "crt", "csv", "xml",
+];
+
+/// A quoted value keeps its quotes around `<redacted>`; anything else becomes `<redacted>`.
+fn redacted_value(value: &str) -> String {
+    if value.starts_with('"') {
+        format!("\"{REDACTED}\"")
+    } else {
+        REDACTED.to_string()
+    }
+}
+
+/// Best-effort redaction of what a crash message may carry from the traffic being tested.
+/// Each of these becomes `<redacted>`:
+/// - the values of the `Cookie`, `Set-Cookie`, `Authorization`, `Proxy-Authorization`, `Host`,
+///   `Origin`, `Referer`, `X-Api-Key`, `X-Auth-Token` and `X-CSRF-Token` headers, wherever the
+///   name appears: at a line start, mid-line, after an escaped `\r\n`, or quoted as in a header
+///   map's debug output;
+/// - the values of secret-named fields such as `password=`, `access_token=`, `apiKey=`,
+///   `session_id=` or `password: "…"`;
+/// - a URL's host and everything after it;
+/// - email addresses, IPv4 and IPv6 addresses, and dotted host names (a name whose last label
+///   looks like a file extension, such as `app.rs`, is kept);
+/// - runs of 24 or more hex/base64 characters.
+///
+/// Rust source paths such as `engine/src/ui/app.rs:120:9` and crate paths survive.
 pub fn redact(text: &str) -> String {
-    static URL: OnceLock<Regex> = OnceLock::new();
     static HEADER: OnceLock<Regex> = OnceLock::new();
+    static FIELD: OnceLock<Regex> = OnceLock::new();
+    static URL: OnceLock<Regex> = OnceLock::new();
     static EMAIL: OnceLock<Regex> = OnceLock::new();
+    static IPV6: OnceLock<Regex> = OnceLock::new();
+    static IPV4: OnceLock<Regex> = OnceLock::new();
+    static HOST: OnceLock<Regex> = OnceLock::new();
     static TOKEN: OnceLock<Regex> = OnceLock::new();
 
-    let out = regex(&URL, r"(?i)\b([a-z][a-z0-9+.-]*://)\S+")
-        .replace_all(text, "${1}<redacted>")
-        .into_owned();
+    // A header name counts after a line start, a non-name character or an escaped `\r`/`\n`.
+    // The value runs to the end of the line, a closing quote or the next backslash escape; a
+    // value cannot start with `:`, so `host::` in a crate path is not a header.
     let out = regex(
         &HEADER,
-        r"(?im)^([ \t]*(?:cookie|set-cookie|authorization|proxy-authorization)[ \t]*:)[^\r\n]*",
+        r#"(?im)(^|[^A-Za-z0-9_-]|\\[rn])((?:proxy-authorization|authorization|set-cookie|cookie|host|origin|referer|x-api-key|x-auth-token|x-csrf-token)"?[ \t]*:[ \t]*)("(?:[^"\\]|\\.)*"?|[^:\s"\\][^\r\n"\\]*)"#,
     )
-    .replace_all(&out, "${1} <redacted>")
+    .replace_all(text, |caps: &regex::Captures| {
+        format!("{}{}{}", &caps[1], &caps[2], redacted_value(&caps[3]))
+    })
     .into_owned();
+    // Secret-named fields: the secret word is the whole name or a `_`/`-`/camelCase part of it,
+    // so `access_token`, `apiKey` and `session_id` match but `inside` and `author` do not.
+    let out = regex(
+        &FIELD,
+        r#"(?i)(^|[^A-Za-z0-9_-]|\\[rn])((?:[A-Za-z0-9]+[_-]?)*?(?:password|passwd|passphrase|pwd|token|secret|api[_-]?key|session|sessid|sid|auth|csrf|xsrf|jwt|bearer|credentials?|private[_-]?key)(?:[_-]?id|[_-]?key)?(?:[_-][A-Za-z0-9]+)*"?[ \t]*[=:][ \t]*)("(?:[^"\\]|\\.)*"?|[^:\s&;,"'\\)}\]][^\s&;,"'\\)}\]]*)"#,
+    )
+    .replace_all(&out, |caps: &regex::Captures| {
+        format!("{}{}{}", &caps[1], &caps[2], redacted_value(&caps[3]))
+    })
+    .into_owned();
+    let out = regex(&URL, r"(?i)\b([a-z][a-z0-9+.-]*://)\S+")
+        .replace_all(&out, "${1}<redacted>")
+        .into_owned();
     let out = regex(&EMAIL, r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
         .replace_all(&out, REDACTED)
         .into_owned();
+    // IPv6 candidates are runs of hex digits and colons; one is redacted only when it parses as
+    // an address, holds a digit and is not followed by a word character, so `de::Visitor`,
+    // `3:` frame numbers and `10:11:12` times survive.
+    let out = regex(
+        &IPV6,
+        r"(^|[^0-9A-Za-z_:.])([0-9A-Fa-f:]*:[0-9A-Fa-f:]*)([0-9A-Za-z_.]?)",
+    )
+    .replace_all(&out, |caps: &regex::Captures| {
+        let candidate = &caps[2];
+        let is_address = caps[3].is_empty()
+            && candidate.chars().any(|c| c.is_ascii_digit())
+            && candidate.parse::<std::net::Ipv6Addr>().is_ok();
+        if is_address {
+            format!("{}{REDACTED}", &caps[1])
+        } else {
+            caps[0].to_string()
+        }
+    })
+    .into_owned();
+    let out = regex(&IPV4, r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+        .replace_all(&out, REDACTED)
+        .into_owned();
+    // Dotted host names. Not after `/`, `\`, `.`, `@` or a word character (path components and
+    // file names), not `self.field`, not a call (`x.len(`), and not a file name (`app.rs`).
+    let out = regex(
+        &HOST,
+        r"(?i)(^|[^A-Za-z0-9_.\-/\\@])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z]{2,63}))([A-Za-z0-9_\-(]?)",
+    )
+    .replace_all(&out, |caps: &regex::Captures| {
+        let name = &caps[2];
+        let last = caps[3].to_ascii_lowercase();
+        let keep = !caps[4].is_empty()
+            || FILE_EXTENSIONS.contains(&last.as_str())
+            || name.to_ascii_lowercase().starts_with("self.");
+        if keep {
+            caps[0].to_string()
+        } else {
+            format!("{}{REDACTED}", &caps[1])
+        }
+    })
+    .into_owned();
     // Runs of 24+ hex/base64 characters. `/` is part of the base64 alphabet but also separates
     // path segments. A run containing `/` is redacted whole when it looks like base64 (has a
     // digit, an uppercase and a lowercase letter); otherwise each `/`-separated segment is
@@ -494,11 +581,122 @@ mod tests {
     #[test]
     fn redacts_sensitive_header_values() {
         let r = redact("cookie: sid=abc; x=1\nAuthorization: Bearer xyz\nHost: h");
-        assert!(
-            r.contains("cookie: <redacted>")
-                && r.contains("Authorization: <redacted>")
-                && r.contains("Host: h")
+        assert_eq!(r, "cookie: <redacted>\nAuthorization: <redacted>\nHost: <redacted>");
+    }
+
+    #[test]
+    fn redacts_every_listed_header_at_line_start() {
+        for name in [
+            "Cookie",
+            "Set-Cookie",
+            "Authorization",
+            "Proxy-Authorization",
+            "Host",
+            "Origin",
+            "Referer",
+            "X-Api-Key",
+            "X-Auth-Token",
+            "X-CSRF-Token",
+        ] {
+            let r = redact(&format!("{name}: secret-value; more=1\nnext line"));
+            assert_eq!(r, format!("{name}: <redacted>\nnext line"), "{name}");
+        }
+    }
+
+    #[test]
+    fn redacts_header_map_debug_output() {
+        let r = redact(
+            r#"headers: {"host": "portal.acme-bank.internal", "cookie": "sid=abc123; role=admin", "set-cookie": "a=b", "proxy-authorization": "Basic Zm9vOmJhcg=="}"#,
         );
+        assert_eq!(
+            r,
+            r#"headers: {"host": "<redacted>", "cookie": "<redacted>", "set-cookie": "<redacted>", "proxy-authorization": "<redacted>"}"#
+        );
+    }
+
+    #[test]
+    fn redacts_headers_in_an_escaped_request() {
+        let r = redact(
+            r#"bad request "GET / HTTP/1.1\r\nHost: portal.acme\r\nCookie: sid=abc123\r\nAuthorization: Basic dXNlcjpwYXNz\r\nAccept: */*\r\n""#,
+        );
+        assert_eq!(
+            r,
+            r#"bad request "GET / HTTP/1.1\r\nHost: <redacted>\r\nCookie: <redacted>\r\nAuthorization: <redacted>\r\nAccept: */*\r\n""#
+        );
+    }
+
+    #[test]
+    fn redacts_headers_mid_line() {
+        assert_eq!(
+            redact("sent cookie: sid=abc123 then failed"),
+            "sent cookie: <redacted>"
+        );
+        assert_eq!(
+            redact("request (authorization: Bearer abc) rejected\nnext"),
+            "request (authorization: <redacted>\nnext"
+        );
+    }
+
+    #[test]
+    fn redacts_ip_addresses_and_host_names() {
+        assert_eq!(
+            redact("connect 10.20.30.40:8443 refused for portal.acme-bank.internal"),
+            "connect <redacted>:8443 refused for <redacted>"
+        );
+        assert_eq!(redact("bind [::1]:8080 failed"), "bind [<redacted>]:8080 failed");
+        assert_eq!(
+            redact("no route to 2001:db8::8a2e:370:7334 or fe80::1%en0"),
+            "no route to <redacted> or <redacted>%en0"
+        );
+        assert_eq!(
+            redact("upstream API.Example.COM timed out"),
+            "upstream <redacted> timed out"
+        );
+    }
+
+    #[test]
+    fn redacts_secret_named_fields() {
+        assert_eq!(
+            redact("body user=bob&password=Summer2024!&remember=1"),
+            "body user=bob&password=<redacted>&remember=1"
+        );
+        assert_eq!(
+            redact("q?access_token=abc&apiKey=k1 session_id=s1; csrf=c1"),
+            "q?access_token=<redacted>&apiKey=<redacted> session_id=<redacted>; csrf=<redacted>"
+        );
+        assert_eq!(
+            redact(r#"Login { user: "bob", password: "hunter2", token: "t" }"#),
+            r#"Login { user: "bob", password: "<redacted>", token: "<redacted>" }"#
+        );
+    }
+
+    #[test]
+    fn token_rule_starts_at_twenty_four_characters() {
+        let short = "0123456789abcdef0123456";
+        assert_eq!(short.len(), 23);
+        assert_eq!(redact(&format!("t {short} end")), format!("t {short} end"));
+        assert_eq!(redact(&format!("t {short}7 end")), "t <redacted> end");
+    }
+
+    #[test]
+    fn code_paths_and_crate_paths_survive() {
+        for text in [
+            "engine/src/ui/app.rs:120:9",
+            "   3: <serde::de::impls::StringVisitor as serde::de::Visitor>::visit_str",
+            "  12: <hyper::proto::h1::role::Server as hyper::proto::h1::Http1Transaction>::parse",
+            "             at /Users/me/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/hyper-1.5.0/src/proto/h1/role.rs:123:5",
+            "   7: gulpsuite::proxy::session::run::{{closure}}",
+            "assertion failed: idx < self.items.len()",
+            "called `Option::unwrap()` on a `None` value",
+            "2026-12-08T10:11:12Z",
+            "   9: std::sys::backtrace::__rust_begin_short_backtrace",
+            "  10: BaseThreadInitThunk\n  11: kernel32.dll",
+            "index out of bounds: the len is 3 but the index is 7",
+            "Gulpsuite v0.3.0 failed after 1.5s",
+            "  13: 0x1003a4b2c - core::panicking::panic_fmt",
+        ] {
+            assert_eq!(redact(text), text);
+        }
     }
 
     #[test]
