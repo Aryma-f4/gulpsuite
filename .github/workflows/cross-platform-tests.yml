@@ -1,8 +1,8 @@
 name: Cross-platform tests
 
-# Runs the engine's unit tests and the scanner, scan session, logged-in scan, browser-launch and
-# TLS end-to-end tests on Linux, macOS and Windows, so a change is proven on every platform
-# Gulpsuite ships for, not only on the developer's machine. On macOS it also runs the JavaScript
+# Runs the engine's unit tests and the scanner, scan session, logged-in scan, browser-launch,
+# TLS and crash reporter tests on Linux, macOS and Windows, so a change is proven on every
+# platform Gulpsuite ships for, not only on the developer's machine. On macOS it also runs the JavaScript
 # crawl end to end with the pinned Chromium; the Linux and Windows browser workflows do the same
 # there.
 
@@ -52,8 +52,11 @@ jobs:
           sudo apt-get install -y build-essential pkg-config libgtk-3-dev libxkbcommon-dev libudev-dev libx11-dev libxcb1-dev libasound2-dev
       - name: Unit tests
         run: cargo test --locked --manifest-path engine/Cargo.toml --lib
-      - name: Scanner, logged-in scan, browser-launch and TLS end-to-end tests
-        run: cargo test --locked --manifest-path engine/Cargo.toml --test scanner_e2e --test session_e2e --test logged_in_scan_e2e --test browser_launch --test tls_e2e
+      - name: Scanner, logged-in scan, browser-launch, TLS and crash reporter end-to-end tests
+        # crash_dialog and crash_e2e run the real binary with debug-only test panics, so they stay
+        # in this debug (non-release) step. Neither opens a window, and the dialog tests never
+        # render, so no display or GPU is needed.
+        run: cargo test --locked --manifest-path engine/Cargo.toml --test scanner_e2e --test session_e2e --test logged_in_scan_e2e --test browser_launch --test tls_e2e --test crash_dialog --test crash_e2e
       - uses: actions/setup-python@v5
         if: runner.os == 'macOS'
         with:
