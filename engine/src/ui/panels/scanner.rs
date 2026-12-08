@@ -2625,9 +2625,12 @@ pub fn draw_launcher_step_app_login(app: &mut App, ui: &mut Ui) {
     if panel.login_mode == LoginMode::Recorded {
         if recordings.is_empty() {
             ui.label(
-                RichText::new("No saved recordings. Record a login in the Replayer first.")
-                    .size(12.0)
-                    .color(theme.color("ui.text.body")),
+                RichText::new(
+                    "No login recording in the open project. Use another method: username and \
+                     password, the browser's current session, or headers.",
+                )
+                .size(12.0)
+                .color(theme.color("ui.text.body")),
             );
         }
         for recording in &recordings {

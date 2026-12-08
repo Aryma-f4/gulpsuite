@@ -36,7 +36,9 @@ The scan fills the password field and the text or email field before it, keeps e
 
 ### Recorded login
 
-Record the login in the Replayer first, then pick the recording. The scan replays its steps in order. Markers such as `{{csrf}}` and `{{cookie:name}}` are filled from the live responses, so a fresh anti-forgery token is used each time. The `Cookie` header captured in the recording is dropped; the scan sends the cookies it has received instead.
+The recording comes from the open project: when the project holds a saved login recording, it is listed under **Recorded login** and you pick it. Gulpsuite cannot record a login yet, so without such a project there is nothing to pick; **Username and password**, **Use the browser's current session** or **Headers or token** cover most sites.
+
+The scan replays its steps in order. Markers such as `{{csrf}}` and `{{cookie:name}}` are filled from the live responses, so a fresh anti-forgery token is used each time. The `Cookie` header captured in the recording is dropped; the scan sends the cookies it has received instead.
 
 ### Headers or token
 
