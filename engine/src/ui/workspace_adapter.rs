@@ -200,8 +200,24 @@ impl WorkspaceAdapter {
             ScanUpdate::AuditItem(_) => {}
             // counters live on panels.scanner.live_counters; Task 10 renders them
             ScanUpdate::Counters { .. } => {}
-            // Shown on the task Summary once the scanner panel tracks it (Task 5).
-            ScanUpdate::Session(_) => {}
+            // The state itself is kept on the scanner panel; re-logins and losses are logged. The
+            // reason of a loss arrives just before, as a `Progress`.
+            ScanUpdate::Session(state) => {
+                let entry = match state {
+                    scanner::session::SessionState::Relogging => {
+                        Some((EventLevel::Info, "Session lost: logging in again"))
+                    }
+                    scanner::session::SessionState::Lost => {
+                        Some((EventLevel::Warning, "Session lost: scan paused"))
+                    }
+                    _ => None,
+                };
+                if let Some((level, message)) = entry {
+                    workspace
+                        .events
+                        .push(now_ms(), level, "Scanner", message, Some(task_id));
+                }
+            }
         }
     }
 

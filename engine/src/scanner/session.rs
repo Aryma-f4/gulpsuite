@@ -796,9 +796,19 @@ impl ScanSession {
         false
     }
 
-    /// Pauses the scan and reports the session lost.
+    /// Pauses the scan and reports the session lost, its reason first so the Event log shows why.
     fn lose(&self) {
         self.pause.pause();
+        if let Some(why) = self.last_login_error() {
+            if let Some(tx) = self
+                .updates
+                .lock()
+                .expect("updates sender is not poisoned")
+                .as_ref()
+            {
+                let _ = tx.send(ScanUpdate::Progress(format!("Session lost: {why}")));
+            }
+        }
         self.set_state(SessionState::Lost);
     }
 

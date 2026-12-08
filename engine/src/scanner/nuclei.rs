@@ -1933,7 +1933,7 @@ pub fn evaluate_template_on_response(
 pub async fn execute_template_active(
     tmpl: &NucleiTemplate,
     base_url: &str,
-    proxy: &crate::proxy::Proxy,
+    session: &crate::scanner::session::ScanSession,
     gate: &crate::scanner::pause::PauseGate,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
@@ -2010,10 +2010,7 @@ pub async fn execute_template_active(
         for (req_url, raw_wire) in raw_payloads {
             gate.wait().await;
             let started = std::time::Instant::now();
-            let Ok((_, resp_text)) = proxy
-                .one_shot_secure(&host, port, &raw_wire, tls, 6_000)
-                .await
-            else {
+            let Ok((_, resp_text)) = session.send(&host, port, &raw_wire, tls, 6_000).await else {
                 continue;
             };
             let elapsed_ms = started.elapsed().as_millis();

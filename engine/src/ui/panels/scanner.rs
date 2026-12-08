@@ -923,6 +923,8 @@ pub struct ScannerPanel {
     pub audit_items: Vec<AuditItemUpdate>,
     /// Latest running totals from `ScanUpdate::Counters`.
     pub live_counters: Counters,
+    /// State of the running scan's session, from `ScanUpdate::Session`.
+    pub session_state: crate::scanner::session::SessionState,
 }
 
 impl ScannerPanel {
@@ -940,6 +942,7 @@ impl Default for ScannerPanel {
         ScannerPanel {
             audit_items: Vec::new(),
             live_counters: Counters::default(),
+            session_state: crate::scanner::session::SessionState::NotUsed,
             seed: "http://127.0.0.1:8080/".into(),
             host: "127.0.0.1:8080".into(),
             max_depth: 2,
@@ -3749,6 +3752,7 @@ pub(crate) fn start(app: &mut App) {
     app.panels.scanner.pages.clear();
     // A new scan starts from zero: no previous scan's totals or audit rows.
     app.panels.scanner.live_counters = Counters::default();
+    app.panels.scanner.session_state = crate::scanner::session::SessionState::NotUsed;
     app.panels.scanner.audit_items.clear();
     app.panels.scanner.running = true;
     app.panels.scanner.completed_steps = 0;
@@ -3808,11 +3812,19 @@ pub(crate) fn start(app: &mut App) {
         .split([',', ' ', '\t', '\n'])
         .filter_map(|part| part.trim().parse().ok())
         .collect();
-    let login_creds = if app.panels.scanner.use_login_credentials {
-        app.panels.scanner.login_credentials.first().cloned()
-    } else {
-        None
+    // Until the launcher offers the login methods, "Use login credentials" logs in with the first
+    // credential through the login form the session finds.
+    let login_method = match app.panels.scanner.login_credentials.first() {
+        Some(cred) if app.panels.scanner.use_login_credentials => {
+            crate::scanner::session::LoginMethod::Credentials {
+                login_url: None,
+                username: cred.username.clone(),
+                password: cred.password.clone(),
+            }
+        }
+        _ => crate::scanner::session::LoginMethod::None,
     };
+    let has_auth = !matches!(login_method, crate::scanner::session::LoginMethod::None);
     let active_bchecks: Vec<CustomScanCheck> = if app.panels.scanner.bchecks_master_enabled {
         app.panels
             .scanner
@@ -3825,6 +3837,12 @@ pub(crate) fn start(app: &mut App) {
         Vec::new()
     };
     let proxy: Arc<crate::proxy::Proxy> = app.proxy.clone();
+    // Every request of this scan (crawl, origin probes, audit) goes through its own session.
+    let session = Arc::new(crate::scanner::session::ScanSession::new(
+        (*proxy).clone(),
+        login_method,
+        pause_gate.clone(),
+    ));
     let runtime = app.runtime_handle();
 
     let (tx, rx) = std::sync::mpsc::channel::<ScanUpdate>();
@@ -3836,6 +3854,34 @@ pub(crate) fn start(app: &mut App) {
             let mut pages = Vec::new();
             let crawl_counter = std::sync::atomic::AtomicUsize::new(0);
             let max_expected = scope.max_pages.max(1);
+
+            // Log in before the crawl, in a scope that holds every start URL's host.
+            session.set_updates(tx.clone());
+            let mut login_scope = scope.clone();
+            for start_url in &target_urls {
+                if let Some((u_host, _)) = crate::scanner::split(start_url) {
+                    if !login_scope.hosts.is_empty() && !login_scope.hosts.contains(&u_host) {
+                        login_scope.hosts.push(u_host);
+                    }
+                }
+            }
+            if let Err(e) = session.login(&login_scope, &target_urls).await {
+                let _ = tx.send(ScanUpdate::Progress(format!("Login failed: {e}")));
+                let _ = tx.send(ScanUpdate::Done {
+                    findings: vec![],
+                    pages: vec![],
+                });
+                return;
+            }
+            if has_auth {
+                let _ = tx.send(ScanUpdate::Session(session.state()));
+                // No check is set by hand yet, so learn one from the start URLs.
+                if session.learn_check(&target_urls).await.is_none() {
+                    let _ = tx.send(ScanUpdate::Progress(
+                        "Session check off: no page looks different without the session".into(),
+                    ));
+                }
+            }
 
             for start_url in &target_urls {
                 let Some((u_host, _)) = crate::scanner::split(start_url) else {
@@ -3860,7 +3906,7 @@ pub(crate) fn start(app: &mut App) {
                     }
                 };
                 let coverage =
-                    crate::scanner::crawler::crawl(start_url, &u_scope, &proxy, &on_progress, &pause_gate)
+                    crate::scanner::crawler::crawl(start_url, &u_scope, &session, &on_progress, &pause_gate)
                         .await;
                 if coverage.pages.is_empty() {
                     let tls = start_url.starts_with("https://");
@@ -3878,24 +3924,6 @@ pub(crate) fn start(app: &mut App) {
                             .into(),
                         tls,
                     );
-                }
-
-                // Optional Application Login form submission when `use_login_credentials` is enabled
-                if let Some(ref cred) = login_creds {
-                    let tls = start_url.starts_with("https://");
-                    let port = if tls { 443 } else { 80 };
-                    let body = format!(
-                        "username={}&password={}",
-                        cred.username, cred.password
-                    );
-                    let login_req = format!(
-                        "POST /login HTTP/1.1\r\nHost: {u_host}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    pause_gate.wait().await;
-                    let _ = proxy
-                        .one_shot_secure(&u_host, port, &login_req, tls, 5_000)
-                        .await;
                 }
 
                 for (p_url, status) in coverage.pages {
@@ -3947,7 +3975,6 @@ pub(crate) fn start(app: &mut App) {
 
             if run_active {
                 // Sort discovered pages by Gulp's 80/20 Audit Prioritization score (`auditing.html#audit-prioritization`)
-                let has_auth = login_creds.is_some();
                 pages.sort_by_key(|(u, _)| {
                     let param_cnt = u.matches('=').count();
                     std::cmp::Reverse(crate::scanner::active::priority_score(
@@ -3969,7 +3996,7 @@ pub(crate) fn start(app: &mut App) {
                 // Phase 1: Origin-level high-impact CVE & exposure probes + active Nuclei YAML templates
                 for start_url in &target_urls {
                     let mut origin_cves =
-                        crate::scanner::active::audit_origin_cve_probes(start_url, &pages, &proxy, &pause_gate)
+                        crate::scanner::active::audit_origin_cve_probes(start_url, &pages, &session, &pause_gate)
                             .await;
                     for bchk in &active_bchecks {
                         if crate::scanner::nuclei::is_nuclei_template(&bchk.script) {
@@ -3978,7 +4005,7 @@ pub(crate) fn start(app: &mut App) {
                             {
                                 origin_cves.extend(
                                     crate::scanner::nuclei::execute_template_active(
-                                        &tmpl, start_url, &proxy, &pause_gate,
+                                        &tmpl, start_url, &session, &pause_gate,
                                     )
                                     .await,
                                 );
@@ -4056,7 +4083,7 @@ pub(crate) fn start(app: &mut App) {
                     };
                     pause_gate.wait().await;
                     let Ok((resp_code, body_text)) =
-                        proxy.one_shot_secure(&host, port, &raw, tls, 8_000).await
+                        session.send(&host, port, &raw, tls, 8_000).await
                     else {
                         audit_requests += 1;
                         audit_errors += 1;
@@ -4134,6 +4161,7 @@ pub(crate) fn start(app: &mut App) {
                     // checks. It emits the Auditing -> Done AuditItems, filling rule_results.
                     let ctx = crate::scanner::AuditCtx {
                         proxy: &proxy,
+                        session: &session,
                         pause_gate: &pause_gate,
                         concurrency,
                         delay_ms,
@@ -4187,6 +4215,7 @@ pub(crate) fn start(app: &mut App) {
                 if profile.tier.includes(crate::scanner::profile::Tier::Deep) {
                     let ctx = crate::scanner::AuditCtx {
                         proxy: &proxy,
+                        session: &session,
                         pause_gate: &pause_gate,
                         concurrency,
                         delay_ms,

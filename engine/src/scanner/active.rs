@@ -1589,7 +1589,7 @@ pub async fn query_live_osv_cves(
 pub async fn audit_origin_cve_probes(
     seed_url: &str,
     pages: &[(String, u16)],
-    proxy: &crate::proxy::Proxy,
+    session: &crate::scanner::session::ScanSession,
     gate: &crate::scanner::pause::PauseGate,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
@@ -1606,8 +1606,8 @@ pub async fn audit_origin_cve_probes(
         return findings;
     };
     gate.wait().await;
-    let baseline_resp = proxy
-        .one_shot_secure(&host, port, &base_req, tls, 6_000)
+    let baseline_resp = session
+        .send(&host, port, &base_req, tls, 6_000)
         .await
         .ok()
         .map(|(_, t)| crate::scanner::http::parse_response(&t));
@@ -1622,8 +1622,7 @@ pub async fn audit_origin_cve_probes(
              Connection: close\r\n\r\n"
         );
         gate.wait().await;
-        if let Ok((code, text)) = proxy.one_shot_secure(&host, port, &bypass_req, tls, 6_000).await
-        {
+        if let Ok((code, text)) = session.send(&host, port, &bypass_req, tls, 6_000).await {
             let resp = crate::scanner::http::parse_response(&text);
             if code == 200 && resp.body.len() > 64 {
                 findings.push(Finding::new(
@@ -1689,7 +1688,7 @@ pub async fn audit_origin_cve_probes(
             "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
         );
         gate.wait().await;
-        if let Ok((code, text)) = proxy.one_shot_secure(&host, port, &req, tls, 5_000).await {
+        if let Ok((code, text)) = session.send(&host, port, &req, tls, 5_000).await {
             if code == 200 {
                 let resp = crate::scanner::http::parse_response(&text);
                 if resp.body.contains(needle) {

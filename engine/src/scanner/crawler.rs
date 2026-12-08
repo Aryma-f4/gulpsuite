@@ -8,8 +8,8 @@ use std::collections::{BTreeSet, HashSet};
 use super::active::{InjectionMethod, InjectionPoint};
 use super::http::{parse_response, Response};
 use super::profile::InsertionKind;
+use super::session::ScanSession;
 use super::{Coverage, Finding, Scope};
-use crate::proxy::Proxy;
 
 /// What the crawl reports as it goes.
 #[derive(Clone, Debug)]
@@ -419,11 +419,12 @@ fn decode(value: &str) -> String {
     value.replace("+", " ").replace("%20", " ")
 }
 
-/// Walks a target, running passive analysis on everything it fetches.
+/// Walks a target, running passive analysis on everything it fetches. Every page is fetched
+/// through `session`, so a cookie set on one page is sent on the next.
 pub async fn crawl(
     seed: &str,
     scope: &Scope,
-    proxy: &Proxy,
+    session: &ScanSession,
     on_progress: &(dyn Fn(Progress) + Send + Sync),
     gate: &crate::scanner::pause::PauseGate,
 ) -> Coverage {
@@ -475,7 +476,7 @@ pub async fn crawl(
         };
         // A paused scan fetches nothing, crawl included.
         gate.wait().await;
-        let response_text = match proxy.one_shot_secure(&host, port, &raw, tls, 15_000).await {
+        let response_text = match session.send(&host, port, &raw, tls, 15_000).await {
             Ok((_, text)) => text,
             Err(_) => continue,
         };
@@ -762,15 +763,26 @@ mod tests {
 
     #[tokio::test]
     async fn crawl_refuses_a_seed_outside_scope() {
-        let (proxy, _events) = Proxy::new();
+        let (proxy, _events) = crate::proxy::Proxy::new();
         let scope = Scope::for_host("example.com");
         let seen = std::sync::Mutex::new(Vec::new());
         let gate = crate::scanner::pause::PauseGate::new();
-        let coverage = crawl("http://other.test/", &scope, &proxy, &|event| {
-            if let Progress::Skipped { url, .. } = event {
-                seen.lock().unwrap().push(url);
-            }
-        }, &gate)
+        let session = ScanSession::new(
+            proxy,
+            crate::scanner::session::LoginMethod::None,
+            gate.clone(),
+        );
+        let coverage = crawl(
+            "http://other.test/",
+            &scope,
+            &session,
+            &|event| {
+                if let Progress::Skipped { url, .. } = event {
+                    seen.lock().unwrap().push(url);
+                }
+            },
+            &gate,
+        )
         .await;
         assert!(coverage.pages.is_empty());
         assert!(coverage.findings.is_empty());

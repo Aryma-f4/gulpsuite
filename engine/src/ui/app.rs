@@ -1282,7 +1282,13 @@ impl App {
             let mut done = None;
             let isolated = self.panels.scanner.isolated_scan;
             while let Ok(update) = updates.try_recv() {
-                if !isolated || matches!(update, panels::scanner::ScanUpdate::Progress(_)) {
+                if !isolated
+                    || matches!(
+                        update,
+                        panels::scanner::ScanUpdate::Progress(_)
+                            | panels::scanner::ScanUpdate::Session(_)
+                    )
+                {
                     self.workspace_adapter
                         .apply_scan(&mut self.workspace, &update);
                 }
@@ -1349,8 +1355,10 @@ impl App {
                             findings,
                         };
                     }
-                    // Stored on the scanner panel and logged once Task 5 wires the session in.
-                    panels::scanner::ScanUpdate::Session(_) => {}
+                    // The Event log entry is the workspace adapter's (above).
+                    panels::scanner::ScanUpdate::Session(state) => {
+                        self.panels.scanner.session_state = state;
+                    }
                 }
             }
             if let Some((findings, pages)) = done {

@@ -278,6 +278,9 @@ struct ProbeOut {
 /// concurrency and delay to apply, and the channel to report progress on.
 pub struct AuditCtx<'a> {
     pub proxy: &'a crate::proxy::Proxy,
+    /// Every audit request goes through the scan session (its cookie jar and session check). An
+    /// `Arc` because probes run on spawned tasks.
+    pub session: &'a std::sync::Arc<crate::scanner::session::ScanSession>,
     pub pause_gate: &'a crate::scanner::pause::PauseGate,
     pub concurrency: usize,
     pub delay_ms: u64,
@@ -357,8 +360,12 @@ pub async fn audit_address_insertion_points(
     use crate::ui::panels::scanner::{AuditStatus, RuleOutcome, RuleResult, ScanUpdate};
 
     let rules_total = checks.len();
-    let mut points =
-        crate::scanner::crawler::injection_points(url, &baseline.body, &profile.insertion_points);
+    // Never fuzz the session itself: its cookies, anti-forgery fields or the login form.
+    let mut points = crate::scanner::session::filter_session_points(
+        crate::scanner::crawler::injection_points(url, &baseline.body, &profile.insertion_points),
+        &ctx.session.session_cookie_names(),
+        ctx.session.login_url().as_deref(),
+    );
     if let Some(cap) = profile.max_points_per_page {
         points.truncate(cap);
     }
@@ -412,7 +419,7 @@ pub async fn audit_address_insertion_points(
                         let Ok(permit) = sem.clone().acquire_owned().await else {
                             continue;
                         };
-                        let proxy = ctx.proxy.clone();
+                        let session = ctx.session.clone();
                         let pause_gate = ctx.pause_gate.clone();
                         let delay_ms = ctx.delay_ms;
                         let check = check.clone();
@@ -429,7 +436,7 @@ pub async fn audit_address_insertion_points(
                                 ))
                                 .await;
                             }
-                            match proxy.one_shot_secure(&h, p, &request, tls, 8_000).await {
+                            match session.send(&h, p, &request, tls, 8_000).await {
                                 Ok((_, text)) => {
                                     let response = crate::scanner::http::parse_response(&text);
                                     let finding = crate::scanner::active::evaluate_against_baseline(
@@ -505,10 +512,7 @@ pub async fn audit_address_insertion_points(
                                     .await;
                                 }
                                 let start = std::time::Instant::now();
-                                let r = ctx
-                                    .proxy
-                                    .one_shot_secure(&bh, bp, &braw, btls, 8_000)
-                                    .await;
+                                let r = ctx.session.send(&bh, bp, &braw, btls, 8_000).await;
                                 rule_requests += 1;
                                 requests += 1;
                                 match r {
@@ -534,7 +538,7 @@ pub async fn audit_address_insertion_points(
                         let failed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                         for point in &points {
                             for i in 0..limit {
-                                let proxy = ctx.proxy.clone();
+                                let session = ctx.session.clone();
                                 let pause_gate = ctx.pause_gate.clone();
                                 let point_c = point.clone();
                                 let sent_c = sent.clone();
@@ -542,7 +546,7 @@ pub async fn audit_address_insertion_points(
                                 let confirmed = crate::scanner::active::confirm_time_delay(
                                     base_ms,
                                     move |secs| {
-                                        let proxy = proxy.clone();
+                                        let session = session.clone();
                                         let pause_gate = pause_gate.clone();
                                         let point = point_c.clone();
                                         let sent_c = sent_c.clone();
@@ -564,9 +568,7 @@ pub async fn audit_address_insertion_points(
                                                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                             let timeout = (secs as u64 + 8) * 1_000;
                                             let start = std::time::Instant::now();
-                                            match proxy
-                                                .one_shot_secure(&h, p, &request, tls, timeout)
-                                                .await
+                                            match session.send(&h, p, &request, tls, timeout).await
                                             {
                                                 Ok(_) => Some(start.elapsed().as_millis() as u64),
                                                 Err(_) => {
@@ -641,13 +643,13 @@ pub async fn audit_address_insertion_points(
                     for point in &points {
                         for &(true_cond, false_cond) in pairs.iter().take(pair_limit) {
                             let make_send = |cond: &'static str| {
-                                let proxy = ctx.proxy.clone();
+                                let session = ctx.session.clone();
                                 let pause_gate = ctx.pause_gate.clone();
                                 let point = point.clone();
                                 let sent_c = sent.clone();
                                 let failed_c = failed.clone();
                                 move || {
-                                    let proxy = proxy.clone();
+                                    let session = session.clone();
                                     let pause_gate = pause_gate.clone();
                                     let point = point.clone();
                                     let sent_c = sent_c.clone();
@@ -662,13 +664,10 @@ pub async fn audit_address_insertion_points(
                                             .await;
                                         }
                                         sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                        match proxy
-                                            .one_shot_secure(&h, p, &request, tls, 8_000)
-                                            .await
-                                        {
-                                            Ok((_, text)) => {
-                                                Some(crate::scanner::http::parse_response(&text).body)
-                                            }
+                                        match session.send(&h, p, &request, tls, 8_000).await {
+                                            Ok((_, text)) => Some(
+                                                crate::scanner::http::parse_response(&text).body,
+                                            ),
                                             Err(_) => {
                                                 failed_c.fetch_add(
                                                     1,
@@ -751,7 +750,7 @@ pub async fn audit_address_insertion_points(
                         }
                         rule_requests += 1;
                         requests += 1;
-                        match ctx.proxy.one_shot_secure(&h, p, &request, tls, 8_000).await {
+                        match ctx.session.send(&h, p, &request, tls, 8_000).await {
                             Ok(_) => {
                                 if let Ok(mut log) = collector.lock() {
                                     let active = crate::scanner::active::active_marker_form(&payload)
@@ -856,8 +855,8 @@ pub async fn audit_one_address(
     // The baseline is a probe too: a paused scan sends nothing, not even this.
     ctx.pause_gate.wait().await;
     let baseline = match ctx
-        .proxy
-        .one_shot_secure(&b_host, b_port, &b_raw, b_tls, 8_000)
+        .session
+        .send(&b_host, b_port, &b_raw, b_tls, 8_000)
         .await
     {
         Ok((_, text)) => crate::scanner::http::parse_response(&text),
@@ -918,7 +917,7 @@ pub async fn refetch_for_stored_markers(
         if ctx.delay_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(ctx.delay_ms.min(2_000))).await;
         }
-        let Ok((_, text)) = ctx.proxy.one_shot_secure(&h, p, &raw, tls, 8_000).await else {
+        let Ok((_, text)) = ctx.session.send(&h, p, &raw, tls, 8_000).await else {
             continue;
         };
         let body = crate::scanner::http::parse_response(&text).body;
@@ -982,8 +981,14 @@ pub async fn run_audit_with_pause_for_test(
     let checks = crate::scanner::active::all_checks();
     let markers: crate::scanner::active::MarkerLog =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let session = std::sync::Arc::new(crate::scanner::session::ScanSession::new(
+        proxy.clone(),
+        crate::scanner::session::LoginMethod::None,
+        gate.clone(),
+    ));
     let ctx = AuditCtx {
         proxy,
+        session: &session,
         pause_gate: &gate,
         concurrency: 8,
         delay_ms: 0,
