@@ -50,7 +50,7 @@ pub const PROXY_HISTORY: usize = 1;
 
 pub const TOOL_VIEWS: [&[&str]; 13] = [
     // Observed in Gulpsuite: the Dashboard detail pane tabs, left to right.
-    &["Summary", "Audit items", "Issues", "Event log", "Logger", "Audit log"],
+    &["Summary", "Crawl paths", "Audit items", "Issues", "Event log", "Logger", "Audit log"],
     // Target
     &["Site map", "Scope", "Issues"],
     // Proxy, with the sub-view names Gulp's own documentation uses.
@@ -716,6 +716,12 @@ pub struct App {
     pub rest_api_key: String,
     pub detached_tools: std::collections::BTreeSet<usize>,
     pub hidden_tools: std::collections::BTreeSet<usize>,
+    /// Crash reports waiting to be offered, front first.
+    pub crash_queue: VecDeque<crate::ui::crash_dialog::CrashDialog>,
+    /// Background panics get a dialog at most once per launch.
+    pub crash_background_shown: bool,
+    /// Crash folder whose session this app started; set only by `App::new`.
+    crash_session: Option<std::path::PathBuf>,
 }
 
 impl App {
@@ -738,7 +744,32 @@ impl App {
         if app.auto_check_updates {
             app.check_for_updates(false);
         }
+        if let Some(dir) = crate::crash::crash_dir() {
+            app.attach_crash_session(dir, time::OffsetDateTime::now_utc());
+        }
         app
+    }
+
+    /// Starts this app's crash session in `dir` and queues the reports to offer.
+    pub fn attach_crash_session(&mut self, dir: std::path::PathBuf, now: time::OffsetDateTime) {
+        self.crash_queue = crate::ui::crash_dialog::startup_queue(&dir, now);
+        self.crash_session = Some(dir);
+    }
+
+    /// What a clean exit does: stops the running scan, counts a crash dialog shown but not
+    /// answered as Don't report, and ends the crash session.
+    fn shut_down(&mut self) {
+        self.stop_scan_on_exit();
+        crate::ui::crash_dialog::dismiss_shown(&mut self.crash_queue);
+        if let Some(dir) = self.crash_session.take() {
+            crate::crash::end_session(&dir);
+        }
+    }
+
+    /// Runs the clean-exit steps before "Relaunch Gulpsuite" ends this process, which skips
+    /// `on_exit`; otherwise the new instance would report this one as closed unexpectedly.
+    pub fn prepare_relaunch(&mut self) {
+        self.shut_down();
     }
 
     /// Builds both native and headless workspaces with the same font families and metrics.
@@ -884,6 +915,9 @@ impl App {
             rest_api_key: String::new(),
             detached_tools: Default::default(),
             hidden_tools: Default::default(),
+            crash_queue: VecDeque::new(),
+            crash_background_shown: false,
+            crash_session: None,
             runtime,
         }
         .tuned()
@@ -1282,7 +1316,13 @@ impl App {
             let mut done = None;
             let isolated = self.panels.scanner.isolated_scan;
             while let Ok(update) = updates.try_recv() {
-                if !isolated || matches!(update, panels::scanner::ScanUpdate::Progress(_)) {
+                if !isolated
+                    || matches!(
+                        update,
+                        panels::scanner::ScanUpdate::Progress(_)
+                            | panels::scanner::ScanUpdate::Session(_)
+                    )
+                {
                     self.workspace_adapter
                         .apply_scan(&mut self.workspace, &update);
                 }
@@ -1338,6 +1378,9 @@ impl App {
                     panels::scanner::ScanUpdate::AuditItem(item) => {
                         self.panels.scanner.upsert_audit_item(item);
                     }
+                    panels::scanner::ScanUpdate::CrawlItem(item) => {
+                        self.panels.scanner.upsert_crawl_item(item);
+                    }
                     panels::scanner::ScanUpdate::Counters {
                         requests,
                         network_errors,
@@ -1348,6 +1391,13 @@ impl App {
                             network_errors,
                             findings,
                         };
+                    }
+                    // The Event log entry is the workspace adapter's (above).
+                    panels::scanner::ScanUpdate::Session(state) => {
+                        self.panels.scanner.session_state = state;
+                    }
+                    panels::scanner::ScanUpdate::LoginFailed(why) => {
+                        self.panels.scanner.login_error = Some(why);
                     }
                 }
             }
@@ -1367,6 +1417,9 @@ impl App {
                 self.panels.scanner.findings = findings;
                 self.panels.scanner.pages = pages;
                 self.panels.scanner.running = false;
+                // A finished scan has no session left to renew; the login failure stays.
+                self.panels.scanner.session_state = crate::scanner::session::SessionState::NotUsed;
+                self.panels.scanner.session = None;
                 self.panels.scanner.progress = format!("Scan finished: {count} issue(s)");
                 self.status = format!("Scan finished: {count} issue(s)");
                 self.scanner_updates = None;
@@ -2140,6 +2193,11 @@ impl eframe::App for App {
             });
 
         self.windows(ctx);
+        crate::ui::crash_dialog::drain_background(
+            &mut self.crash_queue,
+            &mut self.crash_background_shown,
+        );
+        crate::ui::crash_dialog::show_front(ctx, &mut self.crash_queue);
         if self.shell.detail_location == crate::ui::shell::DetailLocation::Detached {
             if let Some(task) = self.shell.detached_task() {
                 let viewport = eframe::egui::ViewportId::from_hash_of(("task-detail", task.0));
@@ -2165,6 +2223,26 @@ impl eframe::App for App {
             } else {
                 self.shell.viewport_failed(&mut self.workspace, "task is no longer available");
             }
+        }
+    }
+
+    /// Quitting stops the running scan, so its headless browser does not outlive the app.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shut_down();
+    }
+}
+
+impl App {
+    /// Stops the running scan and waits, at most 2 s, for its headless browser to be gone: the
+    /// scan thread is not joined, and on macOS and Linux the browser leads a process group of
+    /// its own, so nothing else would end it once the app has exited.
+    pub fn stop_scan_on_exit(&mut self) {
+        self.panels.scanner.pause_gate.stop();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while crate::browser::running_devtools_browsers() > 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
     }
 }
@@ -3193,6 +3271,11 @@ impl App {
     /// Upsert a live audit item by URL: replace in place (keeping its position) or append.
     pub fn apply_audit_item(&mut self, item: panels::scanner::AuditItemUpdate) {
         self.panels.scanner.upsert_audit_item(item);
+    }
+
+    /// Upsert a crawl item by method and URL: replace in place or append.
+    pub fn apply_crawl_item(&mut self, item: panels::scanner::CrawlItem) {
+        self.panels.scanner.upsert_crawl_item(item);
     }
 
     /// Drops the captured history. The site map is tagged with the history version, so it has to be
@@ -4833,7 +4916,9 @@ impl App {
                                 }
                             }
                             if primary_button(ui, &theme, "Relaunch Gulpsuite").clicked() {
-                                if let Err(err) = crate::updater::relaunch_current_executable() {
+                                if let Err(err) = crate::updater::relaunch_current_executable(
+                                    || self.prepare_relaunch(),
+                                ) {
                                     self.update_status_message = err;
                                 }
                             }

@@ -99,7 +99,7 @@ fn dashboard_actions_change_task_state() {
 
     harness.get_by_label("Application login").click();
     harness.run();
-    assert!(harness.query_by_label("Use login credentials").is_some());
+    assert!(harness.query_by_label("Use the browser's current session").is_some());
 
     harness.get_by_label("Resource pool").click();
     harness.run();
@@ -329,7 +329,7 @@ fn dashboard_reference_controls_remain_connected_to_real_task_data() {
     }
     harness.get_by_label("View all").click();
     harness.run();
-    assert_eq!(harness.state().view, 2);
+    assert_eq!(harness.state().view, 3);
 }
 
 #[test]
@@ -1448,8 +1448,8 @@ fn dashboard_reference_tabs_keep_task_scope_and_empty_layouts() {
         let task = h.state_mut().workspace.tasks.create(TaskKind::Other, "Dashboard fixture", "", 10);
         h.state_mut().workspace.tasks.select(task).unwrap();
         for (view, label, image) in [
-            (2, "No issues to show", "dashboard-task-issues"),
-            (3, "No event log items to show", "dashboard-task-events"),
+            (3, "No issues to show", "dashboard-task-issues"),
+            (4, "No event log items to show", "dashboard-task-events"),
         ] {
             h.state_mut().view = view;
             h.run();
@@ -1460,7 +1460,7 @@ fn dashboard_reference_tabs_keep_task_scope_and_empty_layouts() {
         for (level, label) in [(EventLevel::Info, "Own event"), (EventLevel::Debug, "Hidden debug")] {
             h.state_mut().workspace.events.push(11, level, "Fixture", label, Some(task));
         }
-        h.state_mut().view = 3;
+        h.state_mut().view = 4;
         h.run();
         assert!(h.query_by_label("Own event").is_some());
         assert!(h.query_by_label("Hidden debug").is_none());
@@ -1471,7 +1471,7 @@ fn dashboard_reference_tabs_keep_task_scope_and_empty_layouts() {
         let url = "https://example.invalid/logged?q=1";
         h.state_mut().workspace.issues.upsert(IssueRecord::new(task, "Own finding", IssueSeverity::Low,
             "Certain", url, None, "Own evidence", 12));
-        h.state_mut().view = 2;
+        h.state_mut().view = 3;
         h.run();
         h.get_by_label("Own finding").click();
         h.run();
@@ -1720,7 +1720,7 @@ fn task_issue_and_audit_item_panes_show_the_captured_messages() {
     ));
 
     // Issues: Burp's time and source columns, then the four detail tabs.
-    h.state_mut().view = 2;
+    h.state_mut().view = 3;
     h.run();
     assert!(h.query_by_label("10:21:24 30 Nov 2026").is_some());
     assert!(h.query_by_label("Advisory").is_none(), "no detail pane before a row is selected");
@@ -1737,7 +1737,7 @@ fn task_issue_and_audit_item_panes_show_the_captured_messages() {
     assert!(h.query_by_label(&format!("1.  {url}")).is_some());
 
     // Audit items: selecting a row opens the base request / response / insertion points pane.
-    h.state_mut().view = 1;
+    h.state_mut().view = 2;
     h.run();
     assert!(h.query_by_label("Base request").is_none());
     h.get_by_label("/shop/item.php?id=7").click();
@@ -1764,7 +1764,7 @@ fn task_issue_and_audit_item_panes_show_the_captured_messages() {
         h.get_by_label("Base request").click();
         h.run();
         h.render().unwrap().save(dir.join("audit-request.png")).unwrap();
-        h.state_mut().view = 2;
+        h.state_mut().view = 3;
         h.run();
         h.get_by_label("Advisory").click();
         h.run();
@@ -2018,7 +2018,7 @@ fn audit_items_show_live_rule_progress() {
     h.state_mut().apply_audit_item(mk("http://live.test/b", "/b", AuditStatus::Skipped, 0, vec![]));
     let scan = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan).unwrap().id;
     h.state_mut().workspace.tasks.select(scan).unwrap();
-    h.state_mut().view = 1;
+    h.state_mut().view = 2;
     h.run();
     assert!(h.query_by_label("Rules").is_some(), "Rules column header");
     assert!(h.query_by_label("Passive phases").is_none(), "hard-coded phase columns are gone");
@@ -2051,6 +2051,36 @@ fn a_scan_summary_shows_live_request_and_error_counts() {
 }
 
 #[test]
+fn the_browser_crawl_checkbox_is_on_both_configuration_tabs_and_takes_effect() {
+    const LABEL: &str =
+        "Use Gulpsuite's browser for crawl and audit (supports URL fragments # and SPAs)";
+    let mut h = harness(false, 1440.0);
+    h.get_by_label("New scan").click();
+    h.run();
+    h.state_mut().panels.scanner.launcher_tab = 1;
+    assert!(
+        h.state().panels.scanner.use_browser_for_crawl,
+        "on by default"
+    );
+    for mode in [0, 1] {
+        h.state_mut().panels.scanner.config_source_mode = mode;
+        h.run();
+        h.get_by_label(LABEL).click();
+        h.run();
+        assert!(
+            !h.state().panels.scanner.use_browser_for_crawl,
+            "mode {mode}: unticked"
+        );
+        h.get_by_label(LABEL).click();
+        h.run();
+        assert!(
+            h.state().panels.scanner.use_browser_for_crawl,
+            "mode {mode}: ticked"
+        );
+    }
+}
+
+#[test]
 fn deep_card_shows_its_real_limits_and_warns() {
     let mut h = harness(false, 1440.0);
     h.get_by_label("New scan").click();
@@ -2079,4 +2109,286 @@ fn loading_a_saved_config_with_edited_knobs_honours_them() {
     // Matching the tier default keeps the plain tier.
     p.apply_saved_profile(&SavedProfile { name: "y".into(), tier: 2, strength: 2, threshold: 1 });
     assert_eq!(p.preset_name(), "Balanced");
+}
+
+#[test]
+fn login_step_offers_five_modes() {
+    use gulpsuite::ui::panels::scanner::{draw_launcher_step_app_login, LoginMode};
+    let ctx = eframe::egui::Context::default();
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(900.0, 700.0))
+        .build_ui_state(|ui, app: &mut App| draw_launcher_step_app_login(app, ui), App::with_context(&ctx));
+    h.run();
+    for label in [
+        "No login",
+        "Use the browser's current session",
+        "Username and password",
+        "Recorded login",
+        "Headers or token",
+    ] {
+        assert!(h.query_by_label(label).is_some(), "launcher offers {label:?}");
+    }
+    // The session check only matters once there is a login to check.
+    assert!(h.query_by_label("Session check").is_none());
+    h.state_mut().panels.scanner.login_mode = LoginMode::CurrentSession;
+    h.run();
+    assert!(h.query_by_label("Session check").is_some());
+    assert!(h.query_by_label("Automatic").is_some());
+    assert!(h.query_by_label("Use this check").is_some());
+    h.state_mut().panels.scanner.session_check_manual = true;
+    h.run();
+    assert!(h.query_by_label("Regex").is_some());
+}
+
+#[test]
+fn static_headers_build_static_method() {
+    use gulpsuite::scanner::session::LoginMethod;
+    use gulpsuite::ui::panels::scanner::LoginMode;
+    let mut h = harness(false, 1440.0);
+    let panel = &mut h.state_mut().panels.scanner;
+    panel.login_mode = LoginMode::StaticHeaders;
+    panel.static_headers = "Authorization: Bearer abc:def\n\nX-Api-Key:  k1 \nnot a header".into();
+    match panel.login_method(&[]) {
+        LoginMethod::StaticHeaders(headers) => assert_eq!(
+            headers,
+            vec![
+                ("Authorization".to_string(), "Bearer abc:def".to_string()),
+                ("X-Api-Key".to_string(), "k1".to_string()),
+            ]
+        ),
+        _ => panic!("static headers mode builds the static headers method"),
+    }
+}
+
+#[test]
+fn lost_session_shows_banner_and_resume() {
+    use gulpsuite::scanner::session::SessionState;
+    let mut h = harness(false, 1440.0);
+    let scan = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan).unwrap().id;
+    h.state_mut().workspace.tasks.select(scan).unwrap();
+    h.state_mut().panels.scanner.session_task = Some(scan);
+    h.run();
+    assert!(
+        h.query_by_label("Session lost. Log in again in the browser, then resume.").is_none(),
+        "no banner while the session is fine"
+    );
+    assert!(h.query_by_label("Not used").is_some(), "the Summary says the session is not used");
+
+    h.state_mut().panels.scanner.session_state = SessionState::Lost;
+    h.state().panels.scanner.pause_gate.pause();
+    h.run();
+    assert!(h.query_by_label("Session lost. Log in again in the browser, then resume.").is_some());
+    assert!(h.query_by_label("Lost (paused)").is_some());
+    h.get_by_label("Resume").click();
+    h.run();
+    assert!(!h.state().panels.scanner.pause_gate.is_paused(), "Resume un-pauses the gate");
+
+    h.state_mut().panels.scanner.session_state = SessionState::LoggedIn;
+    h.run();
+    assert!(h.query_by_label("Logged in").is_some());
+    h.state_mut().panels.scanner.login_error = Some("no login form".into());
+    h.run();
+    assert!(h.query_by_label("Login failed: no login form").is_some(), "the login failure stays on the Summary");
+}
+
+/// A session whose last login stored a target, so `renew()` can succeed (static headers need no
+/// network), or never logged in, so `renew()` fails.
+fn lost_scan(h: &mut Harness<'_, App>, logged_in_once: bool) -> TaskId {
+    use gulpsuite::scanner::session::{LoginMethod, ScanSession, SessionState};
+    let scan = h.state_mut().workspace.tasks.create(TaskKind::Scan, "5. Scan of live.test", "live.test", 3);
+    h.state_mut().workspace.tasks.start(scan).unwrap();
+    h.state_mut().workspace.tasks.pause(scan).unwrap();
+    let gate = h.state().panels.scanner.pause_gate.clone();
+    let proxy = (*h.state().proxy).clone();
+    let session = std::sync::Arc::new(ScanSession::new(
+        proxy,
+        LoginMethod::StaticHeaders(vec![("X-Token".into(), "t".into())]),
+        gate.clone(),
+    ));
+    if logged_in_once {
+        let scope = gulpsuite::scanner::Scope::for_host("a.test");
+        h.state().runtime_handle().block_on(session.login(&scope, &[])).unwrap();
+    }
+    let panel = &mut h.state_mut().panels.scanner;
+    panel.session = Some(session);
+    panel.session_task = Some(scan);
+    panel.session_state = SessionState::Lost;
+    // A live scan: its update channel is open (the sender is kept alive by leaking it).
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::mem::forget(tx);
+    panel.running = true;
+    h.state_mut().scanner_updates = Some(rx);
+    gate.pause();
+    h.state_mut().workspace.tasks.select(scan).unwrap();
+    scan
+}
+
+fn wait_until(h: &mut Harness<'_, App>, mut done: impl FnMut(&App) -> bool) -> bool {
+    for _ in 0..100 {
+        h.run_steps(3);
+        if done(h.state()) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn toolbar_resume_renews_the_session_before_the_gate_opens() {
+    // The command every Resume control sends, not just the banner button.
+    use gulpsuite::ui::panels::dashboard::{apply_command, DashboardCommand};
+    let mut h = harness(false, 1440.0);
+    let scan = lost_scan(&mut h, false);
+    apply_command(h.state_mut(), DashboardCommand::Resume(scan));
+    h.run_steps(3);
+    // The scan never logged in, so renewing fails: it stays paused and says why.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    h.run_steps(3);
+    let panel = &h.state().panels.scanner;
+    assert!(panel.pause_gate.is_paused(), "a failed renewal keeps the scan paused");
+    assert_eq!(panel.session_state, gulpsuite::scanner::session::SessionState::Lost);
+    assert!(h.query_by_label_contains("Lost (paused): the scan never logged in").is_some());
+    assert!(h.query_by_label_contains("Could not log in again").is_some());
+}
+
+#[test]
+fn resume_opens_the_gate_once_the_session_is_renewed() {
+    use gulpsuite::ui::panels::dashboard::{apply_command, DashboardCommand};
+    let mut h = harness(false, 1440.0);
+    let scan = lost_scan(&mut h, true);
+    apply_command(h.state_mut(), DashboardCommand::Resume(scan));
+    assert!(wait_until(&mut h, |app| !app.panels.scanner.pause_gate.is_paused()));
+}
+
+#[test]
+fn only_the_scan_that_owns_the_session_shows_it() {
+    use gulpsuite::scanner::session::SessionState;
+    let mut h = harness(false, 1440.0);
+    let owner = lost_scan(&mut h, true);
+    let other = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan && t.id != owner).unwrap().id;
+    let banner = "Session lost. Log in again in the browser, then resume.";
+    h.state_mut().workspace.tasks.select(other).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label(banner).is_none(), "another scan task shows no banner");
+    assert!(h.query_by_label("Session:").is_none(), "nor a Session row");
+    h.state_mut().workspace.tasks.select(owner).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label(banner).is_some());
+
+    // The scan finishes: no banner, no live session.
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.state_mut().scanner_updates = Some(rx);
+    tx.send(gulpsuite::ui::panels::scanner::ScanUpdate::Done { findings: vec![], pages: vec![] }).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().panels.scanner.session_state, SessionState::NotUsed);
+    assert!(h.state().panels.scanner.session.is_none());
+    assert!(h.query_by_label(banner).is_none());
+}
+
+fn crawl_item(
+    url: &str,
+    found_by: gulpsuite::ui::panels::scanner::FoundBy,
+    status: Option<u16>,
+    requests: usize,
+) -> gulpsuite::ui::panels::scanner::CrawlItem {
+    gulpsuite::ui::panels::scanner::CrawlItem {
+        url: url.into(),
+        method: "GET".into(),
+        found_by,
+        depth: 1,
+        status,
+        requests,
+    }
+}
+
+#[test]
+fn crawl_paths_tab_sits_between_summary_and_audit_items() {
+    let views = gulpsuite::ui::app::TOOL_VIEWS[gulpsuite::ui::app::SUITE];
+    assert_eq!(&views[..3], &["Summary", "Crawl paths", "Audit items"]);
+    let mut h = harness(false, 1440.0);
+    let scan = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan).unwrap().id;
+    h.state_mut().workspace.tasks.select(scan).unwrap();
+    h.run();
+    // The tab strip is painted text over unlabeled click areas, so neither a label query nor a
+    // click by label reaches it: select the tab by index and check its table appears.
+    h.state_mut().view = 1;
+    h.run();
+    for column in ["URL", "Found by", "Method", "Depth", "Status", "Requests"] {
+        assert!(h.query_by_label(column).is_some(), "column {column}");
+    }
+}
+
+#[test]
+fn crawl_items_render_found_by_labels() {
+    use gulpsuite::ui::panels::scanner::FoundBy;
+    let mut h = harness(false, 1440.0);
+    let kinds = [
+        FoundBy::Link,
+        FoundBy::Click("Sign in".into()),
+        FoundBy::Form,
+        FoundBy::Xhr,
+        FoundBy::Fetch,
+        FoundBy::Redirect,
+        FoundBy::Sitemap,
+        FoundBy::Robots,
+    ];
+    for (i, kind) in kinds.into_iter().enumerate() {
+        h.state_mut().apply_crawl_item(crawl_item(&format!("http://c.test/{i}"), kind, Some(200), 1));
+    }
+    let scan = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan).unwrap().id;
+    h.state_mut().workspace.tasks.select(scan).unwrap();
+    h.state_mut().view = 1;
+    h.run();
+    for label in [
+        "link", "click \"Sign in\"", "form", "XHR", "fetch", "redirect", "sitemap", "robots",
+    ] {
+        assert!(h.query_by_label(label).is_some(), "found-by label {label}");
+    }
+}
+
+#[test]
+fn repeated_url_updates_its_row() {
+    use gulpsuite::ui::panels::scanner::FoundBy;
+    let mut h = harness(false, 1440.0);
+    h.state_mut().apply_crawl_item(crawl_item("http://c.test/a", FoundBy::Link, None, 1));
+    h.state_mut().apply_crawl_item(crawl_item("http://c.test/b", FoundBy::Link, Some(200), 1));
+    h.state_mut().apply_crawl_item(crawl_item("http://c.test/a", FoundBy::Xhr, Some(404), 7));
+    let mut deeper = crawl_item("http://c.test/a", FoundBy::Form, None, 8);
+    deeper.depth = 5;
+    h.state_mut().apply_crawl_item(deeper);
+    let items = &h.state().panels.scanner.crawl_items;
+    assert_eq!(items.len(), 2);
+    // Status and requests follow the latest sighting; how and how deep it was first found stay.
+    assert_eq!((items[0].status, items[0].requests), (Some(404), 8));
+    assert_eq!(items[0].found_by, FoundBy::Link);
+    assert_eq!(items[0].depth, 1);
+    let scan = h.state().workspace.tasks.iter().find(|t| t.kind == TaskKind::Scan).unwrap().id;
+    h.state_mut().workspace.tasks.select(scan).unwrap();
+    h.state_mut().view = 1;
+    h.run();
+    assert!(h.query_by_label("404").is_some());
+    assert_eq!(h.query_all_by_label("http://c.test/a").count(), 1);
+}
+
+#[test]
+fn starting_a_scan_stops_the_one_before_and_quitting_stops_the_last() {
+    // Port 9 (discard) refuses the connection, so each scan ends on its own quickly.
+    let mut h = harness(false, 1440.0);
+    let first = h.state().panels.scanner.pause_gate.clone();
+    h.state_mut().scan_url("http://127.0.0.1:9/", false);
+    let second = h.state().panels.scanner.pause_gate.clone();
+    assert!(
+        first.is_stopped(),
+        "the scan the panel followed before was left running"
+    );
+    assert!(!second.is_stopped(), "the new scan was stopped");
+    h.state_mut().scan_url("http://127.0.0.1:9/", false);
+    let third = h.state().panels.scanner.pause_gate.clone();
+    assert!(second.is_stopped(), "the second scan was left running");
+    // Quitting the app stops the running scan, and does not hang when no browser is running.
+    let started = std::time::Instant::now();
+    eframe::App::on_exit(h.state_mut(), None);
+    assert!(third.is_stopped(), "quitting left the scan running");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }

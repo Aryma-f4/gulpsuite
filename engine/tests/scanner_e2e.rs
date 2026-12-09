@@ -10,6 +10,7 @@ use gulpsuite::proxy::Proxy;
 use gulpsuite::scanner::active::{self, InjectionPoint};
 use gulpsuite::scanner::crawler;
 use gulpsuite::scanner::http::parse_response;
+use gulpsuite::scanner::session::{LoginMethod, ScanSession};
 use gulpsuite::scanner::{Coverage, Scope, Severity, passive};
 
 /// Per-request counter for the `/dynamic` endpoint, so its body changes every time.
@@ -398,9 +399,15 @@ async fn audit_one_rule(
 ) -> gulpsuite::scanner::AddressAudit {
     let profile = gulpsuite::scanner::profile::ScanProfile::for_tier(tier);
     let gate = gulpsuite::scanner::pause::PauseGate::new();
+    let session = Arc::new(ScanSession::new(
+        proxy.clone(),
+        LoginMethod::None,
+        gate.clone(),
+    ));
     let (tx, _rx) = std::sync::mpsc::channel();
     let ctx = gulpsuite::scanner::AuditCtx {
         proxy,
+        session: &session,
         pause_gate: &gate,
         concurrency: 4,
         delay_ms: 0,
@@ -551,7 +558,11 @@ async fn the_crawler_walks_links_and_stays_in_scope() {
     let coverage: Coverage = crawler::crawl(
         &format!("http://127.0.0.1:{port}/"),
         &scope,
-        &proxy,
+        &ScanSession::new(
+            proxy.clone(),
+            LoginMethod::None,
+            gulpsuite::scanner::pause::PauseGate::new(),
+        ),
         &move |event| {
             if let crawler::Progress::Skipped { url, .. } = event {
                 watcher.lock().unwrap().push(url);
@@ -569,6 +580,116 @@ async fn the_crawler_walks_links_and_stays_in_scope() {
         "an off-site link must never be fetched: {urls:?}"
     );
     assert!(coverage.requests_made >= 2);
+}
+
+#[tokio::test]
+async fn crawler_does_not_follow_logout_links() {
+    let requested = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = requested.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            let log = log.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = socket.read(&mut buf).await else { return };
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let target = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/").to_string();
+                log.lock().unwrap().push(target.clone());
+                let body = if target == "/" {
+                    "<a href=\"/logout\">x</a><a href=\"/bye\"><b>Sign out</b></a><a href=\"/page\">in</a>"
+                } else {
+                    "<p>page</p>"
+                };
+                let _ = socket.write_all(http(200, "text/html", body).as_bytes()).await;
+            });
+        }
+    });
+
+    let (proxy, _events) = Proxy::new();
+    let skipped = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let watcher = skipped.clone();
+    crawler::crawl(
+        &format!("http://127.0.0.1:{port}/"),
+        &Scope::for_host("127.0.0.1"),
+        &ScanSession::new(
+            proxy.clone(),
+            LoginMethod::None,
+            gulpsuite::scanner::pause::PauseGate::new(),
+        ),
+        &move |event| {
+            if let crawler::Progress::Skipped { url, reason } = event {
+                watcher.lock().unwrap().push((url, reason));
+            }
+        },
+        &gulpsuite::scanner::pause::PauseGate::new(),
+    )
+    .await;
+
+    let requested = requested.lock().unwrap().clone();
+    assert!(requested.iter().any(|t| t == "/page"), "{requested:?}");
+    assert!(!requested.iter().any(|t| t == "/logout" || t == "/bye"), "{requested:?}");
+    let skipped = skipped.lock().unwrap();
+    assert!(skipped.iter().any(|(u, r)| u.ends_with("/logout") && *r == "logout"));
+    assert!(skipped.iter().any(|(u, r)| u.ends_with("/bye") && *r == "logout"));
+}
+
+#[tokio::test]
+async fn redirects_and_forms_to_logout_are_never_requested_and_reported_once() {
+    let requested = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = requested.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            let log = log.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = socket.read(&mut buf).await else { return };
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let target = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/").to_string();
+                log.lock().unwrap().push(target.clone());
+                let response = match target.as_str() {
+                    "/" => http(200, "text/html", "<a href=\"/hop\">a</a><a href=\"/p2\">b</a><form action=\"/logout\"><input name=\"a\"></form>"),
+                    "/hop" => "HTTP/1.1 302 Found\r\nLocation: /logout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    "/p2" => http(200, "text/html", "<a href=\"/logout\">x</a>"),
+                    _ => http(200, "text/html", "<p>ok</p>"),
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let (proxy, _events) = Proxy::new();
+    let skipped = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let watcher = skipped.clone();
+    crawler::crawl(
+        &format!("http://127.0.0.1:{port}/"),
+        &Scope::for_host("127.0.0.1"),
+        &ScanSession::new(
+            proxy.clone(),
+            LoginMethod::None,
+            gulpsuite::scanner::pause::PauseGate::new(),
+        ),
+        &move |event| {
+            if let crawler::Progress::Skipped { url, reason } = event {
+                watcher.lock().unwrap().push((url, reason));
+            }
+        },
+        &gulpsuite::scanner::pause::PauseGate::new(),
+    )
+    .await;
+
+    let requested = requested.lock().unwrap().clone();
+    assert!(requested.iter().any(|t| t == "/hop"), "{requested:?}");
+    assert!(!requested.iter().any(|t| t.starts_with("/logout")), "{requested:?}");
+    let logouts = skipped.lock().unwrap().iter().filter(|(_, r)| *r == "logout").count();
+    assert_eq!(logouts, 1, "{:?}", skipped.lock().unwrap());
 }
 
 #[tokio::test]
@@ -679,6 +800,115 @@ async fn escaped_storage_produces_no_persistent_xss_finding() {
         persistent.iter().map(|f| &f.name).collect::<Vec<_>>()
     );
 }
+
+#[tokio::test]
+async fn a_cookie_set_on_first_visit_is_sent_on_later_requests() {
+    // `/` sets `visited=1`; `/next` reflects `q` only to a visitor that carries the cookie, and
+    // shows a constant page to anyone else.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 16384];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let target = request
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                let visited = request.lines().any(|line| {
+                    line.to_ascii_lowercase().starts_with("cookie:") && line.contains("visited=1")
+                });
+                let response = if target.starts_with("/next") {
+                    if visited {
+                        let q = percent_decode(target.split("q=").nth(1).unwrap_or(""));
+                        http(200, "text/html", &format!("<div>you said {q}</div>"))
+                    } else {
+                        http(200, "text/html", "<p>start at the home page</p>")
+                    }
+                } else {
+                    let body = "<a href=\"/next?q=hello\">next</a>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nSet-Cookie: visited=1; Path=/\r\nContent-Type: text/html\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let (proxy, _events) = Proxy::new();
+    let gate = gulpsuite::scanner::pause::PauseGate::new();
+    let session = Arc::new(ScanSession::new(
+        proxy.clone(),
+        LoginMethod::None,
+        gate.clone(),
+    ));
+    let coverage = crawler::crawl(
+        &format!("http://127.0.0.1:{port}/"),
+        &Scope::for_host("127.0.0.1"),
+        &session,
+        &|_| {},
+        &gate,
+    )
+    .await;
+    let next = coverage
+        .pages
+        .iter()
+        .map(|(url, _)| url.clone())
+        .find(|url| url.contains("/next"))
+        .expect("the crawl reaches /next");
+
+    let profile = gulpsuite::scanner::profile::ScanProfile::for_tier(
+        gulpsuite::scanner::profile::Tier::Balanced,
+    );
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let ctx = gulpsuite::scanner::AuditCtx {
+        proxy: &proxy,
+        session: &session,
+        pause_gate: &gate,
+        concurrency: 4,
+        delay_ms: 0,
+        tx: &tx,
+        markers: None,
+    };
+    let audit = gulpsuite::scanner::audit_one_address(
+        &ctx,
+        &next,
+        &profile,
+        &[active::cross_site_scripting()],
+    )
+    .await;
+
+    assert!(
+        audit
+            .findings
+            .iter()
+            .any(|f| f.name == "Cross-site scripting (reflected)" && f.url.contains("/next")),
+        "the cookie from the first visit must reach /next, got {:?}",
+        audit
+            .findings
+            .iter()
+            .map(|f| (&f.name, &f.url))
+            .collect::<Vec<_>>()
+    );
+}
+
 /// An origin that counts every request it receives.
 async fn start_counting_origin() -> (u16, Arc<std::sync::atomic::AtomicU64>) {
     let hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -738,7 +968,15 @@ async fn a_paused_crawl_fetches_nothing() {
     let scope = Scope::for_host("127.0.0.1");
     let g = gate.clone();
     let task = tokio::spawn(async move {
-        crawler::crawl(&format!("http://127.0.0.1:{port}/"), &scope, &proxy, &|_| {}, &g).await
+        let session = ScanSession::new(proxy, LoginMethod::None, g.clone());
+        crawler::crawl(
+            &format!("http://127.0.0.1:{port}/"),
+            &scope,
+            &session,
+            &|_| {},
+            &g,
+        )
+        .await
     });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(hits.load(Ordering::SeqCst), 0, "a paused crawl must fetch nothing");

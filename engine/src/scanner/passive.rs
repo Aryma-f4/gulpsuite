@@ -1061,11 +1061,11 @@ mod tests {
         findings.iter().find(|f| f.name.contains(needle))
     }
 
-    // GitHub issue #5 (@pentest551): ZAP-style scanners rate missing security headers as serious
+    // GitHub issue #5 (@pentest551): some scanners rate missing security headers as serious
     // issues and flood reports with them. Gulpsuite follows Burp: informational, except HSTS.
 
     #[test]
-    fn missing_header_severities_follow_burp_not_zap() {
+    fn missing_header_severities_follow_burp() {
         let findings = scan("https://a.test/", "HTTP/1.1 200 OK\r\n\r\nhello");
         let severity = |header: &str| {
             named(&findings, &format!("Missing {header}"))

@@ -1,5 +1,6 @@
 import hashlib
 import importlib.util
+import json
 import tempfile
 import unittest
 import zipfile
@@ -28,6 +29,34 @@ class ChromiumTests(unittest.TestCase):
                  'sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
                  'executable': 'chrome', 'notices': ['LICENSE']}
         return archive, entry
+
+    def test_credits_render_keeps_the_sandbox_and_falls_back_when_it_fails(self):
+        from unittest import mock
+        module = self.module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive, entry = self.fixture(root)
+            destination = root / 'staging'
+            module.stage_archive(archive, entry, destination)
+            manifest = destination / 'resources/chromium-manifest.json'
+            staged = json.loads(manifest.read_text())
+            text = 'Redistribution and use are permitted. upstream notice\n' * 200
+            staged['notice_files'] = {'CHROMIUM-LICENSE': {
+                'text': text, 'sha256': hashlib.sha256(text.encode()).hexdigest(),
+                'url': 'https://chromium.googlesource.com/chromium/src/+/' + 'a' * 40 + '/LICENSE?format=TEXT'}}
+            manifest.write_text(json.dumps(staged))
+            calls = []
+
+            def failed_render(args, **kwargs):
+                calls.append(args)
+                return mock.Mock(returncode=1, stdout=b'')
+
+            with mock.patch.object(module.subprocess, 'run', side_effect=failed_render):
+                module.render_credits(destination, 'linux-x64')
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn('--no-sandbox', calls[0])
+            credits = (destination / 'resources/chromium/THIRD-PARTY-CREDITS.html').read_text()
+            self.assertIn('upstream notice', credits)
 
     def test_stages_browser_and_manifest_in_spaced_path(self):
         module = self.module()

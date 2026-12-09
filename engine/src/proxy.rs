@@ -457,6 +457,45 @@ impl ResponseModRules {
 #[derive(Clone)]
 pub struct Proxy {
     inner: Arc<Inner>,
+    /// On connections from a scan's own listener, the scan's scope. Intercept never holds them,
+    /// the user's cookie jar is neither sent nor changed, and the proxy refuses anything the
+    /// scope refuses.
+    scan: Option<Arc<crate::scanner::Scope>>,
+}
+
+/// The answer to a scan's request that leaves its scope or reads as a logout.
+const SCAN_REFUSED: &[u8] =
+    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// A listener a scan starts for its browser crawl. It shares the proxy's CA, history and
+/// options but never holds traffic in Intercept, keeps out of the user's cookie jar and refuses
+/// what the scan's scope refuses. Stopping or dropping it closes the listener and
+/// every connection it accepted.
+pub struct ScanListener {
+    port: u16,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ScanListener {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Closes the listener and its connections, and waits until they are gone.
+    pub async fn stop(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for ScanListener {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl Proxy {
@@ -492,6 +531,7 @@ impl Proxy {
                     auto_passthrough_on_error: AtomicBool::new(false),
                     response_mod: std::sync::RwLock::new(ResponseModRules::default()),
                 }),
+                scan: None,
             },
             rx,
         )
@@ -661,7 +701,7 @@ impl Proxy {
                 }
                 match accept {
                     Ok((stream, _)) => {
-                        let proxy = Proxy { inner: inner.clone() };
+                        let proxy = Proxy { inner: inner.clone(), scan: None };
                         tokio::spawn(async move { proxy.handle(stream).await });
                     }
                     Err(_) => return,
@@ -671,6 +711,61 @@ impl Proxy {
         *self.inner.task.lock().await = Some(handle);
         self.emit(Event::Listening { port: bound });
         Ok(bound)
+    }
+
+    /// Starts a listener of the scan's own on loopback, on an ephemeral port. Its traffic goes
+    /// through this proxy (same CA, history and options) but Intercept never holds it, the
+    /// user's cookie jar is neither sent nor changed, and a request `scope` refuses, or one to a
+    /// logout URL, is answered `403` without reaching the network.
+    pub async fn start_scan_listener(
+        &self,
+        scope: crate::scanner::Scope,
+    ) -> io::Result<ScanListener> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let inner = self.inner.clone();
+        let scope = Arc::new(scope);
+        let task = tokio::spawn(async move {
+            // Connections live in the set, so aborting this task closes them too.
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accept = listener.accept() => match accept {
+                        Ok((stream, _)) => {
+                            let proxy = Proxy { inner: inner.clone(), scan: Some(scope.clone()) };
+                            connections.spawn(async move { proxy.handle(stream).await });
+                        }
+                        Err(_) => return,
+                    },
+                    Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                }
+            }
+        });
+        Ok(ScanListener { port, task: Some(task) })
+    }
+
+    /// True when this connection's traffic may be held by Intercept.
+    fn intercepts(&self) -> bool {
+        self.scan.is_none() && self.inner.intercept.load(Ordering::SeqCst)
+    }
+
+    /// Whether this connection may send a request to `url`: always on the operator's listener;
+    /// on a scan's, only inside the scan's scope and never to a logout URL.
+    fn scan_allows(&self, url: &str) -> bool {
+        self.scan
+            .as_ref()
+            .is_none_or(|scope| scope.allows(url) && !crate::scanner::session::is_logout_url(url))
+    }
+
+    /// Learns the cookies a response sets. A scan's traffic leaves the user's jar alone.
+    fn learn_cookies(&self, host: &str, response: &str) {
+        if self.scan.is_some() {
+            return;
+        }
+        for cookie in crate::cookies::parse_set_cookie_headers(response) {
+            self.inner.cookies.store(host, &cookie);
+        }
+        self.inner.cookies.evict_expired();
     }
 
     /// The port currently bound, if the listener is running.
@@ -746,8 +841,12 @@ impl Proxy {
         }
     }
 
-    /// Adds a `Cookie` header when the request lacks one and the jar has something to send.
+    /// Adds a `Cookie` header when the request lacks one and the jar has something to send. A
+    /// scan's traffic carries only the cookies of the scan's own session.
     fn apply_cookies(&self, head: String, host: &str, port: u16) -> String {
+        if self.scan.is_some() {
+            return head;
+        }
         if head.to_lowercase().contains("\ncookie:") || head.to_lowercase().starts_with("cookie:") {
             return head;
         }
@@ -1115,6 +1214,15 @@ impl Proxy {
 
         if method.eq_ignore_ascii_case("CONNECT") {
             let (connect_host, _) = split_authority(&target);
+            // A scan's tunnel names only a host; the requests inside it are checked in full.
+            if self
+                .scan
+                .as_ref()
+                .is_some_and(|scope| !scope.allows_host(&connect_host))
+            {
+                let _ = stream.write_all(SCAN_REFUSED).await;
+                return;
+            }
             if self.inner.intercept_tls.load(Ordering::SeqCst)
                 && !self.is_tls_passthrough(&connect_host)
             {
@@ -1172,7 +1280,7 @@ impl Proxy {
             return None;
         }
         let mut held_body: Option<Vec<u8>> = None;
-        if self.inner.intercept.load(Ordering::SeqCst) {
+        if self.intercepts() {
             if let Some(length) = content_length(&head) {
                 if length <= MAX_HELD_BODY {
                     let mut buffer = vec![0u8; length];
@@ -1189,7 +1297,7 @@ impl Proxy {
             let id = self.inner.next_held.fetch_add(1, Ordering::SeqCst);
             let queued = {
             let mut held = self.inner.held.lock().unwrap_or_else(|error| error.into_inner());
-            if self.inner.intercept.load(Ordering::SeqCst) {
+            if self.intercepts() {
             held.insert(
                 id,
                 Held {
@@ -1270,6 +1378,12 @@ impl Proxy {
                 return None;
             }
         };
+        // Checked on the request as it would go out, after any rule has rewritten it.
+        if !self.scan_allows(&target_address) {
+            let _ = client.write_all(SCAN_REFUSED).await;
+            let _ = client.shutdown().await;
+            return None;
+        }
         let service = match crate::http_target::HttpTarget::parse(&target_address) {
             Ok(service) => service,
             Err(error) => { self.emit(Event::Error(error)); return None; }
@@ -1286,7 +1400,7 @@ impl Proxy {
         let bodyless = held_body.is_none()
             && !content_length(&head).is_some_and(|length| length > 0)
             && !header_has_token(&head, "transfer-encoding", "chunked");
-        let hold_responses = self.inner.intercept.load(Ordering::SeqCst) && self.inner.intercept_response.load(Ordering::SeqCst);
+        let hold_responses = self.intercepts() && self.inner.intercept_response.load(Ordering::SeqCst);
         let key = (up_host.clone(), up_port, up_secure);
         let kept = kept.filter(|conn| conn.key == key && bodyless && !hold_responses && !crate::ws::is_upgrade(&head));
         let mut reused = kept.is_some();
@@ -1427,7 +1541,7 @@ impl Proxy {
                     let id = self.inner.next_held.fetch_add(1, Ordering::SeqCst);
                     let queued = {
                     let mut held = self.inner.held.lock().unwrap_or_else(|error| error.into_inner());
-                    if self.inner.intercept.load(Ordering::SeqCst) && self.inner.intercept_response.load(Ordering::SeqCst) {
+                    if self.intercepts() && self.inner.intercept_response.load(Ordering::SeqCst) {
                     held.insert(
                         id,
                         Held {
@@ -1503,10 +1617,7 @@ impl Proxy {
             let _ = client.flush().await;
             let _ = client.shutdown().await;
             let response = self.apply_response_mod_rules(&decode_http_response_for_display(&head_text, &captured, false));
-            for cookie in crate::cookies::parse_set_cookie_headers(&response) {
-                self.inner.cookies.store(&host, &cookie);
-            }
-            self.inner.cookies.evict_expired();
+            self.learn_cookies(&host, &response);
             self.emit(Event::Tx {
                 method: method.to_string(),
                 target: target.to_string(),
@@ -1570,10 +1681,7 @@ impl Proxy {
         }
 
         let response = self.apply_response_mod_rules(&decode_http_response_for_display(&response_head, &captured, false));
-        for cookie in crate::cookies::parse_set_cookie_headers(&response) {
-            self.inner.cookies.store(&host, &cookie);
-        }
-        self.inner.cookies.evict_expired();
+        self.learn_cookies(&host, &response);
         self.emit(Event::Tx {
             method: method.to_string(),
             target: target.to_string(),

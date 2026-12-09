@@ -22,7 +22,7 @@ pub struct Cookie {
 
 impl Cookie {
     /// Domain match per RFC 6265: exact, or a suffix on a label boundary.
-    fn domain_matches(cookie_domain: &str, host: &str) -> bool {
+    pub fn domain_matches(cookie_domain: &str, host: &str) -> bool {
         let cookie_domain = cookie_domain.trim_start_matches('.').to_lowercase();
         let host = host.to_lowercase();
         if cookie_domain == host {

@@ -11,11 +11,14 @@
 pub mod active;
 pub mod crawler;
 pub mod http;
+pub mod js_crawl;
+pub mod login_form;
 pub mod nuclei;
 pub mod passive;
 pub mod pause;
 pub mod profile;
 pub mod retirejs_data;
+pub mod session;
 
 use std::collections::BTreeMap;
 
@@ -165,8 +168,23 @@ impl Scope {
         let Some((host, path)) = split(url) else {
             return false;
         };
-        let host = host.to_ascii_lowercase();
+        if !self.allows_host(&host) {
+            return false;
+        }
+        // Exclusions are checked before the path includes, so an exclude always beats an include.
+        if self.excluded_path_prefixes.iter().any(|prefix| path.starts_with(prefix)) {
+            return false;
+        }
+        if self.path_prefixes.is_empty() {
+            return true;
+        }
+        self.path_prefixes.iter().any(|prefix| path.starts_with(prefix))
+    }
 
+    /// True when the host is inside the scope, whatever the path: the check for something that
+    /// names only a host, such as a proxy `CONNECT`.
+    pub fn allows_host(&self, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
         let host_ok = if self.hosts.is_empty() {
             true
         } else if self.include_subdomains {
@@ -176,20 +194,8 @@ impl Scope {
         } else {
             self.hosts.iter().any(|allowed| host == *allowed)
         };
-        if !host_ok {
-            return false;
-        }
-        // Exclusions are checked before the path includes, so an exclude always beats an include.
-        if self.excluded_hosts.iter().any(|denied| host_matches(&host, denied)) {
-            return false;
-        }
-        if self.excluded_path_prefixes.iter().any(|prefix| path.starts_with(prefix)) {
-            return false;
-        }
-        if self.path_prefixes.is_empty() {
-            return true;
-        }
-        self.path_prefixes.iter().any(|prefix| path.starts_with(prefix))
+        // An excluded host always wins over an included one.
+        host_ok && !self.excluded_hosts.iter().any(|denied| host_matches(&host, denied))
     }
 
     /// Builds a scope from the Target panel's two free-text fields.
@@ -276,6 +282,9 @@ struct ProbeOut {
 /// concurrency and delay to apply, and the channel to report progress on.
 pub struct AuditCtx<'a> {
     pub proxy: &'a crate::proxy::Proxy,
+    /// Every audit request goes through the scan session (its cookie jar and session check). An
+    /// `Arc` because probes run on spawned tasks.
+    pub session: &'a std::sync::Arc<crate::scanner::session::ScanSession>,
     pub pause_gate: &'a crate::scanner::pause::PauseGate,
     pub concurrency: usize,
     pub delay_ms: u64,
@@ -352,14 +361,85 @@ pub async fn audit_address_insertion_points(
     prior_requests: u64,
     prior_errors: u64,
 ) -> AddressAudit {
-    use crate::ui::panels::scanner::{AuditStatus, RuleOutcome, RuleResult, ScanUpdate};
+    let points = page_points(ctx.session, url, &baseline.body, profile);
+    audit_points(
+        ctx,
+        url,
+        baseline,
+        points,
+        profile,
+        checks,
+        prior_requests,
+        prior_errors,
+    )
+    .await
+}
 
-    let rules_total = checks.len();
-    let mut points =
-        crate::scanner::crawler::injection_points(url, &baseline.body, &profile.insertion_points);
+/// The insertion points a page offers (see [`crawler::injection_points`]), without the session's
+/// own (its cookies, anti-forgery fields, the login form), capped at the profile's per-page limit.
+pub fn page_points(
+    session: &crate::scanner::session::ScanSession,
+    url: &str,
+    body: &str,
+    profile: &crate::scanner::profile::ScanProfile,
+) -> Vec<crate::scanner::active::InjectionPoint> {
+    let points = crawler::injection_points(url, body, &profile.insertion_points);
+    session_safe_points(session, points, profile)
+}
+
+/// `points` without the session's own (never fuzz its cookies, anti-forgery fields or the login
+/// form), capped at the profile's per-page limit.
+pub fn session_safe_points(
+    session: &crate::scanner::session::ScanSession,
+    points: Vec<crate::scanner::active::InjectionPoint>,
+    profile: &crate::scanner::profile::ScanProfile,
+) -> Vec<crate::scanner::active::InjectionPoint> {
+    let mut points = crate::scanner::session::filter_session_points(
+        points,
+        &session.session_cookie_names(),
+        &session.login_targets(),
+        &session.login_fields(),
+    );
     if let Some(cap) = profile.max_points_per_page {
         points.truncate(cap);
     }
+    points
+}
+
+/// What makes two insertion points the same probe target: how the value travels, the verb, the
+/// URL without its query, and the parameter name. Other parameters' values do not count.
+pub fn point_key(point: &crate::scanner::active::InjectionPoint) -> String {
+    use crate::scanner::active::InjectionMethod;
+    let verb = point.http_method.as_deref().unwrap_or(match point.method {
+        InjectionMethod::Form | InjectionMethod::JsonField => "POST",
+        _ => "GET",
+    });
+    let url = point.url.split(['?', '#']).next().unwrap_or_default();
+    format!(
+        "{:?} {} {url} {}",
+        point.method,
+        verb.to_ascii_uppercase(),
+        point.name
+    )
+}
+
+/// As [`audit_address_insertion_points`], with the insertion points given: the scan uses it for
+/// the requests the browser crawl recorded, whose points come from the request rather than from
+/// a page.
+#[allow(clippy::too_many_arguments)]
+pub async fn audit_points(
+    ctx: &AuditCtx<'_>,
+    url: &str,
+    baseline: &crate::scanner::http::Response,
+    points: Vec<crate::scanner::active::InjectionPoint>,
+    profile: &crate::scanner::profile::ScanProfile,
+    checks: &[crate::scanner::active::Check],
+    prior_requests: u64,
+    prior_errors: u64,
+) -> AddressAudit {
+    use crate::ui::panels::scanner::{AuditStatus, RuleOutcome, RuleResult, ScanUpdate};
+
+    let rules_total = checks.len();
     let insertion_points = points.len();
 
     let mut requests = prior_requests;
@@ -391,6 +471,10 @@ pub async fn audit_address_insertion_points(
     let mut baseline_attempted = false;
 
     for check in checks {
+        // A stopped scan runs no further rule.
+        if ctx.pause_gate.is_stopped() {
+            break;
+        }
         let mut rule_requests: u64 = 0;
         let mut rule_errors: u64 = 0;
         let mut rule_findings = 0usize;
@@ -404,13 +488,16 @@ pub async fn audit_address_insertion_points(
                 let signal_payloads = signal_payloads_for(&check, profile);
                 for point in &points {
                     for &payload in &signal_payloads {
+                        if ctx.pause_gate.is_stopped() {
+                            break;
+                        }
                         let Some((h, p, tls, request)) = point.request(payload) else {
                             continue;
                         };
                         let Ok(permit) = sem.clone().acquire_owned().await else {
                             continue;
                         };
-                        let proxy = ctx.proxy.clone();
+                        let session = ctx.session.clone();
                         let pause_gate = ctx.pause_gate.clone();
                         let delay_ms = ctx.delay_ms;
                         let check = check.clone();
@@ -420,14 +507,17 @@ pub async fn audit_address_insertion_points(
                         tasks.push(tokio::spawn(async move {
                             let _permit = permit;
                             // Hold at the gate before every probe is sent; a paused scan sends nothing.
-                            pause_gate.wait().await;
+                            if !pause_gate.wait().await {
+                                // Stopped: this probe is never sent.
+                                return ProbeOut { network_error: false, finding: None };
+                            }
                             if delay_ms > 0 {
                                 tokio::time::sleep(std::time::Duration::from_millis(
                                     delay_ms.min(2_000),
                                 ))
                                 .await;
                             }
-                            match proxy.one_shot_secure(&h, p, &request, tls, 8_000).await {
+                            match session.send(&h, p, &request, tls, 8_000).await {
                                 Ok((_, text)) => {
                                     let response = crate::scanner::http::parse_response(&text);
                                     let finding = crate::scanner::active::evaluate_against_baseline(
@@ -495,7 +585,9 @@ pub async fn audit_address_insertion_points(
                         {
                             let mut samples: Vec<u64> = Vec::new();
                             for _ in 0..3 {
-                                ctx.pause_gate.wait().await;
+                                if !ctx.pause_gate.wait().await {
+                                    break;
+                                }
                                 if ctx.delay_ms > 0 {
                                     tokio::time::sleep(std::time::Duration::from_millis(
                                         ctx.delay_ms.min(2_000),
@@ -503,10 +595,7 @@ pub async fn audit_address_insertion_points(
                                     .await;
                                 }
                                 let start = std::time::Instant::now();
-                                let r = ctx
-                                    .proxy
-                                    .one_shot_secure(&bh, bp, &braw, btls, 8_000)
-                                    .await;
+                                let r = ctx.session.send(&bh, bp, &braw, btls, 8_000).await;
                                 rule_requests += 1;
                                 requests += 1;
                                 match r {
@@ -532,7 +621,7 @@ pub async fn audit_address_insertion_points(
                         let failed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                         for point in &points {
                             for i in 0..limit {
-                                let proxy = ctx.proxy.clone();
+                                let session = ctx.session.clone();
                                 let pause_gate = ctx.pause_gate.clone();
                                 let point_c = point.clone();
                                 let sent_c = sent.clone();
@@ -540,7 +629,7 @@ pub async fn audit_address_insertion_points(
                                 let confirmed = crate::scanner::active::confirm_time_delay(
                                     base_ms,
                                     move |secs| {
-                                        let proxy = proxy.clone();
+                                        let session = session.clone();
                                         let pause_gate = pause_gate.clone();
                                         let point = point_c.clone();
                                         let sent_c = sent_c.clone();
@@ -549,7 +638,9 @@ pub async fn audit_address_insertion_points(
                                             let payloads = (build)(secs);
                                             let payload = payloads.get(i)?.clone();
                                             let (h, p, tls, request) = point.request(&payload)?;
-                                            pause_gate.wait().await;
+                                            if !pause_gate.wait().await {
+                                                return None;
+                                            }
                                             if delay_ms > 0 {
                                                 tokio::time::sleep(
                                                     std::time::Duration::from_millis(
@@ -562,9 +653,7 @@ pub async fn audit_address_insertion_points(
                                                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                             let timeout = (secs as u64 + 8) * 1_000;
                                             let start = std::time::Instant::now();
-                                            match proxy
-                                                .one_shot_secure(&h, p, &request, tls, timeout)
-                                                .await
+                                            match session.send(&h, p, &request, tls, timeout).await
                                             {
                                                 Ok(_) => Some(start.elapsed().as_millis() as u64),
                                                 Err(_) => {
@@ -639,20 +728,22 @@ pub async fn audit_address_insertion_points(
                     for point in &points {
                         for &(true_cond, false_cond) in pairs.iter().take(pair_limit) {
                             let make_send = |cond: &'static str| {
-                                let proxy = ctx.proxy.clone();
+                                let session = ctx.session.clone();
                                 let pause_gate = ctx.pause_gate.clone();
                                 let point = point.clone();
                                 let sent_c = sent.clone();
                                 let failed_c = failed.clone();
                                 move || {
-                                    let proxy = proxy.clone();
+                                    let session = session.clone();
                                     let pause_gate = pause_gate.clone();
                                     let point = point.clone();
                                     let sent_c = sent_c.clone();
                                     let failed_c = failed_c.clone();
                                     async move {
                                         let (h, p, tls, request) = point.request(cond)?;
-                                        pause_gate.wait().await;
+                                        if !pause_gate.wait().await {
+                                            return None;
+                                        }
                                         if delay_ms > 0 {
                                             tokio::time::sleep(std::time::Duration::from_millis(
                                                 delay_ms.min(2_000),
@@ -660,13 +751,10 @@ pub async fn audit_address_insertion_points(
                                             .await;
                                         }
                                         sent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                        match proxy
-                                            .one_shot_secure(&h, p, &request, tls, 8_000)
-                                            .await
-                                        {
-                                            Ok((_, text)) => {
-                                                Some(crate::scanner::http::parse_response(&text).body)
-                                            }
+                                        match session.send(&h, p, &request, tls, 8_000).await {
+                                            Ok((_, text)) => Some(
+                                                crate::scanner::http::parse_response(&text).body,
+                                            ),
                                             Err(_) => {
                                                 failed_c.fetch_add(
                                                     1,
@@ -740,7 +828,9 @@ pub async fn audit_address_insertion_points(
                         let Some((h, p, tls, request)) = point.request(&payload) else {
                             continue;
                         };
-                        ctx.pause_gate.wait().await;
+                        if !ctx.pause_gate.wait().await {
+                            break;
+                        }
                         if ctx.delay_ms > 0 {
                             tokio::time::sleep(std::time::Duration::from_millis(
                                 ctx.delay_ms.min(2_000),
@@ -749,7 +839,7 @@ pub async fn audit_address_insertion_points(
                         }
                         rule_requests += 1;
                         requests += 1;
-                        match ctx.proxy.one_shot_secure(&h, p, &request, tls, 8_000).await {
+                        match ctx.session.send(&h, p, &request, tls, 8_000).await {
                             Ok(_) => {
                                 if let Ok(mut log) = collector.lock() {
                                     let active = crate::scanner::active::active_marker_form(&payload)
@@ -836,10 +926,11 @@ pub async fn audit_one_address(
         url, 0, 0, rules_total, 0, 0, 0, AuditStatus::Queued, Vec::new(),
     )));
 
-    // A baseline we can diff every probe against. Without it there is nothing to audit.
-    let Some((b_host, b_port, b_tls, b_raw)) =
-        crate::scanner::active::InjectionPoint::baseline_request(url)
-    else {
+    // A baseline we can diff every probe against. Without it there is nothing to audit. The login
+    // page is never audited; the login fields sent to its form's action are filtered instead.
+    let baseline_request = crate::scanner::active::InjectionPoint::baseline_request(url)
+        .filter(|_| !ctx.session.is_login_page(url));
+    let Some((b_host, b_port, b_tls, b_raw)) = baseline_request else {
         let _ = ctx.tx.send(ScanUpdate::AuditItem(audit_item_update(
             url, 0, 0, rules_total, 0, 0, 0, AuditStatus::Skipped, Vec::new(),
         )));
@@ -851,11 +942,20 @@ pub async fn audit_one_address(
             rule_results: Vec::new(),
         };
     };
-    // The baseline is a probe too: a paused scan sends nothing, not even this.
-    ctx.pause_gate.wait().await;
+    // The baseline is a probe too: a paused scan sends nothing, not even this, and a stopped
+    // one sends nothing more.
+    if !ctx.pause_gate.wait().await {
+        return AddressAudit {
+            findings: Vec::new(),
+            requests: 0,
+            network_errors: 0,
+            issues: 0,
+            rule_results: Vec::new(),
+        };
+    }
     let baseline = match ctx
-        .proxy
-        .one_shot_secure(&b_host, b_port, &b_raw, b_tls, 8_000)
+        .session
+        .send(&b_host, b_port, &b_raw, b_tls, 8_000)
         .await
     {
         Ok((_, text)) => crate::scanner::http::parse_response(&text),
@@ -907,16 +1007,22 @@ pub async fn refetch_for_stored_markers(
         if *status == 0 || *status >= 400 {
             continue;
         }
+        // A page that reads as a logout or a destructive action is never requested again.
+        if crate::scanner::js_crawl::page::never_follow(page_url) {
+            continue;
+        }
         let Some((h, p, tls, raw)) =
             crate::scanner::active::InjectionPoint::baseline_request(page_url)
         else {
             continue;
         };
-        ctx.pause_gate.wait().await;
+        if !ctx.pause_gate.wait().await {
+            break;
+        }
         if ctx.delay_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(ctx.delay_ms.min(2_000))).await;
         }
-        let Ok((_, text)) = ctx.proxy.one_shot_secure(&h, p, &raw, tls, 8_000).await else {
+        let Ok((_, text)) = ctx.session.send(&h, p, &raw, tls, 8_000).await else {
             continue;
         };
         let body = crate::scanner::http::parse_response(&text).body;
@@ -980,8 +1086,14 @@ pub async fn run_audit_with_pause_for_test(
     let checks = crate::scanner::active::all_checks();
     let markers: crate::scanner::active::MarkerLog =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let session = std::sync::Arc::new(crate::scanner::session::ScanSession::new(
+        proxy.clone(),
+        crate::scanner::session::LoginMethod::None,
+        gate.clone(),
+    ));
     let ctx = AuditCtx {
         proxy,
+        session: &session,
         pause_gate: &gate,
         concurrency: 8,
         delay_ms: 0,
@@ -1133,6 +1245,35 @@ fn signal_payloads_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_is_in_scope_whatever_the_path_scope() {
+        let mut scope = Scope::from_spec("app.test, /path:/api/", "admin.app.test", 3, 10);
+        assert!(scope.allows_host("app.test"));
+        assert!(scope.allows_host("API.app.test"));
+        assert!(!scope.allows_host("admin.app.test"), "an excluded host stays out");
+        assert!(!scope.allows_host("other.test"));
+        assert!(!scope.allows("http://app.test/"), "the path still counts for a URL");
+        scope.include_subdomains = false;
+        assert!(!scope.allows_host("api.app.test"));
+        assert!(Scope::default().allows_host("anything.test"));
+    }
+
+    #[test]
+    fn point_keys_ignore_other_values_but_not_how_a_value_travels() {
+        use crate::scanner::active::{InjectionMethod, InjectionPoint};
+        let a = InjectionPoint::query("http://a.test/s?q=1&page=2", "q");
+        let b = InjectionPoint::query("http://a.test/s?page=9&q=x", "q");
+        assert_eq!(point_key(&a), point_key(&b));
+        let mut form = InjectionPoint::query("http://a.test/s", "q");
+        form.method = InjectionMethod::Form;
+        assert_ne!(point_key(&a), point_key(&form));
+        let mut put = InjectionPoint::json_field("http://a.test/s", "q");
+        let post = put.clone();
+        put.http_method = Some("PUT".into());
+        assert_ne!(point_key(&put), point_key(&post));
+        assert_ne!(point_key(&a), point_key(&InjectionPoint::query("http://a.test/t", "q")));
+    }
 
     #[test]
     fn signal_rules_respect_min_tier_and_strength() {

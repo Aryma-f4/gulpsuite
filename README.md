@@ -2,7 +2,7 @@
 
 <img src="assets/logo.png" alt="Gulpsuite Logo" width="120" height="120" />
 
-# Gulpsuite (`v0.2.9`)
+# Gulpsuite (`v0.3.0`)
 
 > ***"Gulp it before burp"***
 
@@ -11,7 +11,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/Aryma-f4/gulpsuite?style=flat-square&color=f56700&label=release)](https://github.com/Aryma-f4/gulpsuite/releases/latest)
 [![Listed in Awesome Reverse-Engineered](https://img.shields.io/badge/listed%20in-awesome--reverse--engineered-ffb000?style=flat-square&labelColor=0e0f0d)](https://github.com/alexgaoth/awesome-reverse-engineered)
 [![Build Status](https://img.shields.io/github/actions/workflow/status/Aryma-f4/gulpsuite/release.yml?style=flat-square&label=installers)](https://github.com/Aryma-f4/gulpsuite/actions)
-[![Rust](https://img.shields.io/badge/rust-1.78%2B-f56700?style=flat-square&logo=rust)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.89%2B-f56700?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Memory Footprint](https://img.shields.io/badge/RAM-~50%20MB%20idle-1f883d?style=flat-square)](#why-gulpsuite-performance--memory-benchmarks)
 [![Cold Start](https://img.shields.io/badge/startup-%3C%200.2s-0068b5?style=flat-square)](#why-gulpsuite-performance--memory-benchmarks)
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-5b4fff?style=flat-square)](https://github.com/Aryma-f4/gulpsuite/releases/latest)
@@ -19,7 +19,7 @@
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](CONTRIBUTING.md)
 [![Code of Conduct](https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa.svg?style=flat-square)](CODE_OF_CONDUCT.md)
 
-[**Download v0.2.9 Installers**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.2.9) · [**What's New in v0.2.9**](#-whats-new-in-v029) · [**Screenshots**](#-visual-tour--screenshots) · [**Performance Benchmarks**](#why-gulpsuite-performance--memory-benchmarks) · [**Contributing**](CONTRIBUTING.md) · [**Security Policy**](SECURITY.md)
+[**Download v0.3.0 Installers**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.3.0) · [**What's New in v0.3.0**](#-whats-new-in-v030) · [**Screenshots**](#-visual-tour--screenshots) · [**Performance Benchmarks**](#why-gulpsuite-performance--memory-benchmarks) · [**Contributing**](CONTRIBUTING.md) · [**Security Policy**](SECURITY.md)
 
 </div>
 
@@ -35,7 +35,16 @@ Designed for bug bounty hunters, penetration testers, red teams, and AppSec engi
 
 ---
 
-## ✨ What's New in `v0.2.9`
+## ✨ What's New in `v0.3.0`
+
+- **Logged-in scans** ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)): scan as a signed-in user with the browser's current session, a username and password, a recorded login, or a token header. The scan checks its session as it goes, logs in again when it can, pauses when it cannot, and never requests logout links. See [Logged-in scans](docs/logged-in-scans.md).
+- **JavaScript crawl** ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)): scans crawl single-page apps with the bundled headless Chromium. It clicks and fills forms with safe values, audits the app's XHR and `fetch` calls with their real method and body, stays in scope, and never clicks logout or destructive controls. The new **Crawl paths** tab shows every path it took. If the browser cannot start, the scan falls back to the HTTP crawl. See [Browser crawl](docs/vulnerability-classes.md#browser-crawl-javascript).
+- **Safer scans:** neither crawl follows or submits links and forms that read as destructive or as spending money, **Stop** stops every request at once, and **Application login** now logs in before the crawl.
+- **Crash reporter:** after a crash, Gulpsuite saves a crash report, with best-effort redaction, and offers to open a prefilled GitHub issue for you to review and submit yourself, and it never sends anything on its own. Where reports are kept and what is redacted: [Crash reports](SECURITY.md#crash-reports).
+
+See the [v0.3.0 changelog](CHANGELOG.md#030).
+
+### `v0.2.9`
 
 - **Security fix: Live audit crash** ([GHSA-v3c9-62f2-jr83](https://github.com/Aryma-f4/gulpsuite/security/advisories/GHSA-v3c9-62f2-jr83), [#4](https://github.com/Aryma-f4/gulpsuite/issues/4)): a response with multibyte UTF-8 text, such as `é`, could crash Gulpsuite while Live audit was running. Upgrade if you browse untrusted sites through the proxy.
 - **Fewer false positives** ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)): missing security headers are rated like Burp (HSTS Low, the rest informational), HSTS is reported only on HTTPS, and cookie flags are read from the cookie's attributes.
@@ -161,29 +170,29 @@ See the [v0.1.1 release notes](https://github.com/Aryma-f4/gulpsuite/releases/ta
 
 ---
 
-## Cross-Platform Installers (`v0.2.9`)
+## Cross-Platform Installers (`v0.3.0`)
 
-Check available native installers at [**GitHub Releases (`v0.2.9`)**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.2.9):
+Check available native installers at [**GitHub Releases (`v0.3.0`)**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.3.0):
 
 | Platform | Architecture | Installer Packages | Format |
 |---|---|---|---|
-| **macOS (Apple Silicon)** | `arm64` | `Gulpsuite-0.2.9-macos-arm64.dmg` / `Gulpsuite-0.2.9-macos-arm64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
-| **macOS (Intel)** | `x86_64` | `Gulpsuite-0.2.9-macos-x64.dmg` / `Gulpsuite-0.2.9-macos-x64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
-| **Windows** | `x86_64` | `Gulpsuite-0.2.9-windows-x64-setup.exe` | Self-Contained Windows Graphical Setup Wizard + Bundled Chromium (`.exe`) |
-| **Linux (CachyOS / Arch / Universal)** | `x86_64` | `Gulpsuite-0.2.9-x86_64.AppImage` / `gulpsuite-0.2.9-1-x86_64.pkg.tar.gz` | FUSE-free Portable AppImage (`.AppImage`) & Native CachyOS/Arch Package (`.pkg.tar.gz`) |
-| **Linux (Debian / Ubuntu / Setup)** | `x86_64` | `Gulpsuite-0.2.9-linux-x64-setup.run` / `gulpsuite_0.2.9_amd64.deb` | Self-Extracting Setup Installer (`.run`) & Debian/Ubuntu Package (`.deb`) |
+| **macOS (Apple Silicon)** | `arm64` | `Gulpsuite-0.3.0-macos-arm64.dmg` / `Gulpsuite-0.3.0-macos-arm64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
+| **macOS (Intel)** | `x86_64` | `Gulpsuite-0.3.0-macos-x64.dmg` / `Gulpsuite-0.3.0-macos-x64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
+| **Windows** | `x86_64` | `Gulpsuite-0.3.0-windows-x64-setup.exe` | Self-Contained Windows Graphical Setup Wizard + Bundled Chromium (`.exe`) |
+| **Linux (CachyOS / Arch / Universal)** | `x86_64` | `Gulpsuite-0.3.0-x86_64.AppImage` / `gulpsuite-0.3.0-1-x86_64.pkg.tar.gz` | FUSE-free Portable AppImage (`.AppImage`) & Native CachyOS/Arch Package (`.pkg.tar.gz`) |
+| **Linux (Debian / Ubuntu / Setup)** | `x86_64` | `Gulpsuite-0.3.0-linux-x64-setup.run` / `gulpsuite_0.3.0_amd64.deb` | Self-Extracting Setup Installer (`.run`) & Debian/Ubuntu Package (`.deb`) |
 
 ### Quick Start on CachyOS / Arch Linux (`AppImage` or `pacman`)
 ```bash
 # Option 1: Run Portable AppImage directly (FUSE-free — works out of the box on CachyOS)
-chmod +x Gulpsuite-0.2.9-x86_64.AppImage
-./Gulpsuite-0.2.9-x86_64.AppImage
+chmod +x Gulpsuite-0.3.0-x86_64.AppImage
+./Gulpsuite-0.3.0-x86_64.AppImage
 
 # Optional: Integrate AppImage into CachyOS desktop launcher & ~/.local/bin/gulpsuite
-./Gulpsuite-0.2.9-x86_64.AppImage --install
+./Gulpsuite-0.3.0-x86_64.AppImage --install
 
 # Option 2: Install native CachyOS / Arch Linux pacman package
-sudo pacman -U gulpsuite-0.2.9-1-x86_64.pkg.tar.gz
+sudo pacman -U gulpsuite-0.3.0-1-x86_64.pkg.tar.gz
 ```
 
 Each installer has a matching `.sha256` file. Gulpsuite verifies it before installing an in-app update. Each macOS `.pkg` installs only on its own architecture. macOS packages are development-signed and not notarized, so allow the first launch in **System Settings → Privacy & Security**. See [Updates and installers](docs/updates-and-installers.md) for how each platform updates and for known limitations.
@@ -269,7 +278,7 @@ Interactive HTTP request manipulation and replay across multiple grouped tabs, f
 ## Building from Source
 
 ### Prerequisites
-- Rust toolchain (`rustup`, `cargo` 1.78+)
+- Rust toolchain (`rustup`, `cargo` 1.89+)
 - Python 3 (for cross-platform installer packaging)
 
 ### Build Release Binaries & Run Full Test Suite

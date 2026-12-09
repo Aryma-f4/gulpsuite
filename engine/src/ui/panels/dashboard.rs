@@ -818,10 +818,11 @@ fn detail_pane(app: &mut App, ui: &mut Ui, commands: &mut Vec<DashboardCommand>)
             .rect_filled(rule, 0.0, theme.color("ui.border.1"));
         match app.view {
             0 => summary(app, ui, &task),
-            1 => audit_items(app, ui, &task),
-            2 => draw_task_issues(app, ui, &task),
-            3 => event_log(app, ui, &task),
-            4 => logger(app, ui, &task),
+            1 => crawl_paths(app, ui, &task),
+            2 => audit_items(app, ui, &task),
+            3 => draw_task_issues(app, ui, &task),
+            4 => event_log(app, ui, &task),
+            5 => logger(app, ui, &task),
             _ => audit_log(app, ui, &task),
         }
         if app.dashboard.show_configuration {
@@ -841,6 +842,89 @@ fn detail_pane(app: &mut App, ui: &mut Ui, commands: &mut Vec<DashboardCommand>)
     });
 }
 
+/// What the Summary's `Session:` row says: the login failure when the scan could not log in,
+/// else the state of the scan's session.
+fn session_text(scanner: &super::scanner::ScannerPanel) -> String {
+    use crate::scanner::session::SessionState;
+    if let Some(why) = &scanner.login_error {
+        return format!("Login failed: {why}");
+    }
+    let renew_error = scanner
+        .renew_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let (SessionState::Lost, Some(why)) = (scanner.session_state, renew_error) {
+        return format!("Lost (paused): {why}");
+    }
+    match scanner.session_state {
+        SessionState::LoggedIn => "Logged in",
+        SessionState::Relogging => "Re-logging in",
+        SessionState::Lost => "Lost (paused)",
+        SessionState::NotUsed => "Not used",
+    }
+    .to_string()
+}
+
+/// True for the scan task whose scan owns the session shown on the Summary.
+fn owns_session(app: &App, task: &Task) -> bool {
+    task.kind == TaskKind::Scan && app.panels.scanner.session_task == Some(task.id)
+}
+
+/// The banner over the Summary while the scan waits for the user to log in again.
+fn session_lost_banner(app: &mut App, ui: &mut Ui) {
+    let theme = app.theme.clone();
+    egui::Frame::new()
+        .fill(theme.color("ui.background.2"))
+        .stroke(egui::Stroke::new(1.0, theme.color("ui.icon.warning")))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Session lost. Log in again in the browser, then resume.")
+                        .strong(),
+                );
+                if ui.button("Resume").clicked() {
+                    resume_lost_session(app);
+                }
+            });
+            let why = app
+                .panels
+                .scanner
+                .renew_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(why) = why {
+                ui.label(format!("Could not log in again: {why}"));
+            }
+        });
+}
+
+/// Resumes a scan that paused on a lost session: logs in again first (the browser session copies
+/// the proxy's cookies once more), because the next check would otherwise pause the scan at once.
+/// The login runs on the runtime, so the window stays responsive. The gate only opens once the
+/// login worked; otherwise the scan stays paused and the reason is shown.
+fn resume_lost_session(app: &mut App) {
+    let gate = app.panels.scanner.pause_gate.clone();
+    let Some(session) = app.panels.scanner.session.clone() else {
+        gate.resume();
+        return;
+    };
+    let reason = app.panels.scanner.renew_error.clone();
+    app.runtime_handle().spawn(async move {
+        match session.renew().await {
+            Ok(()) => {
+                *reason.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                gate.resume();
+            }
+            Err(why) => *reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(why),
+        }
+    });
+    app.status = "Logging in again before resuming the scan".into();
+}
+
 fn summary(app: &mut App, ui: &mut Ui, task: &Task) {
     let theme = app.theme.clone();
     let available = ui.available_height().max(420.0);
@@ -856,6 +940,11 @@ fn summary(app: &mut App, ui: &mut Ui, task: &Task) {
         outer_margin: egui::Margin::symmetric(0, 8),
         shadow: egui::Shadow::NONE,
     };
+    if owns_session(app, task)
+        && app.panels.scanner.session_state == crate::scanner::session::SessionState::Lost
+    {
+        session_lost_banner(app, ui);
+    }
     ui.columns(2, |columns| {
         card.show(&mut columns[0], |ui| {
             ui.set_min_height((available - 36.0).max(300.0));
@@ -873,7 +962,7 @@ fn summary(app: &mut App, ui: &mut Ui, task: &Task) {
                         .link(egui::RichText::new("View all").color(theme.color("icon.link")))
                         .clicked()
                     {
-                        app.view = 2;
+                        app.view = 3;
                     }
                 });
             });
@@ -918,6 +1007,11 @@ fn summary(app: &mut App, ui: &mut Ui, task: &Task) {
                     ui.label(egui::RichText::new("Configuration:").strong());
                     ui.label(&task.configuration);
                     ui.end_row();
+                    if owns_session(app, task) {
+                        ui.label(egui::RichText::new("Session:").strong());
+                        ui.label(session_text(&app.panels.scanner));
+                        ui.end_row();
+                    }
                     ui.label(egui::RichText::new(task_activity_label(task)).strong());
                     let mut active = task.state == TaskState::Running;
                     let can_toggle = task_can_toggle(task) || task.kind == TaskKind::Scan;
@@ -1252,7 +1346,7 @@ fn issue_table(app: &mut App, ui: &mut Ui, task_id: TaskId) {
                     {
                         app.panels.target_panel.selected_issue = Some(idx);
                     }
-                    app.view = 2;
+                    app.view = 3;
                 }
             }
         });
@@ -1423,6 +1517,28 @@ fn filter_chevron(ui: &mut Ui, theme: &crate::ui::theme::Theme) {
         vec![egui::pos2(c.x - 4.0, c.y - 2.0), egui::pos2(c.x, c.y + 2.0), egui::pos2(c.x + 4.0, c.y - 2.0)],
         egui::Stroke::new(1.3, theme.color("ui.icon.default")),
     );
+}
+
+fn crawl_paths(app: &mut App, ui: &mut Ui, task: &Task) {
+    let theme = &app.theme;
+    let items: &[crate::ui::panels::scanner::CrawlItem] =
+        if task.kind == TaskKind::Scan { &app.panels.scanner.crawl_items } else { &[] };
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 14)).show(ui, |ui| {
+        let height = ui.available_height() - 4.0;
+        task_table(ui, theme, "task-crawl-paths",
+            &[("URL", 380.0), ("Found by", 150.0), ("Method", 70.0), ("Depth", 55.0),
+                ("Status", 65.0), ("Requests", 75.0)],
+            items.len(), height.max(100.0), None, None,
+            |i| {
+                let item = &items[i];
+                vec![item.url.clone(), item.found_by.label(), item.method.clone(),
+                    item.depth.to_string(),
+                    item.status.map_or_else(String::new, |s| s.to_string()),
+                    item.requests.to_string()]
+            },
+            &mut |_, _, _, _| 0.0,
+            Some(("No crawl paths to show", "Paths the crawl finds appear here as it runs.")));
+    });
 }
 
 fn audit_items(app: &mut App, ui: &mut Ui, task: &Task) {
@@ -2074,7 +2190,7 @@ fn audit_log(app: &mut App, ui: &mut Ui, task: &Task) {
     }
 }
 
-fn apply_command(app: &mut App, command: DashboardCommand) {
+pub fn apply_command(app: &mut App, command: DashboardCommand) {
     match command {
         DashboardCommand::NewScan => {
             if app.panels.scanner.seed == "http://127.0.0.1:8080/" {
@@ -2177,7 +2293,15 @@ fn apply_command(app: &mut App, command: DashboardCommand) {
                             app.panels.scanner.seed = scope.clone();
                             app.panels.scanner.urls_to_scan = scope;
                         }
-                        app.panels.scanner.pause_gate.resume();
+                        if app.panels.scanner.session_state
+                            == crate::scanner::session::SessionState::Lost
+                            && app.panels.scanner.session_task == Some(id)
+                        {
+                            // The session must be renewed before the scan may run again.
+                            resume_lost_session(app);
+                        } else {
+                            app.panels.scanner.pause_gate.resume();
+                        }
                         // A live scan that was merely paused is unblocked above; only restart when
                         // there is no live scan left to resume.
                         if !(app.panels.scanner.running && app.scanner_updates.is_some()) {
@@ -2216,8 +2340,12 @@ fn apply_command(app: &mut App, command: DashboardCommand) {
                     .is_some_and(|task| task.kind == TaskKind::Scan)
                 {
                     app.panels.scanner.running = false;
-                    // A paused scan is blocked on the gate; release it so the thread can wind down.
-                    app.panels.scanner.pause_gate.resume();
+                    app.panels.scanner.session_state =
+                        crate::scanner::session::SessionState::NotUsed;
+                    app.panels.scanner.session = None;
+                    // Stop the scan: a paused one is released from the gate so the thread can
+                    // wind down, and a browser crawl ends and kills its browser.
+                    app.panels.scanner.pause_gate.stop();
                 }
                 app.status = "Task cancelled".into();
             }
@@ -2667,7 +2795,7 @@ mod tests {
     fn issue_and_event_tables_follow_arrows_after_click() {
         use eframe::egui::Key;
         use egui_kittest::kittest::Queryable;
-        let mut issues = navigation_harness(2);
+        let mut issues = navigation_harness(3);
         issues.get_by_label("Keyboard middle").click();
         issues.run();
         let selected = issues.state().dashboard.task_views.issue;
@@ -2679,7 +2807,7 @@ mod tests {
         issues.run();
         assert_eq!(issues.state().dashboard.task_views.issue, selected);
 
-        let mut events = navigation_harness(3);
+        let mut events = navigation_harness(4);
         events.get_by_label("event Keyboard middle").click();
         events.run();
         let selected = events.state().dashboard.task_views.event;
@@ -2693,7 +2821,7 @@ mod tests {
     fn audit_items_and_summary_tables_follow_arrows() {
         use eframe::egui::Key;
         use egui_kittest::kittest::Queryable;
-        let mut audit = navigation_harness(1);
+        let mut audit = navigation_harness(2);
         audit.get_by_label("/1").click();
         audit.run();
         assert_eq!(audit.state().dashboard.task_views.audit_item, Some(1));
@@ -2724,7 +2852,7 @@ mod tests {
         summary.run();
         assert_ne!(summary.state().dashboard.task_views.task_log_event, selected);
 
-        let mut audit = navigation_harness(5);
+        let mut audit = navigation_harness(6);
         audit.get_by_label("Keyboard  event Keyboard middle").click();
         audit.run();
         let selected = audit.state().dashboard.task_views.audit_log_event;

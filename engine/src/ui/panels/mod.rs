@@ -2,7 +2,7 @@
 
 pub mod collaborator;
 mod comparer;
-pub(crate) mod dashboard;
+pub mod dashboard;
 pub(crate) mod dashboard_icons;
 pub(crate) mod decoder;
 mod extender;

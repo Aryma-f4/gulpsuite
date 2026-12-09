@@ -459,3 +459,47 @@ fn gulp_portal_serves_welcome_and_ca_certificate_without_blocking_on_intercept()
     );
     runtime.block_on(proxy.stop());
 }
+
+#[test]
+fn a_scan_listener_is_never_held_but_still_records_history_and_closes_when_stopped() {
+    let (origin, seen) = start_origin();
+    let runtime = runtime();
+    let (proxy, mut events) = Proxy::new();
+    proxy.set_intercept(true);
+    proxy.set_intercept_response(true);
+    let listener = runtime
+        .block_on(proxy.start_scan_listener(gulpsuite::scanner::Scope::default()))
+        .unwrap();
+    let port = listener.port();
+    // The scan listener is not the operator's listener: nothing was started for the UI.
+    assert_eq!(runtime.block_on(proxy.bound_port()), None);
+    let client = std::thread::spawn(move || {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(stream, "GET http://127.0.0.1:{origin}/crawl HTTP/1.1\r\nHost: 127.0.0.1:{origin}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        response
+    });
+    assert!(client.join().unwrap().contains("200 OK"));
+    assert!(seen.lock().unwrap().contains("/crawl"));
+    assert!(runtime.block_on(proxy.held()).is_empty());
+    let mut recorded = false;
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event, Event::Held { .. } | Event::HeldResponse { .. }),
+            "scan traffic must never be parked"
+        );
+        if matches!(&event, Event::Tx { target, .. } if target.contains("/crawl")) {
+            recorded = true;
+        }
+    }
+    assert!(recorded, "scan traffic still goes to the Proxy history");
+    runtime.block_on(listener.stop());
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "a stopped scan listener no longer accepts"
+    );
+}

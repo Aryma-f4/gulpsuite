@@ -1,23 +1,21 @@
 name: Windows bundled browser
 
-# Runs the bundled-Chromium end-to-end test (HTTP and HTTPS through the Gulpsuite proxy) directly
-# on Windows, without building the release installer, so a browser problem on Windows is found
+# Runs the bundled-Chromium end-to-end tests (HTTP and HTTPS through the Gulpsuite proxy, and the
+# JavaScript-aware scanner crawl over DevTools) directly on Windows, without building the release installer, so a browser problem on Windows is found
 # and diagnosed in one short run. Chromium's full logs are uploaded when it fails.
 
 on:
   push:
     paths:
-      - engine/src/browser.rs
-      - engine/src/proxy.rs
-      - engine/src/tls.rs
+      - engine/src/**
       - engine/tests/browser_e2e.rs
+      - engine/tests/js_crawl_e2e.rs
       - .github/workflows/windows-browser.yml
   pull_request:
     paths:
-      - engine/src/browser.rs
-      - engine/src/proxy.rs
-      - engine/src/tls.rs
+      - engine/src/**
       - engine/tests/browser_e2e.rs
+      - engine/tests/js_crawl_e2e.rs
       - .github/workflows/windows-browser.yml
   workflow_dispatch:
 
@@ -71,6 +69,16 @@ jobs:
           release=''
           if [ '${{ matrix.release }}' = true ]; then release='--release'; fi
           cargo test --locked $release --manifest-path engine/Cargo.toml --test browser_e2e -- --include-ignored --nocapture
+      - name: JavaScript crawl end to end with the bundled Chromium
+        run: |
+          if [ '${{ matrix.default_temp }}' != true ]; then
+            export TMP='${{ runner.temp }}' TEMP='${{ runner.temp }}'
+          fi
+          export GULPSUITE_TEST_CHROMIUM="$(cygpath -w "$PWD/$STAGE/resources/chromium/chrome.exe")"
+          release=''
+          if [ '${{ matrix.release }}' = true ]; then release='--release'; fi
+          # The file's browser tests take a shared lock, so they run one Chromium at a time.
+          cargo test --locked $release --manifest-path engine/Cargo.toml --test js_crawl_e2e -- --include-ignored --nocapture
       # upload-artifact only takes files under the workspace, so copy the profiles' logs in first.
       - name: Collect Chromium logs
         if: failure()

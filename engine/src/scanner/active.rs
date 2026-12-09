@@ -61,8 +61,21 @@ pub struct InjectionPoint {
     pub name: String,
     /// How the value travels.
     pub method: InjectionMethod,
-    /// The other fields, when this is a form post.
+    /// The other fields, when this is a form post; for a `JsonField`, the object's other
+    /// properties as (name, raw JSON value), sent back verbatim in this order.
     pub siblings: Vec<(String, String)>,
+    /// Where a `JsonField`'s own property goes among `siblings` when the body is rebuilt: 0 is
+    /// first, `siblings.len()` (or more) is last. Other methods ignore it.
+    pub position: usize,
+    /// The verb a `Form` or `JsonField` body is sent with (`None` means `POST`), or a `Query`
+    /// point's verb (`None` means `GET`). Set from a captured request so a `PUT` API is probed
+    /// with `PUT`. Other methods ignore it.
+    pub http_method: Option<String>,
+    /// A `Query` point's request body, sent unchanged with `content_type`: the body of the
+    /// captured non-`GET` request it came from. Other methods ignore it.
+    pub body: Option<String>,
+    /// The `Content-Type` sent with `body`.
+    pub content_type: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +163,10 @@ impl InjectionPoint {
             name: name.to_string(),
             method: InjectionMethod::Query,
             siblings: Vec::new(),
+            position: 0,
+            http_method: None,
+            body: None,
+            content_type: None,
         }
     }
 
@@ -159,6 +176,10 @@ impl InjectionPoint {
             name: name.to_string(),
             method: InjectionMethod::JsonField,
             siblings: Vec::new(),
+            position: 0,
+            http_method: None,
+            body: None,
+            content_type: None,
         }
     }
 
@@ -168,6 +189,10 @@ impl InjectionPoint {
             name: header_name.to_string(),
             method: InjectionMethod::Header,
             siblings: Vec::new(),
+            position: 0,
+            http_method: None,
+            body: None,
+            content_type: None,
         }
     }
 
@@ -177,6 +202,10 @@ impl InjectionPoint {
             name: cookie_name.to_string(),
             method: InjectionMethod::Cookie,
             siblings: Vec::new(),
+            position: 0,
+            http_method: None,
+            body: None,
+            content_type: None,
         }
     }
 
@@ -189,6 +218,20 @@ impl InjectionPoint {
             host_header(&host, port, tls)
         );
         Some((host, port, tls, raw))
+    }
+
+    /// The verb for a `Form` or `JsonField` body: `http_method` when it is a plain token,
+    /// otherwise `POST`.
+    fn body_verb(&self) -> &str {
+        self.verb_or("POST")
+    }
+
+    /// `http_method` when it is a plain token, otherwise `default`.
+    fn verb_or<'a>(&'a self, default: &'a str) -> &'a str {
+        match self.http_method.as_deref() {
+            Some(verb) if !verb.is_empty() && verb.bytes().all(|b| b.is_ascii_alphabetic()) => verb,
+            _ => default,
+        }
     }
 
     /// The request to send with `value` substituted, as (host, port, tls, raw).
@@ -224,15 +267,30 @@ impl InjectionPoint {
                 } else {
                     format!("{base}?{encoded_pair}")
                 };
+                // A captured non-GET request keeps its verb and its body; only the query changes.
+                let mut extra = String::new();
+                if let Some(content_type) = self.content_type.as_deref() {
+                    let content_type = content_type.replace(['\r', '\n'], "");
+                    extra.push_str(&format!("Content-Type: {content_type}\r\n"));
+                }
+                let body = self.body.as_deref().unwrap_or_default();
+                if self.body.is_some() {
+                    extra.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                }
                 format!(
-                    "GET {target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    "{} {target} HTTP/1.1\r\nHost: {}\r\n{extra}Connection: close\r\n\r\n{body}",
+                    self.verb_or("GET"),
                     host_header(&host, port, tls)
                 )
             }
             InjectionMethod::Form => {
                 let mut fields = self.siblings.clone();
                 fields.push((self.name.clone(), value.to_string()));
-                super::http::build_post(&self.url, &host, port, tls, &fields)
+                let post = super::http::build_post(&self.url, &host, port, tls, &fields);
+                match self.body_verb() {
+                    "POST" => post,
+                    verb => format!("{verb}{}", &post["POST".len()..]),
+                }
             }
             InjectionMethod::Path => {
                 let base = super::http::path_of(&self.url);
@@ -244,10 +302,24 @@ impl InjectionPoint {
             }
             InjectionMethod::JsonField => {
                 let target = super::http::path_of(&self.url);
-                let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-                let body = format!("{{\"{}\":\"{}\"}}", self.name, escaped);
+                let mut members: Vec<String> = self
+                    .siblings
+                    .iter()
+                    .map(|(name, raw)| format!("{}:{raw}", serde_json::Value::from(name.as_str())))
+                    .collect();
+                members.insert(
+                    self.position.min(members.len()),
+                    // Name and value are JSON strings, whatever characters they hold.
+                    format!(
+                        "{}:{}",
+                        serde_json::Value::from(self.name.as_str()),
+                        serde_json::Value::from(value)
+                    ),
+                );
+                let body = format!("{{{}}}", members.join(","));
                 format!(
-                    "POST {target} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "{} {target} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    self.body_verb(),
                     host_header(&host, port, tls),
                     body.len()
                 )
@@ -1589,7 +1661,7 @@ pub async fn query_live_osv_cves(
 pub async fn audit_origin_cve_probes(
     seed_url: &str,
     pages: &[(String, u16)],
-    proxy: &crate::proxy::Proxy,
+    session: &crate::scanner::session::ScanSession,
     gate: &crate::scanner::pause::PauseGate,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
@@ -1605,15 +1677,21 @@ pub async fn audit_origin_cve_probes(
     else {
         return findings;
     };
-    gate.wait().await;
-    let baseline_resp = proxy
-        .one_shot_secure(&host, port, &base_req, tls, 6_000)
+    if !gate.wait().await {
+        return findings;
+    }
+    let baseline_resp = session
+        .send(&host, port, &base_req, tls, 6_000)
         .await
         .ok()
         .map(|(_, t)| crate::scanner::http::parse_response(&t));
 
-    // 1. Next.js Middleware Authorization Bypass (`CVE-2025-29927`) on any 401/403 page
-    for (page_url, status) in pages.iter().filter(|(_, s)| *s == 401 || *s == 403).take(3) {
+    // 1. Next.js Middleware Authorization Bypass (`CVE-2025-29927`) on any 401/403 page. A page
+    // that reads as a logout or a destructive action is never probed.
+    let protected = pages.iter().filter(|(url, s)| {
+        (*s == 401 || *s == 403) && !crate::scanner::js_crawl::page::never_follow(url)
+    });
+    for (page_url, status) in protected.take(3) {
         let path = crate::scanner::http::path_of(page_url);
         let bypass_req = format!(
             "GET {path} HTTP/1.1\r\n\
@@ -1621,9 +1699,10 @@ pub async fn audit_origin_cve_probes(
              x-middleware-subrequest: middleware:middleware:middleware:middleware:middleware\r\n\
              Connection: close\r\n\r\n"
         );
-        gate.wait().await;
-        if let Ok((code, text)) = proxy.one_shot_secure(&host, port, &bypass_req, tls, 6_000).await
-        {
+        if !gate.wait().await {
+            return findings;
+        }
+        if let Ok((code, text)) = session.send(&host, port, &bypass_req, tls, 6_000).await {
             let resp = crate::scanner::http::parse_response(&text);
             if code == 200 && resp.body.len() > 64 {
                 findings.push(Finding::new(
@@ -1688,8 +1767,10 @@ pub async fn audit_origin_cve_probes(
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
         );
-        gate.wait().await;
-        if let Ok((code, text)) = proxy.one_shot_secure(&host, port, &req, tls, 5_000).await {
+        if !gate.wait().await {
+            return findings;
+        }
+        if let Ok((code, text)) = session.send(&host, port, &req, tls, 5_000).await {
             if code == 200 {
                 let resp = crate::scanner::http::parse_response(&text);
                 if resp.body.contains(needle) {
@@ -1992,6 +2073,60 @@ mod tests {
         assert!(body.contains("csrf=tok%20en"), "sibling field lost: {body}");
         assert!(body.contains("user=bob"));
         assert!(head.contains(&format!("Content-Length: {}", body.len())));
+    }
+
+    #[test]
+    fn a_json_field_keeps_its_siblings_in_their_original_order() {
+        let mut point = InjectionPoint::json_field("http://a.test/api?v=1", "page");
+        point.siblings = vec![
+            ("q".into(), r#""a""#.into()),
+            ("filter".into(), r#"{"b": [1, 2.50]}"#.into()),
+            ("safe".into(), "true".into()),
+        ];
+        point.position = 1;
+        point.http_method = Some("PUT".into());
+        let (_, _, _, raw) = point.request(r#"x"y\z"#).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("PUT /api?v=1 HTTP/1.1\r\n"), "{head}");
+        assert!(head.contains("Content-Type: application/json\r\n"));
+        assert!(head.contains(&format!("Content-Length: {}\r\n", body.len())));
+        assert_eq!(
+            body,
+            r#"{"q":"a","page":"x\"y\\z","filter":{"b": [1, 2.50]},"safe":true}"#
+        );
+        // Past the end means last.
+        point.position = 9;
+        let (_, _, _, raw) = point.request("v").unwrap();
+        assert!(raw.ends_with(r#""safe":true,"page":"v"}"#), "{raw}");
+    }
+
+    #[test]
+    fn a_json_field_escapes_its_name_and_any_value() {
+        let name = "we\"ird\\name";
+        let point = InjectionPoint::json_field("http://a.test/api", name);
+        let value = "line\nbreak\ttab\u{1}\"q\"\\";
+        let (_, _, _, raw) = point.request(value).unwrap();
+        let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("the body is JSON");
+        assert_eq!(parsed[name], value, "{body}");
+    }
+
+    #[test]
+    fn a_json_field_without_siblings_is_unchanged() {
+        let point = InjectionPoint::json_field("http://a.test/api", "q");
+        let (_, _, _, raw) = point.request(r#"<"\>"#).unwrap();
+        assert!(raw.starts_with("POST /api HTTP/1.1\r\n"), "{raw}");
+        assert!(raw.ends_with(r#"{"q":"<\"\\>"}"#), "{raw}");
+    }
+
+    #[test]
+    fn a_form_injection_uses_its_http_method() {
+        let mut point = InjectionPoint::query("http://a.test/item", "name");
+        point.method = InjectionMethod::Form;
+        point.http_method = Some("PATCH".into());
+        let (_, _, _, raw) = point.request("bob").unwrap();
+        assert!(raw.starts_with("PATCH /item HTTP/1.1\r\n"), "{raw}");
+        assert!(raw.ends_with("name=bob"), "{raw}");
     }
 
     #[test]
