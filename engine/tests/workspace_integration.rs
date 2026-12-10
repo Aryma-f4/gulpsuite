@@ -27,6 +27,7 @@ fn proxy_transactions_advance_both_live_tasks() {
             request: "GET / HTTP/1.1\r\n\r\n".into(),
             response: "HTTP/1.1 200 OK\r\n\r\n".into(),
             secure: true,
+            tool: false,
         },
     );
 

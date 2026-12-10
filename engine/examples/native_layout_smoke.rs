@@ -67,6 +67,7 @@ fn main() -> eframe::Result<()> {
                 ),
                 response: "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nOK".into(),
                 truncated: false,
+                tool: false,
             });
             app.log_version += 1;
             app.workspace

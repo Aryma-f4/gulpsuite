@@ -2797,6 +2797,8 @@ fn history(app: &mut App, ui: &mut Ui) {
     #[derive(Clone)]
     struct RowSummary {
         index: usize,
+        /// The row's number among the operator's rows, shown in the `#` column.
+        number: usize,
         host_url: String,
         method: String,
         target: String,
@@ -2867,9 +2869,16 @@ fn history(app: &mut App, ui: &mut Ui) {
         } else {
             String::new()
         };
+        // Proxy history is the operator's traffic; what a tool sent is the Logger's.
+        let mut number = 0;
         let mut built: Vec<RowSummary> = (0..rows)
             .filter_map(|index| {
                 let tx = &app.log[index];
+                if tx.tool {
+                    return None;
+                }
+                number += 1;
+                let number = number;
                 let host_url = tx.host_url();
                 let path_query = tx.path_and_query();
                 let has_params = tx.has_params();
@@ -2974,6 +2983,7 @@ fn history(app: &mut App, ui: &mut Ui) {
                 }
                 Some(RowSummary {
                     index,
+                    number,
                     host_url,
                     method: tx.method.clone(),
                     target: tx.target.clone(),
@@ -3183,7 +3193,7 @@ fn history(app: &mut App, ui: &mut Ui) {
                             // Transaction currently has no edit/IP/timing/listener metadata.
                             // Leave those cells empty rather than inventing captured values.
                             let values = [
-                                format!("{}", index + 1),
+                                format!("{}", row.number),
                                 row.host_url.clone(),
                                 row.method.clone(),
                                 row.path_query.clone(),

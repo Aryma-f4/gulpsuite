@@ -168,17 +168,53 @@ pub fn clip(text: &str, limit: usize) -> String {
     text[..end].to_string()
 }
 
-/// Clips both message sides, marks the row when either was cut, appends, and drops the oldest
-/// entries past `LOG_CAPACITY`. A ring, not a Vec: dropping the front of a Vec is O(n) per insert.
-pub fn retain(log: &mut VecDeque<Transaction>, tx: Transaction, wire_bytes: u64, version: &mut u64) {
+/// Rows of tool traffic (a scan, Intruder, Repeater) the history keeps even when the operator's
+/// own traffic fills it. Past this, tool traffic only uses room the operator's traffic leaves.
+pub const TOOL_LOG_RESERVE: usize = 250;
+
+/// Clips both message sides, marks the row when either was cut, appends, and drops rows past
+/// `LOG_CAPACITY`. Tool traffic goes first, so a scan's thousands of requests do not push the
+/// operator's own traffic out of Proxy history; only once tool traffic is down to
+/// `TOOL_LOG_RESERVE` rows does the oldest operator row go. Returns the positions of the dropped
+/// rows, counted before the drop and ascending, so whatever points at rows can follow them
+/// (see [`shifted`]).
+pub fn retain(
+    log: &mut VecDeque<Transaction>,
+    tx: Transaction,
+    wire_bytes: u64,
+    version: &mut u64,
+) -> Vec<usize> {
     let request = clip(&tx.request, LOG_BODY_LIMIT);
     let response = clip(&tx.response, LOG_BODY_LIMIT);
     let kept = request.len() + response.len();
     log.push_back(Transaction { truncated: kept < wire_bytes as usize, request, response, ..tx });
+    let mut dropped: Vec<usize> = Vec::new();
     while log.len() > LOG_CAPACITY {
-        log.pop_front();
+        let tools = log.iter().filter(|row| row.tool).count();
+        let drop_tool = tools > TOOL_LOG_RESERVE || tools == log.len();
+        let Some(at) = log.iter().position(|row| row.tool == drop_tool) else { break };
+        log.remove(at);
+        // `at` counts rows after earlier drops; report it as a position before any of them.
+        let mut original = at;
+        for &gone in &dropped {
+            if gone <= original {
+                original += 1;
+            }
+        }
+        dropped.push(original);
+        dropped.sort_unstable();
     }
     *version += 1;
+    dropped
+}
+
+/// Where the row at `index` is after the rows at `dropped` (positions before the drop) are
+/// removed, or `None` when it was one of them.
+pub fn shifted(index: usize, dropped: &[usize]) -> Option<usize> {
+    if dropped.contains(&index) {
+        return None;
+    }
+    Some(index - dropped.iter().filter(|&&gone| gone < index).count())
 }
 
 /// Path -> times seen, for one host.
@@ -206,6 +242,9 @@ pub struct Transaction {
     pub response: String,
     /// True when either side was clipped by `LOG_BODY_LIMIT`, so the UI can say so.
     pub truncated: bool,
+    /// Sent by a Gulpsuite tool (Scanner, the scan's own browser, Intruder, Repeater), not by a
+    /// client of the operator's listener. The Logger shows it; Proxy history does not.
+    pub tool: bool,
 }
 
 impl Transaction {
@@ -1654,7 +1693,7 @@ fn request_target_path(raw: &str) -> String {
         }
         self.workspace_adapter.apply_proxy(&mut self.workspace, &event);
         match event {
-            Event::Tx { method, target, status, bytes, request, response, secure } => {
+            Event::Tx { method, target, status, bytes, request, response, secure, tool } => {
                 if self.panels.proxy_panel.misc_dont_log_history {
                     return;
                 }
@@ -1666,17 +1705,21 @@ fn request_target_path(raw: &str) -> String {
                 let host = host_of(&target);
                 let link_slice = clip(&response, 16 * 1024);
                 self.remember_links(&target, &link_slice);
-                retain(&mut self.log, Transaction {
-                    method,
-                    target,
-                    status,
+                self.record_history(
+                    Transaction {
+                        method,
+                        target,
+                        status,
+                        bytes,
+                        host,
+                        request,
+                        response,
+                        secure,
+                        truncated: false,
+                        tool,
+                    },
                     bytes,
-                    host,
-                    request,
-                    response,
-                    secure,
-                    truncated: false,
-                }, bytes, &mut self.log_version);
+                );
             }
             Event::Held { id, method, target, raw } => {
                 if self.panels.proxy_panel.intercept_in_scope_only
@@ -3213,9 +3256,7 @@ impl App {
                 // The site map is tagged with the history version, so it must be invalidated too.
                 self.log_version += 1;
                 self.site_map = None;
-                if self.panels.proxy_panel.selected == Some(index) {
-                    self.panels.proxy_panel.selected = None;
-                }
+                self.forget_rows(&[index]);
                 self.status = "Removed from history".into();
                 ui.close();
             }
@@ -3278,10 +3319,41 @@ impl App {
         self.panels.scanner.upsert_crawl_item(item);
     }
 
+    /// Adds one exchange to the history (see [`retain`]) and moves whatever points at history
+    /// rows along with the rows, so a selection, note or highlight stays on its own request
+    /// while older rows are dropped.
+    pub fn record_history(&mut self, tx: Transaction, wire_bytes: u64) {
+        let dropped = retain(&mut self.log, tx, wire_bytes, &mut self.log_version);
+        self.forget_rows(&dropped);
+    }
+
+    /// Follows the history rows at `dropped` (positions before they were removed) being gone:
+    /// what pointed at them is cleared, and what pointed past them moves up.
+    pub fn forget_rows(&mut self, dropped: &[usize]) {
+        if dropped.is_empty() {
+            return;
+        }
+        let proxy = &mut self.panels.proxy_panel;
+        proxy.selected = proxy.selected.and_then(|row| shifted(row, dropped));
+        proxy.detached_row = proxy.detached_row.and_then(|row| shifted(row, dropped));
+        proxy.notes = std::mem::take(&mut proxy.notes)
+            .into_iter()
+            .filter_map(|(row, note)| Some((shifted(row, dropped)?, note)))
+            .collect();
+        proxy.highlights = std::mem::take(&mut proxy.highlights)
+            .into_iter()
+            .filter_map(|(row, colour)| Some((shifted(row, dropped)?, colour)))
+            .collect();
+        self.panels.logger.selected =
+            self.panels.logger.selected.and_then(|row| shifted(row, dropped));
+    }
+
     /// Drops the captured history. The site map is tagged with the history version, so it has to be
     /// invalidated too or it would keep showing rows that no longer exist.
     pub fn clear_log(&mut self) {
         let count = self.log.len();
+        let every_row: Vec<usize> = (0..count).collect();
+        self.forget_rows(&every_row);
         self.log.clear();
         self.held.clear();
         self.log_version += 1;
@@ -5333,6 +5405,7 @@ mod retention_tests {
             response: "HTTP/1.1 200 OK\r\n\r\n".into(),
             secure: false,
             truncated: false,
+            tool: false,
         }
     }
 
@@ -5381,6 +5454,66 @@ mod retention_tests {
         retain(&mut log, tx, (LOG_BODY_LIMIT * 3) as u64, &mut version);
         assert_eq!(log[0].response.len(), LOG_BODY_LIMIT);
         assert!(log[0].truncated, "a clipped body must be marked as such");
+    }
+
+    fn tool_entry(index: usize) -> Transaction {
+        Transaction { target: format!("/probe-{index}"), tool: true, ..entry(index) }
+    }
+
+    /// A scan sends thousands of requests. They must not push the operator's own traffic out of
+    /// Proxy history while there is room to drop older tool traffic instead.
+    #[test]
+    fn tool_traffic_does_not_push_proxy_history_out() {
+        let mut log: VecDeque<Transaction> = VecDeque::new();
+        let mut version = 0;
+        for index in 0..100 {
+            retain(&mut log, entry(index), 1, &mut version);
+        }
+        for index in 0..LOG_CAPACITY * 5 {
+            retain(&mut log, tool_entry(index), 1, &mut version);
+        }
+        assert_eq!(log.len(), LOG_CAPACITY);
+        assert_eq!(log.iter().filter(|tx| !tx.tool).count(), 100, "operator rows were dropped");
+        assert_eq!(log.back().unwrap().target, format!("/probe-{}", LOG_CAPACITY * 5 - 1));
+    }
+
+    /// With the history full of the operator's traffic, a scan still keeps its most recent
+    /// requests for the Logger, at the cost of only the oldest operator rows.
+    #[test]
+    fn tool_traffic_keeps_a_reserve_when_proxy_history_is_full() {
+        let mut log: VecDeque<Transaction> = VecDeque::new();
+        let mut version = 0;
+        for index in 0..LOG_CAPACITY {
+            retain(&mut log, entry(index), 1, &mut version);
+        }
+        for index in 0..LOG_CAPACITY * 5 {
+            retain(&mut log, tool_entry(index), 1, &mut version);
+        }
+        assert_eq!(log.len(), LOG_CAPACITY);
+        assert_eq!(log.iter().filter(|tx| tx.tool).count(), TOOL_LOG_RESERVE);
+        let oldest_kept = log.iter().find(|tx| !tx.tool).unwrap();
+        assert_eq!(oldest_kept.target, format!("/entry-{TOOL_LOG_RESERVE}"));
+    }
+
+    /// `retain` reports which rows it dropped, by their position before the drop, so selections
+    /// and notes that point at rows can follow them.
+    #[test]
+    fn retain_reports_the_rows_it_drops() {
+        let mut log: VecDeque<Transaction> = VecDeque::new();
+        let mut version = 0;
+        for index in 0..LOG_CAPACITY {
+            assert!(retain(&mut log, entry(index), 1, &mut version).is_empty());
+        }
+        assert_eq!(retain(&mut log, entry(LOG_CAPACITY), 1, &mut version), vec![0]);
+    }
+
+    #[test]
+    fn shifted_follows_rows_past_dropped_ones() {
+        assert_eq!(shifted(5, &[]), Some(5));
+        assert_eq!(shifted(5, &[0]), Some(4));
+        assert_eq!(shifted(5, &[0, 7]), Some(4));
+        assert_eq!(shifted(5, &[1, 5]), None, "a dropped row is gone, not moved");
+        assert_eq!(shifted(0, &[3]), Some(0));
     }
 }
 

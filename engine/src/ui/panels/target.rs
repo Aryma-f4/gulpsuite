@@ -3716,6 +3716,7 @@ mod tests {
                     response: String::new(),
                     secure: false,
                     truncated: false,
+                    tool: false,
                 },
                 10,
                 &mut version,

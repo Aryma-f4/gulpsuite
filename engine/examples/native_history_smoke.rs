@@ -85,6 +85,7 @@ fn main() -> eframe::Result<()> {
                 request: "GET /test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".into(),
                 response: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".into(),
                 truncated: false,
+                tool: false,
             });
             Ok(Box::new(Smoke { app, frames: 0 }))
         }),

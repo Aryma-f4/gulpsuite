@@ -48,6 +48,10 @@ pub enum Event {
         response: String,
         /// Whether the traffic was carried over TLS.
         secure: bool,
+        /// Sent by a Gulpsuite tool (Scanner, the scan's own browser, Intruder, Repeater and the
+        /// like) rather than by a client of the operator's listener. Proxy history shows only
+        /// the operator's traffic; the Logger shows both.
+        tool: bool,
     },
     Held { id: u64, method: String, target: String, raw: String },
     /// A response parked for the operator to look at, change or let through.
@@ -714,7 +718,8 @@ impl Proxy {
     }
 
     /// Starts a listener of the scan's own on loopback, on an ephemeral port. Its traffic goes
-    /// through this proxy (same CA, history and options) but Intercept never holds it, the
+    /// through this proxy (same CA and options) and is recorded as tool traffic, so it reaches
+    /// the Logger but not Proxy history. Intercept never holds it, the
     /// user's cookie jar is neither sent nor changed, and a request `scope` refuses, or one to a
     /// logout URL, is answered `403` without reaching the network.
     pub async fn start_scan_listener(
@@ -1111,6 +1116,7 @@ impl Proxy {
                     request: raw,
                     response: response.clone(),
                     secure,
+                    tool: true,
                 });
                 Ok((status, response))
             }
@@ -1137,6 +1143,7 @@ impl Proxy {
             request,
             response,
             secure,
+            tool: true,
         });
     }
 
@@ -1420,6 +1427,7 @@ impl Proxy {
                     request: format_logged_request(&head, held_body.as_deref()),
                     response: "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".into(),
                     secure,
+                    tool: self.scan.is_some(),
                 });
                 return None;
             }
@@ -1589,6 +1597,7 @@ impl Proxy {
                                 request: resolve_logged_request(&head, held_body.as_deref(), req_body_task).await,
                                 response: edited,
                                 secure,
+                                tool: self.scan.is_some(),
                             });
                             return None;
                         }
@@ -1626,6 +1635,7 @@ impl Proxy {
                 request: resolve_logged_request(&head, held_body.as_deref(), req_body_task).await,
                 response,
                 secure,
+                tool: self.scan.is_some(),
             });
             return None;
         }
@@ -1690,6 +1700,7 @@ impl Proxy {
             request: resolve_logged_request(&head, held_body.as_deref(), req_body_task).await,
             response,
             secure,
+            tool: self.scan.is_some(),
         });
         match idle {
             Some((reader, writer)) if keep => Some(KeptAlive {
@@ -1906,6 +1917,7 @@ impl Proxy {
             request: format!("CONNECT {authority} HTTP/1.1\r\n\r\n"),
             response: "HTTP/1.1 200 Connection Established\r\n\r\n".into(),
             secure: true,
+            tool: self.scan.is_some(),
         });
     }
 }

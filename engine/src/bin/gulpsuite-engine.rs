@@ -53,9 +53,9 @@ fn event_to_json(event: &Event) -> Value {
     match event {
         Event::Listening { port } => json!({ "type": "listening", "port": port }),
         Event::ListenerStopped => json!({ "type": "listener-stopped" }),
-        Event::Tx { method, target, status, bytes, request, response, secure } => {
+        Event::Tx { method, target, status, bytes, request, response, secure, tool } => {
             json!({ "type": "tx", "method": method, "target": target, "status": status,
-                    "bytes": bytes, "request": request, "response": response, "secure": secure })
+                    "bytes": bytes, "request": request, "response": response, "secure": secure, "tool": tool })
         }
         Event::DnsListening { port } => json!({ "type": "dns-listening", "port": port }),
         Event::SmtpListening { port } => json!({ "type": "smtp-listening", "port": port }),

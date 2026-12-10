@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Proxy history stays readable during a scan.** Requests a tool sends (Scanner probes, the scan's own browser, Intruder, Repeater) are listed in the **Logger** and no longer in Proxy **HTTP history**, which now shows only traffic through your proxy listener. Tool traffic also no longer pushes your own traffic out of the 1,000-row history: when it is full, the oldest tool requests are dropped first. Your oldest requests are dropped only to keep the Logger's 250 newest tool requests. The `#` column numbers only your own requests.
+- **Selecting a row in Proxy history no longer jumps to another request.** When older rows were dropped from the full history, the selection, notes and highlights stayed at the same row number, which by then held a different request. They now stay with their request, and are cleared when it is dropped or the history is cleared.
+
 ## 0.3.0
 
 ### Added

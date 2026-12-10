@@ -545,6 +545,7 @@ fn target_proxy_organizer_logger_empty_states_and_intruder_subtabs_work() {
                 request: format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
                 response: format!("HTTP/1.1 {status} TEST\r\n\r\n"),
                 truncated: false,
+                tool: false,
             },
             42,
             &mut state.log_version,
@@ -807,6 +808,7 @@ fn context_menu_persists_across_frames_on_tables_and_message_panes() {
             response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}"
                 .into(),
             truncated: false,
+            tool: false,
         });
     harness.state_mut().log_version += 1;
     harness.get_by_label("Proxy").click();
@@ -978,6 +980,7 @@ fn generate_documentation_screenshots() {
                 request: req.into(),
                 response: resp.into(),
                 truncated: false,
+                tool: false,
             });
     }
     h_light.state_mut().log_version += 1;
@@ -1170,6 +1173,7 @@ fn http_history_uses_bounded_columns_and_whole_row_selection() {
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<title>History</title>"
                         .into(),
                 truncated: false,
+                tool: false,
             });
     }
     h.state_mut().log_version += 1;
@@ -1261,6 +1265,7 @@ fn http_history_search_includes_entries_older_than_300_rows() {
                 request: "GET / HTTP/1.1\r\nHost: history.test\r\n\r\n".into(),
                 response: "HTTP/1.1 200 OK\r\n\r\n".into(),
                 truncated: false,
+                tool: false,
             });
     }
     h.state_mut().log_version += 1;
@@ -1571,7 +1576,7 @@ fn sitemap_illustrations_follow_the_tree_palette() {
                 h.state_mut().log.push_back(gulpsuite::ui::app::Transaction {
                     method: "GET".into(), target: "https://example.test/docs/page?q=1".into(),
                     host: "example.test".into(), status: 200, secure: true, bytes: 0,
-                    request: String::new(), response: String::new(), truncated: false,
+                    request: String::new(), response: String::new(), truncated: false, tool: false,
                 });
                 h.state_mut().log_version += 1;
                 h.run();
@@ -1625,6 +1630,7 @@ fn site_map_tree_follows_arrow_keys_after_a_click() {
                 request: String::new().into(),
                 response: String::new().into(),
                 truncated: false,
+                tool: false,
             });
     }
     harness.state_mut().log_version += 1;
@@ -1713,6 +1719,7 @@ fn task_issue_and_audit_item_panes_show_the_captured_messages() {
         request: "GET /shop/item.php?id=7 HTTP/1.1\r\nHost: audit.test\r\nCookie: sid=abc\r\n\r\n".into(),
         response: "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npane-body-marker".into(),
         truncated: false,
+        tool: false,
     });
     h.state_mut().log_version += 1;
     h.state_mut().workspace.issues.upsert(IssueRecord::new(
@@ -1808,6 +1815,7 @@ fn request_in_browser_starts_on_the_clicked_request() {
         request: String::new().into(),
         response: String::new().into(),
         truncated: false,
+        tool: false,
     }]);
     assert_eq!(App::browser_start_url(Some("https://clicked.test/item?id=7"), &log), "https://clicked.test/item?id=7");
     assert_eq!(App::browser_start_url(None, &log), "https://newest.test/page");
@@ -1834,6 +1842,7 @@ fn proxy_history_filter_dialog_options_really_filter() {
             request: format!("GET {path} HTTP/1.1\r\nHost: filter.test\r\n\r\n").into(),
             response: response.into(),
             truncated: false,
+            tool: false,
         });
     }
     h.state_mut().log_version += 1;
@@ -2391,4 +2400,80 @@ fn starting_a_scan_stops_the_one_before_and_quitting_stops_the_last() {
     eframe::App::on_exit(h.state_mut(), None);
     assert!(third.is_stopped(), "quitting left the scan running");
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+fn history_row(path: &str, tool: bool) -> gulpsuite::ui::app::Transaction {
+    gulpsuite::ui::app::Transaction {
+        method: "GET".into(),
+        target: format!("https://history.test{path}"),
+        status: 200,
+        bytes: 42,
+        host: "history.test".into(),
+        secure: true,
+        request: "GET / HTTP/1.1\r\nHost: history.test\r\n\r\n".into(),
+        response: "HTTP/1.1 200 OK\r\n\r\n".into(),
+        truncated: false,
+        tool,
+    }
+}
+
+/// A scan's requests are the Logger's, not Proxy history's: the operator's own traffic stays
+/// readable while a scan runs.
+#[test]
+fn proxy_history_shows_the_operators_traffic_not_a_scans() {
+    let mut h = harness(true, 1000.0);
+    h.state_mut().record_history(history_row("/browsed", false), 42);
+    h.state_mut().record_history(history_row("/scanner-probe", true), 42);
+    h.get_by_label("Proxy").click();
+    h.run();
+    h.get_by_label("HTTP history").click();
+    h.run();
+    assert!(h.query_by_label("/browsed").is_some());
+    assert!(
+        h.query_by_label("/scanner-probe").is_none(),
+        "scan traffic flooded Proxy history"
+    );
+}
+
+/// The selected row, its note and its highlight stay on the same request while new traffic
+/// pushes older rows out of the history.
+#[test]
+fn proxy_history_selection_stays_on_its_row_while_old_rows_drop() {
+    use gulpsuite::ui::app::{LOG_CAPACITY, TOOL_LOG_RESERVE};
+    let mut h = harness(true, 1000.0);
+    h.state_mut().record_history(history_row("/first", false), 42);
+    for index in 0..300 {
+        h.state_mut().record_history(history_row(&format!("/early-probe-{index}"), true), 42);
+    }
+    h.state_mut().record_history(history_row("/picked", false), 42);
+    h.get_by_label("Proxy").click();
+    h.run();
+    h.get_by_label("HTTP history").click();
+    h.run();
+    h.get_by_label("/first").click();
+    h.run();
+    let first = h.state().panels.proxy_panel.selected.expect("row selected");
+    h.state_mut().panels.proxy_panel.notes.insert(first, "dropped with its row".into());
+    h.get_by_label("/picked").click();
+    h.run();
+    let picked = h.state().panels.proxy_panel.selected.expect("row selected");
+    h.state_mut().panels.proxy_panel.notes.insert(picked, "keep me".into());
+    h.state_mut().panels.proxy_panel.highlights.insert(picked, 3);
+    // A scan: its oldest requests, the ones before the picked row, are dropped first.
+    for index in 0..LOG_CAPACITY {
+        h.state_mut().record_history(history_row(&format!("/probe-{index}"), true), 42);
+    }
+    h.run();
+    // Then browsing again, until the oldest operator row, `/first`, is dropped too.
+    for index in 0..LOG_CAPACITY - 2 - TOOL_LOG_RESERVE + 1 {
+        h.state_mut().record_history(history_row(&format!("/later-{index}"), false), 42);
+    }
+    h.run();
+    assert!(h.state().log.iter().all(|tx| !tx.target.ends_with("/first")), "/first should be gone");
+    let state = h.state();
+    let selected = state.panels.proxy_panel.selected.expect("selection lost");
+    assert!(state.log[selected].target.ends_with("/picked"), "selection moved to another request");
+    assert_eq!(state.panels.proxy_panel.notes.get(&selected).map(String::as_str), Some("keep me"));
+    assert_eq!(state.panels.proxy_panel.highlights.get(&selected), Some(&3));
+    assert_eq!(state.panels.proxy_panel.notes.len(), 1, "a note was left on a dropped row");
 }

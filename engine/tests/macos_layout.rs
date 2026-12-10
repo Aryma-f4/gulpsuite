@@ -57,6 +57,7 @@ fn logger_content_cannot_paint_over_the_status_bar() {
                     ),
                     response: "HTTP/1.1 200 OK\r\n\r\nOK".into(),
                     truncated: false,
+                    tool: false,
                 });
                 app
             });
@@ -198,6 +199,7 @@ fn issue_one_logger_headers_align_with_populated_rows() {
                     request: "POST / HTTP/1.1\r\nHost: layout.test\r\n\r\n".into(),
                     response: "HTTP/1.1 201 Created\r\n\r\nOK".into(),
                     truncated: false,
+                    tool: false,
                 });
                 app
             });

@@ -2589,6 +2589,7 @@ mod tests {
                 request: String::new().into(),
                 response: response.into(),
                 truncated: false,
+                tool: false,
             });
         }
         let live = workspace.tasks.iter().find(|task| task.kind == TaskKind::LiveAudit).unwrap();
@@ -2781,7 +2782,7 @@ mod tests {
                 app.log.push_back(crate::ui::app::Transaction {
                     method: "GET".into(), target: format!("https://keyboard.test/{index}"),
                     status: 200, bytes: 0, host: "keyboard.test".into(), secure: true,
-                    request: String::new().into(), response: String::new().into(), truncated: false,
+                    request: String::new().into(), response: String::new().into(), truncated: false, tool: false,
                 });
             }
             app.view = view;

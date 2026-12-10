@@ -15,7 +15,7 @@ fn fixture(filter: &str, errors_only: bool) -> Harness<App> {
                 status: if i == 0 { 500 } else { 200 }, bytes: 2,
                 host: "logger.test".into(), secure: true,
                 request: format!("GET /item-{i} HTTP/1.1\r\nHost: logger.test\r\n\r\n"),
-                response: "HTTP/1.1 200 OK\r\n\r\nOK".into(), truncated: false,
+                response: "HTTP/1.1 200 OK\r\n\r\nOK".into(), truncated: false, tool: false,
             });
         }
         app
