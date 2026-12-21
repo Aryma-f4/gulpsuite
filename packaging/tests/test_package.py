@@ -160,6 +160,49 @@ class PackageTests(unittest.TestCase):
             self.assertFalse((prefix / 'gulpsuite').exists())
             self.assertTrue(sentinel.is_file())
 
+    def test_run_installer_payload_is_xz_compressed(self):
+        module = self.module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage, binary = self.fixture(root)
+            layout = root / 'layout'
+            module.assemble_layout('linux-x64', binary, stage, layout, '0.2.0')
+            run_file = root / 'setup.run'
+            module.build_linux_setup_run(layout, run_file, '0.2.0')
+            script, payload = run_file.read_bytes().split(b'\n__GULPSUITE_ARCHIVE_BELOW__\n', 1)
+            self.assertTrue(payload.startswith(b'\xfd7zXZ\x00'), 'the payload must be xz, not gzip')
+            self.assertIn(b'tar -xJf', script)
+            self.assertNotIn(b'tar -xzf', script)
+            self.assertIn(b'Gulpsuite setup needs xz to unpack', script, 'say so when xz is missing')
+
+    def test_deb_is_built_with_xz(self):
+        module = self.module()
+        command = module.deb_command(Path('layout'), Path('out.deb'))
+        self.assertEqual(command[:2], ['dpkg-deb', '--root-owner-group'])
+        self.assertIn('-Zxz', command)
+        self.assertEqual(command[-3:], ['--build', 'layout', 'out.deb'])
+
+    def test_macos_dmg_uses_lzma(self):
+        from unittest import mock
+        module = self.module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            layout = root / 'layout'
+            layout.mkdir()
+            artifact = root / 'Gulpsuite-0.1.0-macos-arm64.dmg'
+            calls = []
+
+            def fake_run(cmd, *args, **kwargs):
+                calls.append(cmd)
+                if cmd[:2] == ['hdiutil', 'create']:
+                    artifact.write_bytes(b'dmg')
+                return mock.MagicMock(returncode=0)
+
+            with mock.patch.object(module.subprocess, 'run', side_effect=fake_run):
+                module.build_macos_dmg(layout, artifact)
+            create = next(cmd for cmd in calls if cmd[:2] == ['hdiutil', 'create'])
+            self.assertEqual(create[create.index('-format') + 1], 'ULMO')
+
     def test_macos_dmg_retries_or_falls_back_to_makehybrid_on_resource_busy(self):
         from unittest import mock
         module = self.module()
@@ -183,6 +226,7 @@ class PackageTests(unittest.TestCase):
                     Path(cmd[out_idx]).write_bytes(b'hybrid-dmg')
                 elif cmd[:2] == ['hdiutil', 'convert']:
                     out_idx = cmd.index('-o') + 1
+                    self.assertEqual(cmd[cmd.index('-format') + 1], 'ULMO')
                     Path(cmd[out_idx]).write_bytes(b'udzo-dmg')
                 res = mock.MagicMock()
                 res.returncode = 0
@@ -195,6 +239,27 @@ class PackageTests(unittest.TestCase):
             self.assertTrue((layout / '.metadata_never_index').is_file())
             self.assertEqual(artifact.read_bytes(), b'udzo-dmg')
             self.assertFalse(artifact.with_suffix('.hybrid.dmg').exists())
+
+    def test_a_windows_setup_without_version_details_is_refused(self):
+        module = self.module()
+
+        def details(version):
+            values = {'CompanyName': 'Aryma-f4', 'ProductName': 'Gulpsuite', 'ProductVersion': version}
+            block = b''
+            for name, value in values.items():
+                key = f'{name}\0'.encode('utf-16-le')
+                block += b'\0' * (-(len(block) + 6) % 4) + key + b'\0' * (-(len(key) + 6) % 4)
+                block += f'{value}\0'.encode('utf-16-le')
+            return b'MZ' + block
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'gulpsuite-setup.exe'
+            exe.write_bytes(details('0.3.1'))
+            module.check_windows_details(exe, '0.3.1')
+            for content, version in ((b'MZ no resources', '0.3.1'), (details('0.3.10'), '0.3.1'), (details('0.3.0'), '0.3.1')):
+                exe.write_bytes(content)
+                with self.assertRaisesRegex(ValueError, 'version details'):
+                    module.check_windows_details(exe, version)
 
 
 if __name__ == '__main__':

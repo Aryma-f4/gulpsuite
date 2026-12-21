@@ -16,6 +16,9 @@ use eframe::egui::{self, Color32, Context, RichText, Stroke, Ui, Vec2};
 
 use crate::ui::theme::Theme;
 
+#[cfg(target_os = "windows")]
+mod windows_shell;
+
 pub const PUBLISHER: &str = "Aryma-f4";
 pub const REPO_URL: &str = "https://github.com/Aryma-f4/gulpsuite";
 pub const ATTACHED_BUNDLE_MAGIC: &[u8; 16] = b"GULPCHROMIUMZIP1";
@@ -324,7 +327,7 @@ pub fn uninstall_command(uninstaller: &Path, install_dir: &Path) -> String {
     )
 }
 
-/// The full path of a Windows system tool. Starting `tar`, `reg` or `wscript` by bare name would
+/// The full path of a Windows system tool. Starting `tar` by bare name would
 /// search the setup's own folder (usually Downloads) first, so a planted copy there would run; the
 /// System32 `tar` is also the bsdtar that can read the attached zip, unlike GNU tar from Git.
 pub fn system_tool(system_root: Option<&std::ffi::OsStr>, name: &str) -> PathBuf {
@@ -576,6 +579,10 @@ fn run_windows_hidden(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) {
     let _ = cmd.status();
 }
 
+/// Gulpsuite's entry in Windows' list of installed apps, under the current user.
+#[cfg(target_os = "windows")]
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Gulpsuite";
+
 fn register_windows_installation(
     destination: &Path,
     target_bin: &Path,
@@ -593,73 +600,37 @@ fn register_windows_installation(
     let uninst_path = destination.join("Uninstall.exe");
     let uninst_str = uninstall_command(&uninst_path, destination);
 
-    let reg_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Gulpsuite";
-    for (name, val) in [
-        ("DisplayName", "Gulpsuite"),
-        ("DisplayVersion", version),
-        ("Publisher", PUBLISHER),
-        ("DisplayIcon", ico_str.as_str()),
-        ("InstallLocation", &inst_dir),
-        ("UninstallString", &uninst_str),
-        ("URLInfoAbout", REPO_URL),
-    ] {
-        run_windows_hidden(
-            windows_tool("reg"),
-            &["add", reg_key, "/v", name, "/t", "REG_SZ", "/d", val, "/f"],
-        );
-    }
-    for (name, val) in [
-        ("NoModify", "1"),
-        ("NoRepair", "1"),
-        ("EstimatedSize", "28000"),
-    ] {
-        run_windows_hidden(
-            windows_tool("reg"),
-            &[
-                "add",
-                reg_key,
-                "/v",
-                name,
-                "/t",
-                "REG_DWORD",
-                "/d",
-                val,
-                "/f",
-            ],
-        );
-    }
-
-    if create_shortcut {
-        let vbs_path = std::env::temp_dir().join("gulpsuite_shortcuts.vbs");
-        let exe_escaped = exe_path.replace('"', "\"\"");
-        let dir_escaped = inst_dir.replace('"', "\"\"");
-        let ico_escaped = ico_str.replace('"', "\"\"");
-        let vbs = format!(
-            "On Error Resume Next\r\n\
-             Set ws = CreateObject(\"WScript.Shell\")\r\n\
-             Set fso = CreateObject(\"Scripting.FileSystemObject\")\r\n\
-             smDir = ws.ExpandEnvironmentStrings(\"%APPDATA%\") & \"\\Microsoft\\Windows\\Start Menu\\Programs\\Gulpsuite\"\r\n\
-             If Not fso.FolderExists(smDir) Then fso.CreateFolder(smDir)\r\n\
-             Set s1 = ws.CreateShortcut(smDir & \"\\Gulpsuite.lnk\")\r\n\
-             s1.TargetPath = \"{exe_escaped}\"\r\n\
-             s1.WorkingDirectory = \"{dir_escaped}\"\r\n\
-             s1.IconLocation = \"{ico_escaped}\"\r\n\
-             s1.Description = \"Gulpsuite by {PUBLISHER}\"\r\n\
-             s1.Save\r\n\
-             desk = ws.SpecialFolders(\"Desktop\")\r\n\
-             Set s2 = ws.CreateShortcut(desk & \"\\Gulpsuite.lnk\")\r\n\
-             s2.TargetPath = \"{exe_escaped}\"\r\n\
-             s2.WorkingDirectory = \"{dir_escaped}\"\r\n\
-             s2.IconLocation = \"{ico_escaped}\"\r\n\
-             s2.Description = \"Gulpsuite by {PUBLISHER}\"\r\n\
-             s2.Save\r\n"
-        );
-        if std::fs::write(&vbs_path, vbs).is_ok() {
-            let vbs_str = vbs_path.to_string_lossy();
-            run_windows_hidden(windows_tool("wscript"), &["//B", "//NoLogo", &vbs_str]);
-            let _ = std::fs::remove_file(&vbs_path);
+    // Best effort: Gulpsuite is installed and works without its entry or shortcuts.
+    #[cfg(target_os = "windows")]
+    {
+        for (name, value) in [
+            ("DisplayName", "Gulpsuite"),
+            ("DisplayVersion", version),
+            ("Publisher", PUBLISHER),
+            ("DisplayIcon", ico_str.as_str()),
+            ("InstallLocation", &inst_dir),
+            ("UninstallString", &uninst_str),
+            ("URLInfoAbout", REPO_URL),
+        ] {
+            let _ = windows_shell::set_text(UNINSTALL_KEY, name, value);
+        }
+        for (name, value) in [("NoModify", 1), ("NoRepair", 1), ("EstimatedSize", 28000)] {
+            let _ = windows_shell::set_number(UNINSTALL_KEY, name, value);
+        }
+        if create_shortcut {
+            let shortcut = windows_shell::Shortcut {
+                target: target_bin,
+                folder: destination,
+                icon: Path::new(&ico_str),
+                description: &format!("Gulpsuite by {PUBLISHER}"),
+            };
+            for link in windows_shell::shortcut_paths() {
+                let _ = windows_shell::create_shortcut(&link, &shortcut);
+            }
         }
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (inst_dir, ico_str, uninst_str, version, create_shortcut);
 }
 
 /// Removes installed application files while preserving user browser profiles and project data.
@@ -695,14 +666,8 @@ pub fn perform_uninstall(destination: &Path, platform: &str) -> Result<(), Strin
         let _ = std::fs::remove_dir(destination.join("resources"));
         let _ = std::fs::remove_dir(destination);
         if platform == "windows-x64" {
-            run_windows_hidden(
-                windows_tool("reg"),
-                &[
-                    "delete",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Gulpsuite",
-                    "/f",
-                ],
-            );
+            #[cfg(target_os = "windows")]
+            let _ = windows_shell::delete_key(UNINSTALL_KEY);
         }
     }
     Ok(())
@@ -1213,7 +1178,7 @@ mod tests {
             PathBuf::from(r"C:\Windows").join("System32").join("tar.exe")
         );
         // Without SystemRoot the standard location is still used, never a bare name.
-        assert_eq!(system_tool(None, "reg"), PathBuf::from(r"C:\Windows").join("System32").join("reg.exe"));
+        assert_eq!(system_tool(None, "tar"), PathBuf::from(r"C:\Windows").join("System32").join("tar.exe"));
     }
 
     fn payload_scratch(tag: &str) -> PathBuf {

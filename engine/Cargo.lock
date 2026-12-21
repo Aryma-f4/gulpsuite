@@ -1446,6 +1446,7 @@ dependencies = [
  "tokio-rustls",
  "url",
  "webpki-roots",
+ "windows 0.61.3",
  "windows-sys 0.61.2",
 ]
 

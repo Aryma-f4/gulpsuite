@@ -196,6 +196,25 @@ def archive_entries(archive, prefix, max_expanded):
     return entries, total
 
 
+# Gulpsuite runs Chromium in English, so only the English language files ship: Chromium falls back
+# to en-US when the system language has no file. The others are about 50 MB unpacked.
+KEPT_LPROJ = {'en.lproj', 'Base.lproj'}
+KEPT_LOCALE_PAK = 'en-US'
+
+
+def unused_locale(path):
+    """True for a Chromium language file or folder other than English (`locales/*.pak` on Linux and
+    Windows, `*.lproj` on macOS)."""
+    parts = PurePosixPath(path).parts
+    if any(part.endswith('.lproj') and part not in KEPT_LPROJ for part in parts):
+        return True
+    if len(parts) >= 2 and parts[-2] == 'locales':
+        name = parts[-1]
+        if name.endswith('.pak') or name.endswith('.pak.info'):
+            return name.split('.pak', 1)[0] != KEPT_LOCALE_PAK
+    return False
+
+
 def stage_archive(path, entry, destination, max_expanded=MAX_EXPANDED):
     destination = Path(destination)
     if destination.exists():
@@ -205,6 +224,7 @@ def stage_archive(path, entry, destination, max_expanded=MAX_EXPANDED):
         raise ValueError('Chromium archive checksum mismatch')
     with zipfile.ZipFile(path) as archive:
         entries, total = archive_entries(archive, prefix, max_expanded)
+        entries = [(info, rel) for info, rel in entries if not unused_locale(rel.as_posix())]
         files = {str(rel) for info, rel in entries if not info.is_dir()}
         if entry['executable'] not in files:
             raise ValueError('browser executable missing')

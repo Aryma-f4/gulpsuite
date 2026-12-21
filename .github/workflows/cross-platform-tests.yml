@@ -20,6 +20,8 @@ on:
       - packaging/chromium-lock.json
       - .github/workflows/cross-platform-tests.yml
   workflow_dispatch:
+  # release.yml runs these before it publishes.
+  workflow_call:
 
 permissions:
   contents: read
@@ -56,7 +58,7 @@ jobs:
         # crash_dialog and crash_e2e run the real binary with debug-only test panics, so they stay
         # in this debug (non-release) step. Neither opens a window, and the dialog tests never
         # render, so no display or GPU is needed.
-        run: cargo test --locked --manifest-path engine/Cargo.toml --test scanner_e2e --test session_e2e --test logged_in_scan_e2e --test browser_launch --test tls_e2e --test crash_dialog --test crash_e2e
+        run: cargo test --locked --manifest-path engine/Cargo.toml --test scanner_e2e --test session_e2e --test logged_in_scan_e2e --test browser_launch --test tls_e2e --test crash_dialog --test crash_e2e --test crash_signals
       - uses: actions/setup-python@v5
         if: runner.os == 'macOS'
         with:

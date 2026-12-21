@@ -21,15 +21,17 @@ If Windows Application Control blocks the bundled Chromium executable (for examp
 
 ## Building Native Setup Installer Packages (`dist/`)
 
-1. Stage the pinned Chromium archive from `packaging/chromium-lock.json` and render third-party credits:
+1. Stage the pinned Chromium archive from `packaging/chromium-lock.json` and render third-party credits. Staging keeps only Chromium's English language files (`locales/en-US.pak`, `en.lproj`); Chromium falls back to English on any system language:
    ```sh
    python3 packaging/chromium.py stage --platform macos-arm64 --destination .build/browser-stage
    python3 packaging/chromium.py credits --platform macos-arm64 --destination .build/browser-stage
    ```
-2. Build the native setup installers:
+2. Build the program with the `dist` profile (link-time optimisation; smaller than `--release`, slower to build), then the native setup installers:
    ```sh
-   python3 packaging/package.py --platform macos-arm64 --binary engine/target/release/gulpsuite --stage .build/browser-stage --output dist --development
+   cargo build --locked --profile dist --manifest-path engine/Cargo.toml --bin gulpsuite --bin gulpsuite-setup
+   python3 packaging/package.py --platform macos-arm64 --binary engine/target/dist/gulpsuite --stage .build/browser-stage --output dist --development
    ```
+   The `.dmg` is LZMA-compressed (`ULMO`): smallest, but slow to run from while mounted (about 2 minutes to the first Chromium start, against 4 seconds to copy to Applications). The Linux `.run` and `.deb` use xz. The `.run` setup needs `xz` on the target system (`xz-utils` on Debian/Ubuntu).
 
 ### Produced Setup Installers by Platform
 

@@ -34,16 +34,20 @@ jobs:
             exit 1
           fi
 
+  tests:
+    needs: check-version
+    uses: ./.github/workflows/cross-platform-tests.yml
+
   build-installers:
     needs: check-version
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { runner: macos-15, platform: macos-arm64, binary: engine/target/release/gulpsuite }
-          - { runner: macos-15-intel, platform: macos-x64, binary: engine/target/release/gulpsuite }
-          - { runner: windows-2022, platform: windows-x64, binary: engine/target/release/gulpsuite.exe }
-          - { runner: ubuntu-24.04, platform: linux-x64, binary: engine/target/release/gulpsuite }
+          - { runner: macos-15, platform: macos-arm64, binary: engine/target/dist/gulpsuite }
+          - { runner: macos-15-intel, platform: macos-x64, binary: engine/target/dist/gulpsuite }
+          - { runner: windows-2022, platform: windows-x64, binary: engine/target/dist/gulpsuite.exe }
+          - { runner: ubuntu-24.04, platform: linux-x64, binary: engine/target/dist/gulpsuite }
     runs-on: ${{ matrix.runner }}
     env:
       CARGO_BUILD_JOBS: '2'
@@ -68,7 +72,7 @@ jobs:
 
       - name: Build release binaries
         run: |
-          cargo build --locked --release --manifest-path engine/Cargo.toml --bin gulpsuite --bin gulpsuite-setup
+          cargo build --locked --profile dist --manifest-path engine/Cargo.toml --bin gulpsuite --bin gulpsuite-setup
 
       - name: Stage pinned Chromium
         run: python packaging/chromium.py stage --platform '${{ matrix.platform }}' --destination .build/browser-stage
@@ -94,6 +98,30 @@ jobs:
           fi
           python packaging/package.py --platform '${{ matrix.platform }}' --binary '${{ matrix.binary }}' --stage .build/browser-stage --output dist --development
 
+      - name: Install the Windows setup and check what it registers
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $installer = (Get-ChildItem dist/*-setup.exe).FullName
+          $version = [regex]::Match((Get-Content -Raw engine/Cargo.toml), '(?m)^version = "(.+?)"').Groups[1].Value
+          $details = (Get-Item $installer).VersionInfo
+          $details | Format-List ProductName, CompanyName, ProductVersion | Out-String | Write-Host
+          if ($details.ProductName -ne 'Gulpsuite' -or $details.ProductVersion -ne $version) { throw 'Setup has no version details' }
+          $dir = Join-Path $env:RUNNER_TEMP 'Gulpsuite Installed'
+          $process = Start-Process -Wait -PassThru $installer -ArgumentList '/S', "/D=$dir"
+          if ($process.ExitCode -ne 0) { throw 'Installer failed' }
+          if (-not (Test-Path "$dir/gulpsuite.exe")) { throw 'gulpsuite.exe is missing' }
+          if (-not (Test-Path "$dir/resources/chromium/chrome.exe")) { throw 'Chromium is missing' }
+          $entry = Get-ItemProperty 'HKCU:/Software/Microsoft/Windows/CurrentVersion/Uninstall/Gulpsuite'
+          if ($entry.DisplayVersion -ne $version -or $entry.Publisher -ne 'Aryma-f4') { throw 'Installed apps entry is wrong' }
+          $shell = New-Object -ComObject WScript.Shell
+          foreach ($folder in "$([Environment]::GetFolderPath('Programs'))/Gulpsuite", [Environment]::GetFolderPath('Desktop')) {
+            $link = Join-Path $folder 'Gulpsuite.lnk'
+            if (-not (Test-Path $link)) { throw "No shortcut at $link" }
+            if ($shell.CreateShortcut($link).TargetPath -ne (Join-Path $dir 'gulpsuite.exe')) { throw "Wrong target in $link" }
+          }
+
       - name: Upload installers to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -111,8 +139,9 @@ jobs:
           done
 
   publish:
-    # Runs only when every platform built and uploaded, so a published release is never missing one.
-    needs: build-installers
+    # Runs only when every platform passed its tests, built and uploaded, so a published release is
+    # never missing or broken on one.
+    needs: [tests, build-installers]
     runs-on: ubuntu-24.04
     steps:
       - name: Publish the release

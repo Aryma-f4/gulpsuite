@@ -47,6 +47,7 @@ libc = "0.2"
 objc = "0.2.7"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
@@ -54,6 +55,14 @@ egui_kittest = { version = "=0.33.3", features = ["eframe", "snapshot", "wgpu"] 
 
 [profile.release]
 opt-level = 2
+
+# The published installers. Link-time optimisation across all crates in one codegen unit makes the
+# program about 38% smaller (24 MB to 15 MB). Symbols stay, so crash reports keep function names.
+# Only release.yml builds with it: tests in `--release` keep the faster release profile.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 accesskit_macos = "=0.22.2"

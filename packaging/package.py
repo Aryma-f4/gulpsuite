@@ -232,9 +232,15 @@ if [ "$INTERACTIVE" = "1" ]; then
   fi
 fi
 
+# The payload is xz. GNU tar unpacks it with the `xz` program; bsdtar has it built in.
+if ! command -v xz >/dev/null 2>&1 && ! tar --version 2>/dev/null | grep -q bsdtar; then
+  echo "Gulpsuite setup needs xz to unpack. Install it (xz-utils on Debian/Ubuntu, xz on Fedora/Arch) and run setup again." >&2
+  exit 1
+fi
+
 mkdir -p "$PREFIX" "$BIN_DIR" "$DESKTOP_DIR"
 ARCHIVE_LINE=$(awk '/^__GULPSUITE_ARCHIVE_BELOW__$/ {{print NR + 1; exit 0;}}' "$0")
-tail -n +"$ARCHIVE_LINE" "$0" | tar -xzf - -C "$PREFIX"
+tail -n +"$ARCHIVE_LINE" "$0" | tar -xJf - -C "$PREFIX"
 chmod 0755 "$PREFIX/gulpsuite"
 ln -sf "$PREFIX/gulpsuite" "$BIN_DIR/gulpsuite"
 sed "s|/opt/gulpsuite/gulpsuite|$PREFIX/gulpsuite|g" <<'DESKTOP' > "$DESKTOP_DIR/gulpsuite.desktop"
@@ -265,10 +271,11 @@ __GULPSUITE_ARCHIVE_BELOW__
               .replace('__CHROME_EXECUTABLE__', executable)
               .replace('__APPARMOR_PATH__', APPARMOR_PROFILE_PATH)
               .encode('utf-8'))
-    with tempfile.NamedTemporaryFile(suffix='.tar.gz', delete=False, dir=artifact.parent) as tmp_tar:
+    with tempfile.NamedTemporaryFile(suffix='.tar.xz', delete=False, dir=artifact.parent) as tmp_tar:
         tar_path = Path(tmp_tar.name)
     try:
-        with tarfile.open(tar_path, 'w:gz') as archive:
+        # xz: about 30% smaller than gzip on the bundled Chromium.
+        with tarfile.open(tar_path, 'w:xz', preset=6) as archive:
             app_dir = layout / 'opt/gulpsuite'
             for item in sorted(app_dir.iterdir()):
                 archive.add(item, arcname=item.name, filter=root_owned)
@@ -501,6 +508,24 @@ def build_macos_pkg(layout, artifact, version, scratch):
     return artifact
 
 
+def deb_command(layout, artifact):
+    """The `dpkg-deb` call for the `.deb`: xz at its default level, smaller than the zstd some
+    distributions' dpkg uses by default, and readable by every dpkg in use."""
+    return ['dpkg-deb', '--root-owner-group', '-Zxz', '--build', str(layout), str(artifact)]
+
+
+def check_windows_details(exe, version):
+    """Fails unless `exe` names its product, publisher and version, as Properties > Details shows
+    them. The engine build leaves them out when it finds no `windres`; a setup without them looks
+    anonymous to users and suspicious to virus scanners."""
+    data = Path(exe).read_bytes()
+    for name, value in (('ProductName', 'Gulpsuite'), ('CompanyName', 'Aryma-f4'), ('ProductVersion', version)):
+        # A version resource stores both as UTF-16, the value padded to a 4-byte boundary.
+        pattern = re.escape(f'{name}\0'.encode('utf-16-le')) + b'(?:\0\0)?' + re.escape(f'{value}\0'.encode('utf-16-le'))
+        if not re.search(pattern, data):
+            raise ValueError(f'{Path(exe).name} has no {name} {value} in its version details')
+
+
 def build_windows_sfx_setup(setup_bin, resources_dir, artifact):
     """Builds a self-extracting Windows GUI Setup Wizard executable (`Gulpsuite-*-windows-x64-setup.exe`)
     by appending a ZIP archive of `resources/` (`chromium-manifest.json` + `chromium/chrome.exe` + DLLs)
@@ -530,12 +555,12 @@ def build_windows_sfx_setup(setup_bin, resources_dir, artifact):
 
 
 def build_macos_dmg(layout, artifact):
-    """Creates a compressed UDZO macOS disk image (.dmg) from `layout` with full protection
+    """Creates a LZMA-compressed (ULMO, macOS 10.15+) disk image (.dmg) from `layout` with full protection
     against macOS 14/15 `hdiutil: create failed - Resource busy` runner lock races:
       1. Writes `.metadata_never_index` so Spotlight (`mds`/`mdworker`) never indexes the temp mount.
-      2. Retries `hdiutil create -fs HFS+ -format UDZO` up to 5 times, force-detaching any stale
+      2. Retries `hdiutil create -fs HFS+ -format ULMO` up to 5 times, force-detaching any stale
          `/Volumes/Gulpsuite*` mount and syncing between attempts.
-      3. Falls back to mountless `hdiutil makehybrid -hfs` + `hdiutil convert -format UDZO` if the
+      3. Falls back to mountless `hdiutil makehybrid -hfs` + `hdiutil convert -format ULMO` if the
          kernel diskimages-helper remains busy.
     """
     import time
@@ -557,7 +582,7 @@ def build_macos_dmg(layout, artifact):
             '-volname', volname,
             '-srcfolder', str(layout),
             '-fs', 'HFS+',
-            '-format', 'UDZO',
+            '-format', 'ULMO',
             '-ov',
             str(artifact),
         ])
@@ -582,7 +607,7 @@ def build_macos_dmg(layout, artifact):
         subprocess.run([
             'hdiutil', 'convert',
             str(hybrid_dmg),
-            '-format', 'UDZO',
+            '-format', 'ULMO',
             '-ov',
             '-o', str(artifact),
         ], check=True)
@@ -632,10 +657,11 @@ def create_installer(platform, binary, stage, output, version, development):
                 build_arch_pkg(layout, arch_artifact, version)
                 arch_sum = chromium.digest(arch_artifact)
                 arch_artifact.with_suffix('.gz.sha256').write_text(f'{arch_sum}  {arch_artifact.name}\n')
-            subprocess.run(['dpkg-deb', '--root-owner-group', '--build', str(layout), str(artifact)], check=True)
+            subprocess.run(deb_command(layout, artifact), check=True)
         else:
             setup_bin = binary.parent / 'gulpsuite-setup.exe'
             if setup_bin.is_file():
+                check_windows_details(setup_bin, version)
                 build_windows_sfx_setup(setup_bin, stage / 'resources', artifact)
             else:
                 subprocess.run(['makensis', f'/DAPPDIR={layout.resolve()}', f'/DOUTPUT={artifact}',

@@ -58,6 +58,55 @@ class ChromiumTests(unittest.TestCase):
             credits = (destination / 'resources/chromium/THIRD-PARTY-CREDITS.html').read_text()
             self.assertIn('upstream notice', credits)
 
+    def test_staging_keeps_only_the_english_language_files(self):
+        module = self.module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / 'browser.zip'
+            with zipfile.ZipFile(archive, 'w') as out:
+                out.writestr('chrome-linux/chrome', b'fake-browser')
+                out.writestr('chrome-linux/LICENSE', b'upstream notice')
+                out.writestr('chrome-linux/locales/en-US.pak', b'en')
+                out.writestr('chrome-linux/locales/en-US.pak.info', b'en info')
+                out.writestr('chrome-linux/locales/id.pak', b'id')
+                out.writestr('chrome-linux/locales/ja.pak.info', b'ja info')
+                out.writestr('chrome-linux/resources.pak', b'not a locale')
+                out.writestr('chrome-linux/Chromium.app/Resources/en.lproj/Strings.strings', b'en')
+                out.writestr('chrome-linux/Chromium.app/Resources/Base.lproj/Main.nib', b'base')
+                out.writestr('chrome-linux/Chromium.app/Resources/de.lproj/Strings.strings', b'de')
+                out.writestr('chrome-linux/Chromium.app/Resources/pt_BR.lproj/Strings.strings', b'pt')
+            entry = {'platform': 'linux-x64', 'revision': '123',
+                     'url': 'https://storage.googleapis.com/chromium-browser-snapshots/Linux_x64/123/chrome-linux.zip',
+                     'sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
+                     'executable': 'chrome', 'notices': ['LICENSE']}
+            destination = root / 'staging'
+            module.stage_archive(archive, entry, destination)
+            chromium = destination / 'resources/chromium'
+            kept = sorted(p.relative_to(chromium).as_posix() for p in chromium.rglob('*') if p.is_file())
+            self.assertEqual(kept, [
+                'Chromium.app/Resources/Base.lproj/Main.nib',
+                'Chromium.app/Resources/en.lproj/Strings.strings',
+                'LICENSE',
+                'chrome',
+                'locales/en-US.pak',
+                'locales/en-US.pak.info',
+                'resources.pak',
+            ])
+            self.assertFalse((chromium / 'Chromium.app/Resources/de.lproj').exists(), 'no empty language folders')
+
+    def test_unused_locale_rule(self):
+        module = self.module()
+        unused = module.unused_locale
+        self.assertTrue(unused('locales/id.pak'))
+        self.assertTrue(unused('locales/zh-TW.pak.info'))
+        self.assertTrue(unused('A.app/Contents/Frameworks/F.framework/Versions/1/Resources/fr.lproj/x.pak'))
+        self.assertTrue(unused('A.app/Resources/pt_BR.lproj'))
+        self.assertFalse(unused('locales/en-US.pak'))
+        self.assertFalse(unused('A.app/Resources/en.lproj/x.strings'))
+        self.assertFalse(unused('A.app/Resources/Base.lproj/x.nib'))
+        self.assertFalse(unused('resources.pak'))
+        self.assertFalse(unused('chrome'))
+
     def test_stages_browser_and_manifest_in_spaced_path(self):
         module = self.module()
         with tempfile.TemporaryDirectory() as tmp:
