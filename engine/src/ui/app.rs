@@ -786,6 +786,13 @@ impl App {
         if let Some(dir) = crate::crash::crash_dir() {
             app.attach_crash_session(dir, time::OffsetDateTime::now_utc());
         }
+        // Ctrl+C, a closed terminal or a logout closes the window like its close button does.
+        crate::crash::on_stop_signal(move || {
+            ctx.send_viewport_cmd_to(
+                eframe::egui::ViewportId::ROOT,
+                eframe::egui::ViewportCommand::Close,
+            );
+        });
         app
     }
 

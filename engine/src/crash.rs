@@ -13,6 +13,9 @@ use std::sync::{Mutex, OnceLock};
 use regex::Regex;
 use time::{OffsetDateTime, UtcOffset};
 
+#[cfg(unix)]
+mod signals;
+
 /// At most this many report files (of any outcome) are kept.
 pub const MAX_REPORTS: usize = 20;
 /// Upper bound for the whole issue URL, in characters.
@@ -23,6 +26,7 @@ const MAX_TITLE_CHARS: usize = 80;
 const MARKER_PREFIX: &str = "running-";
 const PANIC_HEADER: &str = "Gulpsuite crash report";
 const EXIT_HEADER: &str = "Gulpsuite closed unexpectedly";
+const ENDED_BY: &str = "Ended by: ";
 const TRUNCATION_NOTE: &str =
     "\n\n(Report truncated. The full report is on your clipboard and in the crash folder.)";
 const REDACTED: &str = "<redacted>";
@@ -209,10 +213,23 @@ pub fn format_unexpected_exit_report(
     os: &str,
     arch: &str,
     previous_launch: &str,
+    ended_by: &str,
 ) -> String {
     format!(
-        "{EXIT_HEADER}\nVersion: {version}\nOS: {os} {arch}\nPrevious launch: {previous_launch}\n"
+        "{EXIT_HEADER}\nVersion: {version}\nOS: {os} {arch}\nPrevious launch: {previous_launch}\n{ENDED_BY}{ended_by}\n"
     )
+}
+
+/// What the running marker of a crashed run says ended it: the signal its handler noted, if any.
+fn ended_by(marker: &str) -> &'static str {
+    match marker.lines().find_map(|line| line.strip_prefix("signal ")) {
+        Some("SIGSEGV") => "SIGSEGV (invalid memory access)",
+        Some("SIGBUS") => "SIGBUS (invalid memory access)",
+        Some("SIGILL") => "SIGILL (invalid instruction)",
+        Some("SIGFPE") => "SIGFPE (arithmetic error)",
+        Some("SIGABRT") => "SIGABRT (aborted)",
+        _ => "unknown (for example force-quit, out of memory or a power loss)",
+    }
 }
 
 /// Pure report builder used by the panic hook: redacts and truncates the message, redacts the
@@ -462,14 +479,15 @@ fn read_stale_marker(marker: &Path) -> Option<String> {
     Some(launched)
 }
 
-fn write_unexpected_exit_report(dir: &Path, launched: &str, now: OffsetDateTime) -> Option<PathBuf> {
-    let launched = launched.trim();
+fn write_unexpected_exit_report(dir: &Path, marker: &str, now: OffsetDateTime) -> Option<PathBuf> {
+    let launched = marker.lines().next().unwrap_or("").trim();
     let launched = if launched.is_empty() { "unknown" } else { launched };
     let text = format_unexpected_exit_report(
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
         &redact(launched),
+        ended_by(marker),
     );
     write_report(dir, &text, now).ok()
 }
@@ -502,6 +520,8 @@ pub fn start_session(dir: &Path, now: OffsetDateTime) -> Vec<PathBuf> {
             // launch; it is then never taken for stale, so no false report is shown.
             let _ = file.try_lock();
             let _ = io::Write::write_all(&mut file, rfc3339(now).as_bytes());
+            #[cfg(unix)]
+            signals::set_marker(std::os::fd::AsRawFd::as_raw_fd(&file));
             sessions.push(Session {
                 dir: dir.to_path_buf(),
                 marker,
@@ -520,10 +540,39 @@ pub fn end_session(dir: &Path) {
         index.map(|i| sessions.remove(i))
     };
     if let Some(session) = session {
+        // Before the file is closed: its number may be reused at once.
+        #[cfg(unix)]
+        signals::set_marker(-1);
         let marker = session.marker.clone();
         drop(session);
         let _ = fs::remove_file(marker);
     }
+}
+
+/// Ends every session of this process cleanly.
+#[cfg(unix)]
+fn end_all_sessions() {
+    let dirs: Vec<PathBuf> = sessions().iter().map(|s| s.dir.clone()).collect();
+    for dir in dirs {
+        end_session(&dir);
+    }
+}
+
+/// Handles the signals that end the app on Linux and macOS: one that asks it to stop (Ctrl+C, a
+/// closed terminal, `kill`, a logout) ends the session, so it is not reported as a crash, and one
+/// that means it crashed is named in the next start's report. Does nothing on Windows.
+pub fn watch_signals() {
+    #[cfg(unix)]
+    signals::watch();
+}
+
+/// Sets how a stop signal closes the app. Called on another thread; the app is ended if it has
+/// not closed a few seconds later, or at a second signal. Without it the app is ended at once.
+pub fn on_stop_signal(close: impl Fn() + Send + 'static) {
+    #[cfg(unix)]
+    signals::set_close(Box::new(close));
+    #[cfg(not(unix))]
+    let _ = close;
 }
 
 fn message_line(report_text: &str) -> Option<&str> {
@@ -542,7 +591,15 @@ pub fn issue_title(report_text: &str) -> String {
             .filter(|l| !l.is_empty())
             .unwrap_or("Gulpsuite crash"),
     };
-    truncate_chars(&format!("Crash: {subject}"), MAX_TITLE_CHARS)
+    // An unexpected exit has no message; the signal tells one such report from another.
+    let signal = report_text
+        .lines()
+        .find_map(|line| line.strip_prefix(ENDED_BY))
+        .and_then(|cause| cause.split(' ').next())
+        .filter(|cause| subject == EXIT_HEADER && cause.starts_with("SIG"))
+        .map(|signal| format!(" ({signal})"))
+        .unwrap_or_default();
+    truncate_chars(&format!("Crash: {subject}{signal}"), MAX_TITLE_CHARS)
 }
 
 fn build_issue_url(repo: &str, title: &str, body: &str) -> String {
@@ -1155,7 +1212,7 @@ mod tests {
     fn read_report_detects_kind() {
         let dir = temp_dir("kind");
         let panic_text = format_panic_report("0.3.0", "macos", "aarch64", "main", "a.rs:1:1", "boom", "f");
-        let exit_text = format_unexpected_exit_report("0.3.0", "macos", "aarch64", "2026-01-01T00:00:00Z");
+        let exit_text = format_unexpected_exit_report("0.3.0", "macos", "aarch64", "2026-01-01T00:00:00Z", "unknown");
         let a = write_report(&dir, &panic_text, t0()).unwrap();
         let b = write_report(&dir, &exit_text, t0() + Duration::seconds(1)).unwrap();
         assert_eq!(read_report(&a).unwrap().kind, CrashKind::Panic);
@@ -1245,7 +1302,7 @@ mod tests {
         );
         let exit = report_from_text(
             Path::new("d"),
-            format_unexpected_exit_report("0.3.0", "m", "a", "2026-01-01T00:00:00Z"),
+            format_unexpected_exit_report("0.3.0", "m", "a", "2026-01-01T00:00:00Z", "unknown"),
         );
         assert!(duplicate_key(&a).is_some());
         assert_eq!(duplicate_key(&a), duplicate_key(&b));

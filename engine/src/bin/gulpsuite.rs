@@ -24,6 +24,7 @@ fn main() -> eframe::Result<()> {
 
     if let Some(dir) = crash::crash_dir() {
         crash::install(dir, true);
+        crash::watch_signals();
     }
     test_panic();
 

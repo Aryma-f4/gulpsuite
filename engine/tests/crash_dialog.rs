@@ -125,7 +125,7 @@ fn dont_report_returns_dismiss_and_apply_marks_file() {
 fn unexpected_exit_dialog_uses_its_title() {
     let dir = temp_dir("exit");
     let text =
-        crash::format_unexpected_exit_report("0.2.6", "macos", "aarch64", "2026-12-08T00:00:00Z");
+        crash::format_unexpected_exit_report("0.2.6", "macos", "aarch64", "2026-12-08T00:00:00Z", "unknown");
     let report = crash::read_report(&write(&dir, &text)).unwrap();
     assert_eq!(report.kind, CrashKind::UnexpectedExit);
     let dialog = CrashDialog::new(report);
