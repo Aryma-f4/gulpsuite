@@ -27,7 +27,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: cross-platform-tests-${{ github.ref }}
+  # The workflow name is the caller's: a release's tests and the tag's own run must not cancel
+  # each other.
+  group: cross-platform-tests-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
