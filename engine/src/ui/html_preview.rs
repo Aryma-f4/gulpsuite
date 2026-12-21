@@ -77,9 +77,12 @@ pub fn render_with_options(
     external: bool,
     base_url: Option<&str>,
 ) -> Result<Pixels, String> {
+    // The clock alone does not tell two previews apart: it ticks in microseconds on macOS.
+    static PREVIEWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "gulpsuite-preview-{}-{}",
+        "gulpsuite-preview-{}-{}-{}",
         std::process::id(),
+        PREVIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
