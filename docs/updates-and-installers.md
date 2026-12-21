@@ -31,7 +31,7 @@ Gulpsuite detects a `.deb` or Arch installation from the dpkg or pacman database
 ## Windows notes
 
 - Setup runs `tar.exe`, `reg.exe`, and `wscript.exe` from `%SystemRoot%\System32`, not from `PATH`.
-- **Apps & features** uninstalls with `"<folder>\Uninstall.exe" --uninstall --prefix "<folder>"`.
+- **Apps & features** uninstalls with `"<folder>\Uninstall.exe" --uninstall --prefix "<folder>"`. It removes the desktop and Start menu shortcuts that start that copy, and keeps those of another installation.
 
 ## Linux notes
 
@@ -41,7 +41,7 @@ Gulpsuite detects a `.deb` or Arch installation from the dpkg or pacman database
 ## Known limitations
 
 - On Ubuntu 24.04, the bundled Chromium may fail to start because of AppArmor restrictions on unprivileged user namespaces. This has not been tested on a Linux machine.
-- Windows uninstall can leave the icon, Start Menu and desktop shortcuts, and the installation folder.
+- Windows uninstall leaves the installation folder with `Uninstall.exe` in it, because a running program cannot delete itself.
 - Windows shortcuts can fail when the user name contains non-ASCII characters.
 - `install.sh` installs a fresh copy; it does not upgrade an existing installation.
 

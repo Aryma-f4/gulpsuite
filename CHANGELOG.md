@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **The installed Windows app saves crash reports.** The `gulpsuite.exe` that the Windows setup installs closed without a crash report when it crashed, and could not open the window that offers to report one. It now starts exactly like the other builds, with the same window size: 1360 × 820, at least 860 × 540.
+- **Uninstalling on Windows removes the shortcuts and the icon.** The desktop and Start menu shortcuts and `gulpsuite.ico` were left behind. A shortcut that starts another copy of Gulpsuite stays, and the Start menu's `Gulpsuite` folder is removed only when it is empty.
+
 ## 0.3.1
 
 ### Changed

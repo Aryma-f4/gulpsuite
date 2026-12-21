@@ -649,11 +649,17 @@ pub fn perform_uninstall(destination: &Path, platform: &str) -> Result<(), Strin
             std::fs::remove_dir_all(&app_dir).map_err(|e| e.to_string())?;
         }
     } else {
+        // While the files are still there, so that Windows can tell which program a shortcut starts.
+        #[cfg(target_os = "windows")]
+        if platform == "windows-x64" {
+            windows_shell::remove_shortcuts(&destination.join("gulpsuite.exe"));
+        }
         for rel in [
             "resources/chromium",
             "resources/chromium-manifest.json",
             "gulpsuite",
             "gulpsuite.exe",
+            "gulpsuite.ico",
             "Uninstall.exe",
         ] {
             let p = destination.join(rel);
@@ -1224,6 +1230,25 @@ mod tests {
         let chosen = choose_payload_binary(&dir, "windows-x64", Some(&setup)).unwrap();
         assert_eq!(chosen, dir.join("gulpsuite.exe"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Not on Windows, where this would also remove the user's own "Installed apps" entry.
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn uninstalling_the_windows_app_leaves_none_of_its_files() {
+        let root = payload_scratch("win-uninstall");
+        std::fs::write(root.join("gulpsuite.exe"), b"app").unwrap();
+        let dest = root.join("dest");
+        perform_install(&root, &dest, "windows-x64", "0.0.2", false, false, |_, _| {}).unwrap();
+        assert!(dest.join("gulpsuite.ico").is_file());
+
+        perform_uninstall(&dest, "windows-x64").unwrap();
+        let left: Vec<_> = std::fs::read_dir(&dest)
+            .map(|dir| dir.map(|entry| entry.unwrap().file_name()).collect())
+            .unwrap_or_default();
+        assert_eq!(left, Vec::<std::ffi::OsString>::new());
+        assert!(!dest.exists(), "the empty folder goes too");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

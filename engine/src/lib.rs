@@ -24,6 +24,7 @@ pub mod cdp;
 pub mod ws;
 pub mod replay;
 pub mod scanner;
+pub mod startup;
 pub mod tls;
 pub mod ui;
 pub mod updater;

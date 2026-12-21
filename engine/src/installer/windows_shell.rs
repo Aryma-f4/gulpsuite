@@ -2,12 +2,14 @@
 //! API. Setup used to run a temporary script and `reg.exe` for these, which is what malware
 //! droppers do, so virus scanners rated the setup as suspicious.
 
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use windows::core::{Interface, Result, GUID, HSTRING};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::System::Registry::{
     RegDeleteTreeW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ,
@@ -46,16 +48,18 @@ fn known_folder(id: &GUID) -> Result<PathBuf> {
     }
 }
 
+/// The Start menu folder that setup creates.
+fn menu_folder() -> Result<PathBuf> {
+    known_folder(&FOLDERID_Programs).map(|dir| dir.join("Gulpsuite"))
+}
+
 /// Where the shortcuts go: the Start menu's Gulpsuite folder and the desktop.
 pub(super) fn shortcut_paths() -> Vec<PathBuf> {
-    [
-        known_folder(&FOLDERID_Programs).map(|dir| dir.join("Gulpsuite")),
-        known_folder(&FOLDERID_Desktop),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|dir| dir.join("Gulpsuite.lnk"))
-    .collect()
+    [menu_folder(), known_folder(&FOLDERID_Desktop)]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join("Gulpsuite.lnk"))
+        .collect()
 }
 
 pub(super) fn create_shortcut(link: &Path, shortcut: &Shortcut) -> Result<()> {
@@ -70,6 +74,51 @@ pub(super) fn create_shortcut(link: &Path, shortcut: &Shortcut) -> Result<()> {
         shell_link.SetDescription(&HSTRING::from(shortcut.description))?;
         shell_link.cast::<IPersistFile>()?.Save(&HSTRING::from(link), true)
     })
+}
+
+/// The program a shortcut starts, as the shortcut names it.
+fn shortcut_target(link: &Path) -> Result<PathBuf> {
+    with_com(|| unsafe {
+        let shell_link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        shell_link.cast::<IPersistFile>()?.Load(&HSTRING::from(link), STGM_READ)?;
+        let mut path = [0u16; 1024];
+        shell_link.GetPath(&mut path, std::ptr::null_mut(), 0)?;
+        let end = path.iter().position(|c| *c == 0).unwrap_or(path.len());
+        Ok(PathBuf::from(OsString::from_wide(&path[..end])))
+    })
+}
+
+/// Whether two paths name the same program, in whatever case, slashes or short names they are
+/// written. A program that is already gone is compared by its folder, or by its text alone.
+fn same_program(a: &Path, b: &Path) -> bool {
+    let key = |path: &Path| {
+        let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let resolved = full.canonicalize().ok().or_else(|| {
+            let folder = full.parent()?.canonicalize().ok()?;
+            Some(folder.join(full.file_name()?))
+        });
+        resolved.unwrap_or(full).to_string_lossy().to_lowercase()
+    };
+    key(a) == key(b)
+}
+
+/// Removes the shortcuts that start `target`, and the Start menu folder once it is empty.
+/// Another installation's shortcuts stay.
+pub(super) fn remove_shortcuts(target: &Path) {
+    remove_shortcuts_at(&shortcut_paths(), menu_folder().ok().as_deref(), target);
+}
+
+fn remove_shortcuts_at(links: &[PathBuf], menu_folder: Option<&Path>, target: &Path) {
+    for link in links {
+        // One that cannot be read is not known to be ours.
+        if shortcut_target(link).is_ok_and(|starts| same_program(&starts, target)) {
+            let _ = std::fs::remove_file(link);
+        }
+    }
+    if let Some(folder) = menu_folder {
+        // Fails, as it should, while anything is left in the folder.
+        let _ = std::fs::remove_dir(folder);
+    }
 }
 
 /// Sets a text value under `key` of the current user, creating the key if needed.
@@ -115,7 +164,6 @@ pub(super) fn delete_key(key: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Com::STGM_READ;
     use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 
     #[test]
@@ -153,6 +201,106 @@ mod tests {
         assert_eq!(PathBuf::from(folder), dir);
         assert_eq!(description, "Gulpsuite by Aryma-f4");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A Start menu folder, a desktop and two installations, removed when the test ends.
+    struct Shell {
+        root: PathBuf,
+        menu: PathBuf,
+        links: [PathBuf; 2],
+        app: PathBuf,
+        other: PathBuf,
+    }
+
+    impl Shell {
+        fn new(tag: &str) -> Shell {
+            let root =
+                std::env::temp_dir().join(format!("gulp uninstall é {tag} {}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let menu = root.join("Programs").join("Gulpsuite");
+            let desktop = root.join("Desktop");
+            let app = root.join("Gulp Suite").join("gulpsuite.exe");
+            let other = root.join("Gulp Suite 2").join("gulpsuite.exe");
+            std::fs::create_dir_all(&desktop).unwrap();
+            for exe in [&app, &other] {
+                std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+                std::fs::write(exe, b"app").unwrap();
+            }
+            let links = [menu.join("Gulpsuite.lnk"), desktop.join("Gulpsuite.lnk")];
+            Shell { root, menu, links, app, other }
+        }
+
+        fn link(&self, link: &Path, target: &Path) {
+            let folder = target.parent().unwrap();
+            let shortcut = Shortcut { target, folder, icon: target, description: "Gulpsuite" };
+            create_shortcut(link, &shortcut).unwrap();
+        }
+
+        fn uninstall(&self, target: &Path) {
+            remove_shortcuts_at(&self.links, Some(&self.menu), target);
+        }
+    }
+
+    impl Drop for Shell {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn uninstalling_removes_its_shortcuts_and_the_empty_start_menu_folder() {
+        let shell = Shell::new("own");
+        shell.links.iter().for_each(|link| shell.link(link, &shell.app));
+        shell.uninstall(&shell.app);
+        assert!(shell.links.iter().all(|link| !link.exists()));
+        assert!(!shell.menu.exists(), "the empty Start menu folder goes too");
+        assert!(shell.root.join("Desktop").is_dir(), "the desktop stays, even when empty");
+    }
+
+    #[test]
+    fn uninstalling_keeps_the_shortcuts_of_another_installation() {
+        let shell = Shell::new("other");
+        shell.link(&shell.links[0], &shell.other);
+        shell.link(&shell.links[1], &shell.app);
+        shell.uninstall(&shell.app);
+        assert!(shell.links[0].is_file(), "the other installation's shortcut was removed");
+        assert!(!shell.links[1].exists());
+    }
+
+    #[test]
+    fn uninstalling_keeps_a_start_menu_folder_with_something_else_in_it() {
+        let shell = Shell::new("folder");
+        shell.links.iter().for_each(|link| shell.link(link, &shell.app));
+        std::fs::write(shell.menu.join("Notes.txt"), b"mine").unwrap();
+        shell.uninstall(&shell.app);
+        assert!(!shell.links[0].exists());
+        assert!(shell.menu.join("Notes.txt").is_file());
+    }
+
+    #[test]
+    fn a_shortcut_is_recognised_however_its_folder_is_written() {
+        let shell = Shell::new("spelling");
+        shell.links.iter().for_each(|link| shell.link(link, &shell.app));
+        let typed = shell.app.to_string_lossy().replace('\\', "/").to_uppercase();
+        shell.uninstall(Path::new(&typed));
+        assert!(shell.links.iter().all(|link| !link.exists()), "{typed}");
+    }
+
+    #[test]
+    fn shortcuts_go_even_when_the_app_was_already_deleted_by_hand() {
+        let shell = Shell::new("gone");
+        shell.links.iter().for_each(|link| shell.link(link, &shell.app));
+        std::fs::remove_dir_all(shell.app.parent().unwrap()).unwrap();
+        shell.uninstall(&shell.app);
+        assert!(shell.links.iter().all(|link| !link.exists()));
+    }
+
+    #[test]
+    fn a_file_that_is_no_shortcut_is_kept() {
+        let shell = Shell::new("broken");
+        std::fs::write(&shell.links[1], b"not a shortcut").unwrap();
+        shell.uninstall(&shell.app);
+        assert!(shell.links[1].is_file());
     }
 
     #[test]

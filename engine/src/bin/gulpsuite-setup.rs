@@ -5,7 +5,8 @@
 //!   (or headless CLI installer) and installs itself as `gulpsuite.exe` / `Gulpsuite.app` / `gulpsuite`
 //!   plus `Uninstall.exe`, desktop/start-menu shortcuts, and publisher metadata (`Aryma-f4`).
 //! - When invoked as the installed `gulpsuite.exe` / `gulpsuite` / `Gulpsuite`: launches the main
-//!   `Gulpsuite` security suite directly.
+//!   `Gulpsuite` security suite directly, through the same `gulpsuite::startup` as the `gulpsuite`
+//!   binary, crash reports and `--crash-report <file>` included.
 //! - When invoked as `Uninstall.exe` or with `--uninstall`: removes the installation cleanly.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -14,7 +15,6 @@
 use gulpsuite::installer::{
     default_install_dir, detect_source_root, perform_install, perform_uninstall, SetupWizard,
 };
-use gulpsuite::ui::app::App;
 
 fn main() -> eframe::Result<()> {
     let exe_name = std::env::current_exe()
@@ -32,22 +32,7 @@ fn main() -> eframe::Result<()> {
     // If launched as the installed `gulpsuite.exe` / `gulpsuite` / `Gulpsuite` binary, run the main app!
     let is_setup_exe = exe_name.contains("setup") || exe_name.contains("install");
     if !is_setup_exe && !uninstall && !yes && !force_setup && prefix.is_none() {
-        let title = format!("Gulpsuite v{} — Temporary Project", env!("CARGO_PKG_VERSION"));
-        let options = eframe::NativeOptions {
-            multisampling: 4,
-            viewport: eframe::egui::ViewportBuilder::default()
-                .with_inner_size([1280.0, 800.0])
-                .with_min_inner_size([760.0, 480.0])
-                .with_resizable(true)
-                .with_title(title.clone())
-                .with_icon(gulpsuite::app_icon()),
-            ..Default::default()
-        };
-        return eframe::run_native(
-            &title,
-            options,
-            Box::new(|cc| Ok(Box::new(App::new(cc)))),
-        );
+        return gulpsuite::startup::run();
     }
 
     let platform = gulpsuite::browser::platform();
