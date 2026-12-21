@@ -1,8 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
+
+### Changed
+- **Smaller installers.**
+  - The Gulpsuite program is built with link-time optimisation, which makes it about 38% smaller (24 MB to 15 MB). Crash reports still show function names.
+  - The bundled Chromium ships only its English language files, about 54 MB less unpacked. Chromium's own menus and pages are in English on every system language.
+  - The macOS `.dmg` is LZMA-compressed: 120 MB instead of 188 MB on Apple Silicon. It needs macOS 10.15 or later (Chromium itself needs macOS 12). Drag Gulpsuite to Applications: run straight from the open `.dmg`, its browser takes about two minutes to start the first time.
+  - The Linux `.run` and `.deb` are xz-compressed. The `.run` setup needs `xz` installed (`xz-utils` on Debian and Ubuntu) and says so if it is missing.
+  - The Windows setup and the Arch package keep their current compression for now: the Windows setup unpacks with the `tar` built into Windows, and installed copies of Gulpsuite look for the Arch package by its `.pkg.tar.gz` name to update.
 
 ### Fixed
+- **Windows setup no longer behaves like a malware dropper.** One of 53 scanners on VirusTotal rated the 0.3.0 setup as malicious by a machine-learning score, not a known threat. The setup now creates its shortcuts and its **Installed apps** entry directly, instead of through a temporary script and hidden `reg.exe` processes, and `gulpsuite.exe` and the setup carry their product name, publisher and version (**Properties > Details**). The setup is still not code-signed, so SmartScreen or a scanner may still warn.
+- **No more false "closed unexpectedly" reports on Linux and macOS** ([#9](https://github.com/Aryma-f4/gulpsuite/issues/9)). Stopping Gulpsuite with Ctrl+C, by closing its terminal, with `kill` or by logging out was reported as a crash at the next start. Gulpsuite now closes normally: it stops the running scan and its browser first. A second Ctrl+C ends it at once.
+- **"Closed unexpectedly" reports say what happened.** A new **Ended by** line names the signal that ended Gulpsuite on Linux and macOS, such as `SIGSEGV (invalid memory access)`, and the issue title includes it. It says `unknown` when nothing could be recorded, for example after a force-quit or when the system runs out of memory.
 - **Proxy history stays readable during a scan.** Requests a tool sends (Scanner probes, the scan's own browser, Intruder, Repeater) are listed in the **Logger** and no longer in Proxy **HTTP history**, which now shows only traffic through your proxy listener. Tool traffic also no longer pushes your own traffic out of the 1,000-row history: when it is full, the oldest tool requests are dropped first. Your oldest requests are dropped only to keep the Logger's 250 newest tool requests. The `#` column numbers only your own requests.
 - **Selecting a row in Proxy history no longer jumps to another request.** When older rows were dropped from the full history, the selection, notes and highlights stayed at the same row number, which by then held a different request. They now stay with their request, and are cleared when it is dropped or the history is cleared.
 

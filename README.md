@@ -2,7 +2,7 @@
 
 <img src="assets/logo.png" alt="Gulpsuite Logo" width="120" height="120" />
 
-# Gulpsuite (`v0.3.0`)
+# Gulpsuite (`v0.3.1`)
 
 > ***"Gulp it before burp"***
 
@@ -19,7 +19,7 @@
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](CONTRIBUTING.md)
 [![Code of Conduct](https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa.svg?style=flat-square)](CODE_OF_CONDUCT.md)
 
-[**Download v0.3.0 Installers**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.3.0) · [**What's New in v0.3.0**](#-whats-new-in-v030) · [**Screenshots**](#-visual-tour--screenshots) · [**Performance Benchmarks**](#why-gulpsuite-performance--memory-benchmarks) · [**Contributing**](CONTRIBUTING.md) · [**Security Policy**](SECURITY.md)
+[**Download v0.3.1 Installers**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.3.1) · [**What's New in v0.3.1**](#-whats-new-in-v031) · [**Screenshots**](#-visual-tour--screenshots) · [**Performance Benchmarks**](#why-gulpsuite-performance--memory-benchmarks) · [**Contributing**](CONTRIBUTING.md) · [**Security Policy**](SECURITY.md)
 
 </div>
 
@@ -35,7 +35,16 @@ Designed for bug bounty hunters, penetration testers, red teams, and AppSec engi
 
 ---
 
-## ✨ What's New in `v0.3.0`
+## ✨ What's New in `v0.3.1`
+
+- **Smaller downloads:** the Gulpsuite program is about 38% smaller, the bundled Chromium ships only its English files, and the macOS `.dmg` for Apple Silicon is 120 MB instead of 188 MB.
+- **Calmer Proxy history:** scan, Intruder and Repeater requests are listed in the **Logger** and no longer flood Proxy **HTTP history**, and the row you select stays selected.
+- **Better crash reports** ([#9](https://github.com/Aryma-f4/gulpsuite/issues/9)): on Linux and macOS, stopping Gulpsuite with Ctrl+C, `kill` or a logout is no longer reported as a crash, and a real crash report names the signal that ended it.
+- **Cleaner Windows setup:** it no longer runs a temporary script or hidden processes, and it states its publisher and version.
+
+See the [v0.3.1 changelog](CHANGELOG.md#031).
+
+### `v0.3.0`
 
 - **Logged-in scans** ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)): scan as a signed-in user with the browser's current session, a username and password, a recorded login, or a token header. The scan checks its session as it goes, logs in again when it can, pauses when it cannot, and never requests logout links. See [Logged-in scans](docs/logged-in-scans.md).
 - **JavaScript crawl** ([#5](https://github.com/Aryma-f4/gulpsuite/issues/5)): scans crawl single-page apps with the bundled headless Chromium. It clicks and fills forms with safe values, audits the app's XHR and `fetch` calls with their real method and body, stays in scope, and never clicks logout or destructive controls. The new **Crawl paths** tab shows every path it took. If the browser cannot start, the scan falls back to the HTTP crawl. See [Browser crawl](docs/vulnerability-classes.md#browser-crawl-javascript).
@@ -170,29 +179,29 @@ See the [v0.1.1 release notes](https://github.com/Aryma-f4/gulpsuite/releases/ta
 
 ---
 
-## Cross-Platform Installers (`v0.3.0`)
+## Cross-Platform Installers (`v0.3.1`)
 
-Check available native installers at [**GitHub Releases (`v0.3.0`)**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.3.0):
+Check available native installers at [**GitHub Releases (`v0.3.1`)**](https://github.com/Aryma-f4/gulpsuite/releases/tag/v0.3.1):
 
 | Platform | Architecture | Installer Packages | Format |
 |---|---|---|---|
-| **macOS (Apple Silicon)** | `arm64` | `Gulpsuite-0.3.0-macos-arm64.dmg` / `Gulpsuite-0.3.0-macos-arm64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
-| **macOS (Intel)** | `x86_64` | `Gulpsuite-0.3.0-macos-x64.dmg` / `Gulpsuite-0.3.0-macos-x64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
-| **Windows** | `x86_64` | `Gulpsuite-0.3.0-windows-x64-setup.exe` | Self-Contained Windows Graphical Setup Wizard + Bundled Chromium (`.exe`) |
-| **Linux (CachyOS / Arch / Universal)** | `x86_64` | `Gulpsuite-0.3.0-x86_64.AppImage` / `gulpsuite-0.3.0-1-x86_64.pkg.tar.gz` | FUSE-free Portable AppImage (`.AppImage`) & Native CachyOS/Arch Package (`.pkg.tar.gz`) |
-| **Linux (Debian / Ubuntu / Setup)** | `x86_64` | `Gulpsuite-0.3.0-linux-x64-setup.run` / `gulpsuite_0.3.0_amd64.deb` | Self-Extracting Setup Installer (`.run`) & Debian/Ubuntu Package (`.deb`) |
+| **macOS (Apple Silicon)** | `arm64` | `Gulpsuite-0.3.1-macos-arm64.dmg` / `Gulpsuite-0.3.1-macos-arm64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
+| **macOS (Intel)** | `x86_64` | `Gulpsuite-0.3.1-macos-x64.dmg` / `Gulpsuite-0.3.1-macos-x64-setup.pkg` | macOS Disk Image (`.dmg`) & Native GUI Setup Package (`.pkg`) |
+| **Windows** | `x86_64` | `Gulpsuite-0.3.1-windows-x64-setup.exe` | Self-Contained Windows Graphical Setup Wizard + Bundled Chromium (`.exe`) |
+| **Linux (CachyOS / Arch / Universal)** | `x86_64` | `Gulpsuite-0.3.1-x86_64.AppImage` / `gulpsuite-0.3.1-1-x86_64.pkg.tar.gz` | FUSE-free Portable AppImage (`.AppImage`) & Native CachyOS/Arch Package (`.pkg.tar.gz`) |
+| **Linux (Debian / Ubuntu / Setup)** | `x86_64` | `Gulpsuite-0.3.1-linux-x64-setup.run` / `gulpsuite_0.3.1_amd64.deb` | Self-Extracting Setup Installer (`.run`) & Debian/Ubuntu Package (`.deb`) |
 
 ### Quick Start on CachyOS / Arch Linux (`AppImage` or `pacman`)
 ```bash
 # Option 1: Run Portable AppImage directly (FUSE-free — works out of the box on CachyOS)
-chmod +x Gulpsuite-0.3.0-x86_64.AppImage
-./Gulpsuite-0.3.0-x86_64.AppImage
+chmod +x Gulpsuite-0.3.1-x86_64.AppImage
+./Gulpsuite-0.3.1-x86_64.AppImage
 
 # Optional: Integrate AppImage into CachyOS desktop launcher & ~/.local/bin/gulpsuite
-./Gulpsuite-0.3.0-x86_64.AppImage --install
+./Gulpsuite-0.3.1-x86_64.AppImage --install
 
 # Option 2: Install native CachyOS / Arch Linux pacman package
-sudo pacman -U gulpsuite-0.3.0-1-x86_64.pkg.tar.gz
+sudo pacman -U gulpsuite-0.3.1-1-x86_64.pkg.tar.gz
 ```
 
 Each installer has a matching `.sha256` file. Gulpsuite verifies it before installing an in-app update. Each macOS `.pkg` installs only on its own architecture. macOS packages are development-signed and not notarized, so allow the first launch in **System Settings → Privacy & Security**. See [Updates and installers](docs/updates-and-installers.md) for how each platform updates and for known limitations.
